@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -18,7 +19,7 @@ class FermixOsHarnessTests(unittest.TestCase):
     def test_toolchain_contract_pins_40_char_sha(self) -> None:
         contract = bc.load_toolchain_contract(ROOT / "TOOLCHAIN.toml")
         self.assertEqual(contract.repo, "fermix-lang/fermix")
-        self.assertEqual(len(contract.ref), 40)
+        self.assertIn(len(contract.ref), (40, 64))
         self.assertEqual(contract.bootstrap, "seed")
 
     def test_governance_gates_pass_on_repo(self) -> None:
@@ -47,6 +48,74 @@ class FermixOsHarnessTests(unittest.TestCase):
         )
         errors = gov.check_pr_metadata("feat(kernel): add frame allocator", bad)
         self.assertTrue(any("<details>" in err for err in errors))
+
+    def test_toolchain_contract_accepts_sha1_and_sha256_and_rejects_invalid(self) -> None:
+        sha1 = "a" * 40
+        sha256 = "0123456789abcdef" * 4
+        self.assertIs(bc.SHA40_RE, bc.COMMIT_SHA_RE)
+        with tempfile.TemporaryDirectory() as td:
+            for valid_ref in (sha1, sha256):
+                toml_path = Path(td) / "TOOLCHAIN.toml"
+                toml_path.write_text(
+                    f'[compiler]\nrepo = "fermix-lang/fermix"\nref = "{valid_ref}"\n'
+                    'bootstrap = "seed"\n',
+                    encoding="utf-8",
+                )
+                contract = bc.load_toolchain_contract(toml_path)
+                self.assertEqual(contract.ref, valid_ref)
+
+            for bad_ref in (
+                "a" * 7,
+                "a" * 39,
+                "a" * 41,
+                "a" * 63,
+                "a" * 65,
+                "A" * 40,
+                "A" * 64,
+                "g" * 40,
+                "g" * 64,
+                "main",
+            ):
+                toml_path = Path(td) / "TOOLCHAIN.toml"
+                toml_path.write_text(
+                    f'[compiler]\nrepo = "fermix-lang/fermix"\nref = "{bad_ref}"\n'
+                    'bootstrap = "seed"\n',
+                    encoding="utf-8",
+                )
+                with self.assertRaises(ValueError, msg=f"expected rejection for {bad_ref}"):
+                    bc.load_toolchain_contract(toml_path)
+
+    def test_actions_sha_pinning_accepts_sha1_and_sha256_and_rejects_invalid(self) -> None:
+        sha1 = "a" * 40
+        sha256 = "0123456789abcdef" * 4
+        self.assertIsNotNone(gov.SHA_PIN_RE.match(f"actions/checkout@{sha1}"))
+        self.assertIsNotNone(gov.SHA_PIN_RE.match(f"actions/checkout@{sha256}"))
+        for bad in (
+            "actions/checkout@v7",
+            f"actions/checkout@{'a' * 7}",
+            f"actions/checkout@{'a' * 39}",
+            f"actions/checkout@{'a' * 41}",
+            f"actions/checkout@{'a' * 63}",
+            f"actions/checkout@{'a' * 65}",
+            f"actions/checkout@{'g' * 64}",
+        ):
+            self.assertIsNone(gov.SHA_PIN_RE.match(bad), f"expected rejection for {bad}")
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wf_dir = root / ".github" / "workflows"
+            wf_dir.mkdir(parents=True)
+            (wf_dir / "ci.yml").write_text(
+                "permissions:\n"
+                "  contents: read\n"
+                "jobs:\n"
+                "  t:\n"
+                "    steps:\n"
+                f"      - uses: actions/checkout@{sha1}\n"
+                f"      - uses: astral-sh/setup-uv@{sha256}\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(gov.check_actions_sha_pinning(root), [])
 
 
 if __name__ == "__main__":

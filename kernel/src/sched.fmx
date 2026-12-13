@@ -1,0 +1,345 @@
+module fermix_os_sched;
+
+// Fermix OS (K5) — Pure-Fermix Kernel Thread Control Block & Round-Robin Scheduler.
+// Zero raw(FFI), zero extern "C", zero libc.
+// Manages fixed-capacity kernel threads (slot 0 = bootstrap/driver thread,
+// slots 1..7 = kernel worker threads) with deterministic round-robin scheduling,
+// PIT tick accounting, quantum tracking, work interleaving trace, and thread reaping.
+
+const MAX_THREADS: i64 = 8;
+const MAX_TRACE: i64 = 64;
+
+const STATE_UNUSED: i64 = 0;
+const STATE_READY: i64 = 1;
+const STATE_RUNNING: i64 = 2;
+const STATE_DONE: i64 = 3;
+
+pub resilient struct ThreadSnapshot {
+    tid: i64,
+    state: i64,
+    work_done: i64,
+    run_slices: i64,
+}
+
+pub resilient struct SchedSummary {
+    ticks: i64,
+    switches: i64,
+    yields: i64,
+    completed: i64,
+    reaped: i64,
+    trace_len: i64,
+}
+
+pub resilient struct KernelScheduler {
+    state: [i64; 8],
+    is_worker: [i64; 8],
+    work_done: [i64; 8],
+    run_slices: [i64; 8],
+    trace: [i64; 64],
+    trace_len: i64,
+    current_tid: i64,
+    tick_count: i64,
+    quantum_limit: i64,
+    quantum_elapsed: i64,
+    yield_count: i64,
+    switch_count: i64,
+    completed_count: i64,
+    reaped_count: i64,
+    pending_workers: i64,
+}
+
+fn snapshot_thread(inout s: KernelScheduler, tid: i64) -> ThreadSnapshot {
+    if tid < 0 || tid >= MAX_THREADS {
+        return ThreadSnapshot.{
+            tid: -1,
+            state: STATE_UNUSED,
+            work_done: 0,
+            run_slices: 0,
+        };
+    }
+    return ThreadSnapshot.{
+        tid: tid,
+        state: s.state[tid],
+        work_done: s.work_done[tid],
+        run_slices: s.run_slices[tid],
+    };
+}
+
+fn build_summary(inout s: KernelScheduler) -> SchedSummary {
+    return SchedSummary.{
+        ticks: s.tick_count,
+        switches: s.switch_count,
+        yields: s.yield_count,
+        completed: s.completed_count,
+        reaped: s.reaped_count,
+        trace_len: s.trace_len,
+    };
+}
+
+export "C" fn fermix_sched_init(inout s: KernelScheduler, quantum: i64) -> i64 {
+    if quantum <= 0 {
+        return -1;
+    }
+    var i: i64 = 0;
+    while i < MAX_THREADS {
+        s.state[i] = STATE_UNUSED;
+        s.is_worker[i] = 0;
+        s.work_done[i] = 0;
+        s.run_slices[i] = 0;
+        i = i + 1;
+    }
+    var t: i64 = 0;
+    while t < MAX_TRACE {
+        s.trace[t] = 0;
+        t = t + 1;
+    }
+    // Slot 0 is the bootstrap kernel thread currently running on the boot stack.
+    s.state[0] = STATE_RUNNING;
+    s.is_worker[0] = 0;
+    s.run_slices[0] = 1;
+    s.trace_len = 0;
+    s.current_tid = 0;
+    s.tick_count = 0;
+    s.quantum_limit = quantum;
+    s.quantum_elapsed = 0;
+    s.yield_count = 0;
+    s.switch_count = 0;
+    s.completed_count = 0;
+    s.reaped_count = 0;
+    s.pending_workers = 0;
+    return 0;
+}
+
+export "C" fn fermix_sched_spawn(inout s: KernelScheduler, worker_flag: i64) -> i64 {
+    var tid: i64 = 1;
+    while tid < MAX_THREADS {
+        if s.state[tid] == STATE_UNUSED {
+            s.state[tid] = STATE_READY;
+            s.is_worker[tid] = worker_flag;
+            s.work_done[tid] = 0;
+            s.run_slices[tid] = 0;
+            if worker_flag != 0 {
+                s.pending_workers = s.pending_workers + 1;
+            }
+            return tid;
+        }
+        tid = tid + 1;
+    }
+    return -1;
+}
+
+export "C" fn fermix_sched_on_tick(inout s: KernelScheduler) -> i64 {
+    s.tick_count = s.tick_count + 1;
+    s.quantum_elapsed = s.quantum_elapsed + 1;
+    if s.quantum_elapsed >= s.quantum_limit {
+        s.quantum_elapsed = 0;
+        return 1;
+    }
+    return 0;
+}
+
+export "C" fn fermix_sched_pick_next(inout s: KernelScheduler) -> i64 {
+    var offset: i64 = 1;
+    while offset <= MAX_THREADS {
+        var cand: i64 = s.current_tid + offset;
+        if cand >= MAX_THREADS {
+            cand = cand - MAX_THREADS;
+        }
+        if s.state[cand] == STATE_READY {
+            return cand;
+        }
+        offset = offset + 1;
+    }
+    if s.current_tid >= 0 && s.current_tid < MAX_THREADS && s.state[s.current_tid] == STATE_RUNNING {
+        return s.current_tid;
+    }
+    return -1;
+}
+
+export "C" fn fermix_sched_yield(inout s: KernelScheduler) -> i64 {
+    s.yield_count = s.yield_count + 1;
+    let cur: i64 = s.current_tid;
+    let next: i64 = fermix_sched_pick_next(inout s);
+    if next < 0 || next == cur {
+        return cur;
+    }
+    if cur >= 0 && cur < MAX_THREADS && s.state[cur] == STATE_RUNNING {
+        s.state[cur] = STATE_READY;
+    }
+    s.state[next] = STATE_RUNNING;
+    s.run_slices[next] = s.run_slices[next] + 1;
+    s.current_tid = next;
+    s.quantum_elapsed = 0;
+    s.switch_count = s.switch_count + 1;
+    return next;
+}
+
+export "C" fn fermix_sched_exit_current(inout s: KernelScheduler) -> i64 {
+    let cur: i64 = s.current_tid;
+    if cur <= 0 || cur >= MAX_THREADS {
+        return -1;
+    }
+    s.state[cur] = STATE_DONE;
+    if s.is_worker[cur] != 0 {
+        s.completed_count = s.completed_count + 1;
+        if s.pending_workers > 0 {
+            s.pending_workers = s.pending_workers - 1;
+        }
+    }
+    let next: i64 = fermix_sched_pick_next(inout s);
+    if next < 0 {
+        return -1;
+    }
+    s.state[next] = STATE_RUNNING;
+    s.run_slices[next] = s.run_slices[next] + 1;
+    s.current_tid = next;
+    s.quantum_elapsed = 0;
+    s.switch_count = s.switch_count + 1;
+    return next;
+}
+
+export "C" fn fermix_sched_reap(inout s: KernelScheduler) -> i64 {
+    var reaped: i64 = 0;
+    var tid: i64 = 1;
+    while tid < MAX_THREADS {
+        if s.state[tid] == STATE_DONE {
+            s.state[tid] = STATE_UNUSED;
+            s.is_worker[tid] = 0;
+            reaped = reaped + 1;
+            s.reaped_count = s.reaped_count + 1;
+        }
+        tid = tid + 1;
+    }
+    return reaped;
+}
+
+export "C" fn fermix_sched_record_work(inout s: KernelScheduler, tid: i64) -> i64 {
+    if tid <= 0 || tid >= MAX_THREADS {
+        return -1;
+    }
+    if s.state[tid] != STATE_RUNNING || s.current_tid != tid {
+        return -2;
+    }
+    s.work_done[tid] = s.work_done[tid] + 1;
+    if s.trace_len < MAX_TRACE {
+        s.trace[s.trace_len] = tid;
+        s.trace_len = s.trace_len + 1;
+    }
+    return s.work_done[tid];
+}
+
+export "C" fn fermix_sched_current(inout s: KernelScheduler) -> i64 {
+    return s.current_tid;
+}
+
+export "C" fn fermix_sched_pending_workers(inout s: KernelScheduler) -> i64 {
+    return s.pending_workers;
+}
+
+export "C" fn fermix_sched_ticks(inout s: KernelScheduler) -> i64 {
+    return s.tick_count;
+}
+
+export "C" fn fermix_sched_switches(inout s: KernelScheduler) -> i64 {
+    return s.switch_count;
+}
+
+export "C" fn fermix_sched_work_done(inout s: KernelScheduler, tid: i64) -> i64 {
+    if tid < 0 || tid >= MAX_THREADS {
+        return -1;
+    }
+    return s.work_done[tid];
+}
+
+export "C" fn fermix_sched_verify_interleaving(inout s: KernelScheduler, num_workers: i64, steps_per_worker: i64) -> i64 {
+    if num_workers <= 0 || num_workers >= MAX_THREADS || steps_per_worker <= 0 {
+        return -1;
+    }
+    let expected_total: i64 = num_workers * steps_per_worker;
+    if s.trace_len != expected_total {
+        return -2;
+    }
+    var k: i64 = 0;
+    var expected_tid: i64 = 1;
+    while k < expected_total {
+        if s.trace[k] != expected_tid {
+            return -3;
+        }
+        expected_tid = expected_tid + 1;
+        if expected_tid > num_workers {
+            expected_tid = 1;
+        }
+        k = k + 1;
+    }
+    var w: i64 = 1;
+    while w <= num_workers {
+        if s.work_done[w] != steps_per_worker {
+            return -4;
+        }
+        w = w + 1;
+    }
+    let summary: SchedSummary = build_summary(inout s);
+    if summary.ticks < expected_total {
+        return -5;
+    }
+    if summary.completed != num_workers || summary.reaped != num_workers {
+        return -6;
+    }
+    if s.pending_workers != 0 || summary.switches < expected_total {
+        return -7;
+    }
+    return 0;
+}
+
+export "C" fn fermix_sched_self_test() -> i64 {
+    var s: KernelScheduler = @zeroed();
+    if fermix_sched_init(inout s, 2) != 0 {
+        return -10;
+    }
+    let t1: i64 = fermix_sched_spawn(inout s, 1);
+    let t2: i64 = fermix_sched_spawn(inout s, 1);
+    if t1 != 1 || t2 != 2 {
+        return -11;
+    }
+    // Verify quantum tracking: tick 1 -> 0, tick 2 -> 1 (quantum expired)
+    if fermix_sched_on_tick(inout s) != 0 {
+        return -12;
+    }
+    if fermix_sched_on_tick(inout s) != 1 {
+        return -13;
+    }
+    // Round-robin: 0 -> 1 -> 2 -> 0
+    if fermix_sched_yield(inout s) != 1 {
+        return -14;
+    }
+    if fermix_sched_record_work(inout s, 1) != 1 {
+        return -15;
+    }
+    let snap1: ThreadSnapshot = snapshot_thread(inout s, 1);
+    if snap1.tid != 1 || snap1.state != STATE_RUNNING || snap1.work_done != 1 {
+        return -16;
+    }
+    if fermix_sched_yield(inout s) != 2 {
+        return -17;
+    }
+    if fermix_sched_record_work(inout s, 2) != 1 {
+        return -18;
+    }
+    // Exit thread 2 -> switches to 0, then yield -> 1, exit 1 -> switches to 0
+    if fermix_sched_exit_current(inout s) != 0 {
+        return -19;
+    }
+    if fermix_sched_yield(inout s) != 1 {
+        return -20;
+    }
+    if fermix_sched_exit_current(inout s) != 0 {
+        return -21;
+    }
+    if fermix_sched_reap(inout s) != 2 {
+        return -22;
+    }
+    if fermix_sched_verify_interleaving(inout s, 2, 1) != 0 {
+        return -23;
+    }
+    return 0;
+}

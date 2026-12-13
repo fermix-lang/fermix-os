@@ -27,7 +27,8 @@ class FermixOsHarnessTests(unittest.TestCase):
         self.assertEqual(gov.check_kernel_fmx_hygiene(ROOT), [])
         self.assertEqual(gov.check_actions_sha_pinning(ROOT), [])
 
-    def test_m1_kernel_modules_present_and_hygienic(self) -> None:
+    def test_kernel_modules_present_and_hygienic(self) -> None:
+        self.assertIn("sched", qemu_build.KERNEL_MODULES)
         for mod in qemu_build.KERNEL_MODULES:
             self.assertTrue((ROOT / "kernel" / "src" / f"{mod}.fmx").is_file())
         self.assertEqual(gov.check_kernel_fmx_hygiene(ROOT), [])

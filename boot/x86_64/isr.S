@@ -1,9 +1,13 @@
-/* Fermix OS — x86_64 ISR Stubs, GDT/TSS Reload, and Controlled Fault Self-Test. */
+/* Fermix OS — x86_64 ISR Stubs, IRQ0 PIT Handler, Context Switch, GDT/TSS Reload,
+ * and Controlled Fault Self-Test.
+ */
 
 .section .text
 .code64
 
 .extern x86_64_exception_handler
+.extern x86_64_irq0_handler
+.extern kthread_on_exit
 
 .macro ISR_NOERR vec
 .global isr_stub_\vec
@@ -101,6 +105,85 @@ isr_common_stub:
 
     addq $16, %rsp
     iretq
+
+/* IDT vector 32: 8259 PIC Master IRQ0 (PIT Channel 0 periodic timer). */
+.global irq0_stub
+irq0_stub:
+    pushq %r15
+    pushq %r14
+    pushq %r13
+    pushq %r12
+    pushq %r11
+    pushq %r10
+    pushq %r9
+    pushq %r8
+    pushq %rbp
+    pushq %rdi
+    pushq %rsi
+    pushq %rdx
+    pushq %rcx
+    pushq %rbx
+    pushq %rax
+
+    movq %rsp, %rbx
+    andq $-16, %rsp
+    call x86_64_irq0_handler
+    movq %rbx, %rsp
+
+    popq %rax
+    popq %rbx
+    popq %rcx
+    popq %rdx
+    popq %rsi
+    popq %rdi
+    popq %rbp
+    popq %r8
+    popq %r9
+    popq %r10
+    popq %r11
+    popq %r12
+    popq %r13
+    popq %r14
+    popq %r15
+    iretq
+
+/* void fmx_context_switch(uint64_t *old_rsp, uint64_t new_rsp)
+ * Callee-saved x86_64 kernel thread context switch (SysV ABI).
+ */
+.global fmx_context_switch
+fmx_context_switch:
+    pushq %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsp, (%rdi)
+    movq %rsi, %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    popq %rbp
+    ret
+
+/* Entry trampoline for newly spawned kernel threads.
+ * Entered via `ret` from fmx_context_switch with:
+ *   r12 = worker entry function pointer (void (*)(int64_t))
+ *   r13 = worker tid (int64_t)
+ */
+.global fmx_kthread_entry
+fmx_kthread_entry:
+    andq $-16, %rsp
+    sti
+    movq %r13, %rdi
+    call *%r12
+    call kthread_on_exit
+1:
+    cli
+    hlt
+    jmp 1b
 
 /* void hal_load_gdt_and_tss(const void *gdtr, uint16_t tss_selector) */
 .global hal_load_gdt_and_tss

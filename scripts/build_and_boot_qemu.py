@@ -42,6 +42,7 @@ def build_kernel(fermix_dir: Path | None, requested_cc: str | None) -> Path:
     freestanding_cflags = [
         *tc.cc,
         "-m64",
+        "-march=x86-64",
         "-std=c23",
         "-O2",
         "-fwrapv",

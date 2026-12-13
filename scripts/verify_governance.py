@@ -38,7 +38,7 @@ FORBIDDEN_KERNEL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 USES_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
-SHA_PIN_RE = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+SHA_PIN_RE = re.compile(r"^[^@]+@(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 CONVENTIONAL_TITLE_RE = re.compile(
     r"^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: .+"
 )
@@ -98,7 +98,7 @@ def check_actions_sha_pinning(root: Path = ROOT) -> list[str]:
             if not SHA_PIN_RE.match(target):
                 errors.append(
                     f"{rel}:{lineno}: GitHub Action `{target}` must be pinned to a "
-                    "40-char commit SHA"
+                    "40-char (SHA-1) or 64-char (SHA-256) commit SHA"
                 )
     return errors
 

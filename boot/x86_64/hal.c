@@ -1,5 +1,6 @@
-/* Fermix OS — Minimal x86_64 Hardware Abstraction Layer (GDT/TSS, IDT, COM1,
- * Multiboot1 mmap handoff, CR3/CR0.WP/INVLPG, and QEMU debug-exit).
+/* Fermix OS — Minimal x86_64 Hardware Abstraction Layer (GDT/TSS, IDT, 8259 PIC,
+ * PIT Channel 0, COM1, Multiboot1 mmap handoff, CR3/CR0.WP/INVLPG, kernel thread
+ * context switch glue, and QEMU debug-exit).
  *
  * Kept intentionally tiny until fermix-lang/fermix#32 delivers bare-metal
  * `raw(Asm)`, MMIO `volatile`, `--freestanding`, and pluggable `fermix_trap`.
@@ -12,6 +13,7 @@
 #include "heap.h"
 #include "kmain.h"
 #include "pmm.h"
+#include "sched.h"
 #include "vmm.h"
 
 /* Linker-exported page-aligned kernel section symbols. */
@@ -28,6 +30,9 @@ extern char ist1_stack_top[];
 /* Assembly helpers in boot/x86_64/isr.S. */
 extern uint64_t isr_stub_table[32];
 extern void isr_stub_default(void);
+extern void irq0_stub(void);
+extern void fmx_context_switch(uint64_t *old_rsp, uint64_t new_rsp);
+extern void fmx_kthread_entry(void);
 extern void hal_load_gdt_and_tss(const void *gdtr, uint16_t tss_selector);
 extern void hal_test_trigger_de(void);
 extern char hal_test_de_fault_rip[];
@@ -96,6 +101,14 @@ typedef struct __attribute__((packed)) {
     uint32_t type;
 } MultibootMmapEntry;
 
+enum {
+    K5_MAX_THREADS = 8,
+    K5_NUM_WORKERS = 3,
+    K5_STEPS_PER_WORKER = 4,
+    K5_STACK_SIZE = 8192,
+    K5_PIT_HZ = 200,
+};
+
 /* Static hardware tables and pure-Fermix kernel subsystem state in .bss. */
 static uint64_t g_gdt[7] __attribute__((aligned(16)));
 static Tss64 g_tss __attribute__((aligned(16)));
@@ -104,6 +117,12 @@ static IdtEntry g_idt[256] __attribute__((aligned(16)));
 static PhysFrameAllocator g_pmm __attribute__((aligned(64)));
 static VmmPageTables g_vmm __attribute__((aligned(4096)));
 static KernelHeap g_heap __attribute__((aligned(64)));
+static KernelScheduler g_sched __attribute__((aligned(64)));
+
+static uint8_t g_kthread_stacks[K5_MAX_THREADS][K5_STACK_SIZE] __attribute__((aligned(16)));
+static uint64_t g_kthread_rsp[K5_MAX_THREADS];
+static volatile uint64_t g_pit_ticks = 0;
+static volatile bool g_sched_active = false;
 
 /* Controlled exception self-test state. */
 static volatile bool g_exc_test_active = false;
@@ -123,6 +142,10 @@ static inline uint8_t inb(uint16_t port) {
     uint8_t ret = 0;
     __asm__ volatile("inb %1, %0" : "=a"(ret) : "Nd"(port));
     return ret;
+}
+
+static inline void io_wait(void) {
+    outb(0x80, 0x00);
 }
 
 static inline uint64_t read_cr2(void) {
@@ -287,6 +310,58 @@ void x86_64_exception_handler(TrapFrame *tf) {
     fermix_os_panic("unhandled CPU exception");
 }
 
+static void pic_remap_and_unmask_irq0(void) {
+    /* ICW1: initialize both 8259 PICs in cascade mode with ICW4. */
+    outb(0x20, 0x11);
+    io_wait();
+    outb(0xA0, 0x11);
+    io_wait();
+
+    /* ICW2: remap Master IRQ0..7 -> vectors 32..39, Slave IRQ8..15 -> 40..47. */
+    outb(0x21, 0x20);
+    io_wait();
+    outb(0xA1, 0x28);
+    io_wait();
+
+    /* ICW3: Master has Slave on IRQ2 (bit 2); Slave cascade identity = 2. */
+    outb(0x21, 0x04);
+    io_wait();
+    outb(0xA1, 0x02);
+    io_wait();
+
+    /* ICW4: 8086/88 mode. */
+    outb(0x21, 0x01);
+    io_wait();
+    outb(0xA1, 0x01);
+    io_wait();
+
+    /* Unmask only IRQ0 (PIT timer); mask all other IRQs on master and slave. */
+    outb(0x21, 0xFE);
+    outb(0xA1, 0xFF);
+}
+
+static void pic_mask_all(void) {
+    outb(0x21, 0xFF);
+    outb(0xA1, 0xFF);
+}
+
+static void pit_init_hz(uint32_t hz) {
+    uint32_t divisor = 1193182U / hz;
+    /* Channel 0, lobyte/hibyte, Mode 3 (square wave generator), binary. */
+    outb(0x43, 0x36);
+    outb(0x40, (uint8_t)(divisor & 0xFFU));
+    outb(0x40, (uint8_t)((divisor >> 8) & 0xFFU));
+}
+
+void x86_64_irq0_handler(void) {
+    g_pit_ticks++;
+    if (g_sched_active) {
+        (void)fermix_sched_on_tick(&g_sched);
+    }
+    /* Send End-of-Interrupt (EOI) to Master 8259 PIC. */
+    outb(0x20, 0x20);
+}
+
 static void gdt_tss_init(void) {
     memset(&g_tss, 0, sizeof(g_tss));
     g_tss.rsp[0] = (uint64_t)(uintptr_t)stack_top;
@@ -335,6 +410,9 @@ static void idt_init(void) {
         uint8_t ist = (i == 8U) ? 1U : 0U; /* Use IST1 for #DF (vector 8) */
         idt_set_gate((uint8_t)i, isr_stub_table[i], ist);
     }
+    /* Vector 32: 8259 PIC Master IRQ0 (PIT timer). */
+    idt_set_gate(32U, (uint64_t)(uintptr_t)irq0_stub, 0U);
+
     DescriptorTablePtr idtr = {
         .limit = (uint16_t)(sizeof(g_idt) - 1U),
         .base = (uint64_t)(uintptr_t)g_idt,
@@ -548,6 +626,131 @@ static void init_and_verify_k4_heap(void) {
     fermix_os_serial_write("[fermix-os] K4 HEAP ok | slab+coalesce+oob+double_free PASS\n");
 }
 
+/* K5: Kernel thread context-switch & PIT-driven round-robin scheduler helpers. */
+static void kthread_yield_locked(void) {
+    int64_t prev = fermix_sched_current(&g_sched);
+    int64_t next = fermix_sched_yield(&g_sched);
+    if (next >= 0 && next < K5_MAX_THREADS && prev >= 0 && prev < K5_MAX_THREADS && next != prev) {
+        fmx_context_switch(&g_kthread_rsp[prev], g_kthread_rsp[next]);
+    }
+}
+
+[[noreturn]] void kthread_on_exit(void) {
+    __asm__ volatile("cli" : : : "memory");
+    int64_t prev = fermix_sched_current(&g_sched);
+    int64_t next = fermix_sched_exit_current(&g_sched);
+    if (next < 0 || next >= K5_MAX_THREADS || prev < 0 || prev >= K5_MAX_THREADS || next == prev) {
+        fermix_os_panic("K5 SCHED exited with no runnable thread");
+    }
+    fmx_context_switch(&g_kthread_rsp[prev], g_kthread_rsp[next]);
+    fermix_os_panic("K5 SCHED resumed an exited thread");
+}
+
+static void wait_one_pit_tick(void) {
+    uint64_t start = g_pit_ticks;
+    while (g_pit_ticks == start) {
+        __asm__ volatile("sti; hlt" : : : "memory");
+    }
+}
+
+static void kworker_entry(int64_t tid) {
+    for (int64_t step = 0; step < K5_STEPS_PER_WORKER; step++) {
+        wait_one_pit_tick();
+        __asm__ volatile("cli" : : : "memory");
+        int64_t done = fermix_sched_record_work(&g_sched, tid);
+        if (done != step + 1) {
+            fermix_os_panic("K5 SCHED worker step accounting mismatch");
+        }
+        kthread_yield_locked();
+        __asm__ volatile("sti" : : : "memory");
+    }
+}
+
+static void kthread_prepare_stack(int64_t tid, void (*entry)(int64_t)) {
+    uint64_t *sp = (uint64_t *)(uintptr_t)(&g_kthread_stacks[tid][K5_STACK_SIZE]);
+    /* Initial frame popped by fmx_context_switch: r15, r14, r13, r12, rbx, rbp, ret RIP */
+    *(--sp) = (uint64_t)(uintptr_t)fmx_kthread_entry; /* ret target */
+    *(--sp) = 0ULL;                                   /* rbp */
+    *(--sp) = 0ULL;                                   /* rbx */
+    *(--sp) = (uint64_t)(uintptr_t)entry;             /* r12 = worker fn */
+    *(--sp) = (uint64_t)tid;                          /* r13 = tid arg */
+    *(--sp) = 0ULL;                                   /* r14 */
+    *(--sp) = 0ULL;                                   /* r15 */
+    g_kthread_rsp[tid] = (uint64_t)(uintptr_t)sp;
+}
+
+static void init_and_verify_k5_sched(void) {
+    int64_t unit_rc = fermix_sched_self_test();
+    if (unit_rc != 0) {
+        fermix_os_serial_write("[fermix-os] K5 SCHED unit self-test failed rc=");
+        serial_write_i64(unit_rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("K5 SCHED unit self-test failed");
+    }
+
+    if (fermix_sched_init(&g_sched, 1) != 0) {
+        fermix_os_panic("K5 SCHED init failed");
+    }
+
+    for (int64_t w = 1; w <= K5_NUM_WORKERS; w++) {
+        int64_t tid = fermix_sched_spawn(&g_sched, 1);
+        if (tid != w) {
+            fermix_os_panic("K5 SCHED worker spawn failed");
+        }
+        kthread_prepare_stack(tid, kworker_entry);
+    }
+
+    g_pit_ticks = 0;
+    g_sched_active = true;
+    pic_remap_and_unmask_irq0();
+    pit_init_hz(K5_PIT_HZ);
+
+    /* Drive round-robin scheduling until all worker threads complete. */
+    for (;;) {
+        __asm__ volatile("cli" : : : "memory");
+        if (fermix_sched_pending_workers(&g_sched) == 0) {
+            break;
+        }
+        kthread_yield_locked();
+    }
+
+    pic_mask_all();
+    g_sched_active = false;
+
+    int64_t reaped = fermix_sched_reap(&g_sched);
+    if (reaped != K5_NUM_WORKERS) {
+        fermix_os_panic("K5 SCHED reap count mismatch");
+    }
+
+    int64_t verify_rc = fermix_sched_verify_interleaving(&g_sched, K5_NUM_WORKERS, K5_STEPS_PER_WORKER);
+    if (verify_rc != 0) {
+        fermix_os_serial_write("[fermix-os] K5 SCHED interleaving verify failed rc=");
+        serial_write_i64(verify_rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("K5 SCHED interleaving verification failed");
+    }
+
+    fermix_os_serial_write("[fermix-os] K5 SCHED ok | pit_hz=");
+    serial_write_i64(K5_PIT_HZ);
+    fermix_os_serial_write(" ticks=");
+    serial_write_i64(fermix_sched_ticks(&g_sched));
+    fermix_os_serial_write(" threads=");
+    serial_write_i64(K5_NUM_WORKERS);
+    fermix_os_serial_write(" work=");
+    serial_write_i64(fermix_sched_work_done(&g_sched, 1));
+    fermix_os_serial_write("/");
+    serial_write_i64(fermix_sched_work_done(&g_sched, 2));
+    fermix_os_serial_write("/");
+    serial_write_i64(fermix_sched_work_done(&g_sched, 3));
+    fermix_os_serial_write(" rr_interleave=");
+    serial_write_i64(K5_NUM_WORKERS * K5_STEPS_PER_WORKER);
+    fermix_os_serial_write(" switches=");
+    serial_write_i64(fermix_sched_switches(&g_sched));
+    fermix_os_serial_write(" reaped=");
+    serial_write_i64(reaped);
+    fermix_os_serial_write(" PASS\n");
+}
+
 void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
     serial_init();
     fermix_os_serial_write("[fermix-os] x86_64 long mode active\n");
@@ -568,6 +771,9 @@ void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
 
     /* K4: Pure-Fermix slab + coalescing block kernel heap allocator */
     init_and_verify_k4_heap();
+
+    /* K5: 8259 PIC + PIT timer IRQ0 + pure-Fermix multi-kernel-thread round-robin scheduler */
+    init_and_verify_k5_sched();
 
     /* M0 baseline pure-Fermix entry point verification */
     int64_t total_frames = fermix_os_total_frames();

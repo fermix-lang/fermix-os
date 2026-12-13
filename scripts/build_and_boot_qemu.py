@@ -11,7 +11,7 @@ from pathlib import Path
 
 from bootstrap_compiler import ROOT, bootstrap_fermix1
 
-KERNEL_MODULES: tuple[str, ...] = ("pmm", "vmm", "heap", "kmain")
+KERNEL_MODULES: tuple[str, ...] = ("pmm", "vmm", "heap", "sched", "kmain")
 
 EXPECTED_SERIAL_LINES: tuple[str, ...] = (
     "[fermix-os] x86_64 long mode active",
@@ -19,6 +19,9 @@ EXPECTED_SERIAL_LINES: tuple[str, ...] = (
     "[fermix-os] K2 PMM ok | usable_frames=",
     "[fermix-os] K3 VMM ok | cr3_wx=1 #PF=14 cr2=0x402000 PASS",
     "[fermix-os] K4 HEAP ok | slab+coalesce+oob+double_free PASS",
+    "[fermix-os] K5 SCHED ok | pit_hz=200 ticks=",
+    "threads=3 work=4/4/4 rr_interleave=12",
+    "reaped=3 PASS",
     "[fermix-os] M1 ok | K1=IDT K2=PMM K3=VMM K4=HEAP PASS",
     "[fermix-os] boot ok | fermix_kmain=0x464d5830 | frames=256 PASS",
 )
@@ -72,6 +75,9 @@ def build_kernel(fermix_dir: Path | None, requested_cc: str | None) -> Path:
         rel_fmx = fmx_path.relative_to(ROOT)
         print(f"[fermix-os] checking & emitting {rel_fmx} via {tc.source_label}...")
         run([str(tc.fermix1), "check", str(fmx_path), str(diag_file)], cwd=ROOT)
+        diag_text = diag_file.read_text(encoding="utf-8").strip()
+        if diag_text:
+            raise RuntimeError(f"Fermix diagnostics for {rel_fmx}:\n{diag_text}")
         run([str(tc.fermix1), "emit", "--lib", str(fmx_path), str(out_prefix)], cwd=ROOT)
         run(
             [

@@ -42,6 +42,15 @@ SHA_PIN_RE = re.compile(r"^[^@]+@(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 CONVENTIONAL_TITLE_RE = re.compile(
     r"^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: .+"
 )
+LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
+FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
+INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
+STALE_SHA40_EN_RE = re.compile(r"40-char(?![^\n]*64-char)", re.IGNORECASE)
+STALE_SHA40_ZH_RE = re.compile(r"40\s*位(?![^\n]*64\s*位)")
+SHIM_TRACKING_RE = re.compile(r"fermix(?:-lang/fermix)?#32")
+STALE_M0_HEADER_RE = re.compile(
+    r"(?m)^##\s+(?:Current Milestone\s*·\s*M0\b|当前里程碑\s*·\s*M0\b)"
+)
 
 
 def check_required_and_forbidden_files(root: Path = ROOT) -> list[str]:
@@ -103,6 +112,69 @@ def check_actions_sha_pinning(root: Path = ROOT) -> list[str]:
     return errors
 
 
+
+def check_doc_ssot_invariants(root: Path = ROOT) -> list[str]:
+    """Verify kernel module docs, shim #32 tracking, SHA wording, and local markdown links."""
+    errors: list[str] = []
+
+    kernel_src = root / "kernel" / "src"
+    readme_en = root / "README.md"
+    readme_zh = root / "README.zh-CN.md"
+    if kernel_src.is_dir() and readme_en.is_file() and readme_zh.is_file():
+        en_text = readme_en.read_text(encoding="utf-8")
+        zh_text = readme_zh.read_text(encoding="utf-8")
+        for fmx in sorted(kernel_src.glob("*.fmx")):
+            rel = f"kernel/src/{fmx.name}"
+            if rel not in en_text:
+                errors.append(f"README.md missing kernel module inventory entry: `{rel}`")
+            if rel not in zh_text:
+                errors.append(f"README.zh-CN.md missing kernel module inventory entry: `{rel}`")
+        if STALE_M0_HEADER_RE.search(en_text):
+            errors.append("README.md has stale M0 current-milestone heading")
+        if STALE_M0_HEADER_RE.search(zh_text):
+            errors.append("README.zh-CN.md has stale M0 current-milestone heading")
+
+    shim_dir = root / "boot" / "freestanding_shim"
+    if shim_dir.is_dir():
+        for shim_file in sorted(shim_dir.iterdir()):
+            if not shim_file.is_file():
+                continue
+            shim_text = shim_file.read_text(encoding="utf-8")
+            if not SHIM_TRACKING_RE.search(shim_text):
+                rel = shim_file.relative_to(root).as_posix()
+                errors.append(
+                    f"{rel}: temporary freestanding shim must explicitly reference "
+                    "upstream `fermix#32`"
+                )
+
+    for rel in ("TOOLCHAIN.toml", "AGENTS.md", "README.md", "README.zh-CN.md"):
+        doc = root / rel
+        if not doc.is_file():
+            continue
+        for lineno, line in enumerate(doc.read_text(encoding="utf-8").splitlines(), start=1):
+            if STALE_SHA40_EN_RE.search(line) or STALE_SHA40_ZH_RE.search(line):
+                errors.append(
+                    f"{rel}:{lineno}: stale 40-char-only SHA wording "
+                    "(must document both 40-char SHA-1 and 64-char SHA-256)"
+                )
+
+    for rel in ("README.md", "README.zh-CN.md", "AGENTS.md"):
+        doc = root / rel
+        if not doc.is_file():
+            continue
+        stripped = INLINE_CODE_RE.sub("", FENCED_CODE_RE.sub("", doc.read_text(encoding="utf-8")))
+        for raw_target in LINK_RE.findall(stripped):
+            target = raw_target.strip().strip("<>").split()[0] if raw_target.strip() else ""
+            target = target.split("#", 1)[0]
+            if not target or re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target):
+                continue
+            candidate = Path(target.lstrip("/"))
+            if not (root / candidate).exists() and not (doc.parent / candidate).exists():
+                errors.append(f"{rel}: broken local markdown link `{target}`")
+
+    return errors
+
+
 def check_pr_metadata(pr_title: str, pr_body: str, pr_author: str = "") -> list[str]:
     if pr_author.strip() == "dependabot[bot]":
         return []
@@ -140,6 +212,7 @@ def main() -> int:
     all_errors.extend(check_toolchain_contract())
     all_errors.extend(check_kernel_fmx_hygiene())
     all_errors.extend(check_actions_sha_pinning())
+    all_errors.extend(check_doc_ssot_invariants())
     if "--check-pr" in sys.argv[1:]:
         all_errors.extend(
             check_pr_metadata(

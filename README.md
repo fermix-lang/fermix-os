@@ -18,13 +18,24 @@ Following the classic GNU architectural split, `fermix-lang` separates the compi
 | **OS Kernel (This Repo)** | **`fermix-lang/fermix-os`** | OS Kernel | Bare-metal `x86_64` kernel booted & regression-tested under QEMU |
 | **Formal Proofs** | [`fermix-lang/fermix-formal`](https://github.com/fermix-lang/fermix-formal) | Metatheory | Lean 4 memory-safety & MVS soundness proofs |
 
-## Current Milestone · M0 Bare-Metal Boot & Pure-Fermix Physical Frame Allocator
+## Current Milestone · M1 (K1–K4) Complete & M2 (K5 Scheduler + K6 SPSC) Active
 
-- **Zero-Rust toolchain integration**: Bootstraps the Stage-1 `fermix1` compiler directly from the auditable ISO C23 seed pinned in [`TOOLCHAIN.toml`](TOOLCHAIN.toml).
-- **Real `x86_64` long-mode boot**: Minimal Multiboot1 trampoline (`boot/x86_64/multiboot.S` + `linker.ld`) sets up 2 MiB identity-mapped page tables (`PML4` → `PDPT` → `PD`), switches to 64-bit Long Mode, initializes COM1 serial output (`0x3F8`), and hands control to `fermix_kmain()`.
-- **Pure-Fermix kernel logic (`kernel/src/kmain.fmx`)**: 100% safe Fermix (zero `raw(FFI)`, zero `extern "C"`, zero `libc`) implementing a bounds-checked 256-frame (1 MiB) physical frame bitmap allocator (`FrameAllocator`) with double-free detection, exhaustion handling, and deterministic `inout` state transitions.
-- **Explicit Phase-2 compiler gap tracking**: Until [`fermix-lang/fermix#32`](https://github.com/fermix-lang/fermix/issues/32) (`--freestanding`, pluggable `fermix_trap`, MMIO `volatile`, bare-metal `raw(Asm)`) ships, the minimal `boot/freestanding_shim/` header bridge routes `fermix1`'s default trap declarations to bare-metal `fermix_os_panic()`. No silent workarounds — every temporary shim line tracks `#32` for deletion.
-- **Automated QEMU CI**: Every push and PR builds `fermix-os.elf`, boots it headless in `qemu-system-x86_64`, verifies COM1 serial output, and checks the clean ISA debug-exit code (`33`).
+- **Zero-Rust toolchain integration**: Bootstraps the Stage-1 `fermix1` compiler directly from the auditable ISO C23 seed pinned by a 40-char (SHA-1) or 64-char (SHA-256) commit SHA in [`TOOLCHAIN.toml`](TOOLCHAIN.toml).
+- **Real `x86_64` long-mode boot & IDT (`M0` / `K1`)**: Minimal Multiboot1 trampoline (`boot/x86_64/multiboot.S`, `isr.S`, `hal.c`, `linker.ld`) enters 64-bit Long Mode, sets up GDT/TSS + IDT exception handlers (`#DE`/`#UD`/`#DF`/`#GP`/`#PF`), initializes COM1 serial (`0x3F8`), and hands control to pure-Fermix kernel subsystems.
+- **Pure-Fermix kernel subsystems (`M1` `K2–K4` & `M2` `K5–K6`)**: 100% safe Fermix (zero `raw(FFI)`, zero `extern "C"`, zero `libc`) covering physical memory management (`K2`), 4-level W^X page-table VMM (`K3`), Slab + coalescing kernel heap (`K4`), PIT timer + round-robin kernel thread scheduler (`K5`), and lock-free SPSC ring buffer dogfooded from `fermix-wheels` (`K6` partial).
+- **Explicit Phase-2 compiler gap tracking**: Until [`fermix-lang/fermix#32`](https://github.com/fermix-lang/fermix/issues/32) (`--freestanding`, pluggable `fermix_trap`, MMIO `volatile`, bare-metal `raw(Asm)`) ships, every temporary header under `boot/freestanding_shim/` explicitly references `fermix#32` and routes `fermix1`'s trap declarations to bare-metal `fermix_os_panic()`.
+- **Automated QEMU CI**: Every push and PR builds `fermix-os.elf`, boots it headless in `qemu-system-x86_64`, verifies COM1 serial output across M0–M2 self-tests, and checks the clean ISA debug-exit code (`33`).
+
+### Pure-Fermix Kernel Module Inventory (`kernel/src/*.fmx`)
+
+| Module | Milestone | Responsibility |
+| --- | --- | --- |
+| [`kernel/src/kmain.fmx`](kernel/src/kmain.fmx) | M0 | Bare-metal kernel entry (`fermix_kmain`) and bootstrap frame-allocator self-test |
+| [`kernel/src/pmm.fmx`](kernel/src/pmm.fmx) | M1 · K2 | Multiboot1 memory-map physical page frame allocator (up to 256 MiB / 65,536 frames) |
+| [`kernel/src/vmm.fmx`](kernel/src/vmm.fmx) | M1 · K3 | 4-level `x86_64` page-table manager (`PML4` → `PDPT` → `PD` → `PT`) with W^X enforcement |
+| [`kernel/src/heap.fmx`](kernel/src/heap.fmx) | M1 · K4 | Zero-`libc` Slab-32 / Slab-64 + coalescing block kernel heap allocator |
+| [`kernel/src/sched.fmx`](kernel/src/sched.fmx) | M2 · K5 | PIT timer tick accounting and deterministic round-robin kernel thread scheduler |
+| [`kernel/src/spsc.fmx`](kernel/src/spsc.fmx) | M2 · K6 | Lock-free SPSC ring buffer (`CAP = 64`) integrated from `fermix-wheels` (`fmx_spsc`) |
 
 ## Quick Start (Linux / WSL with GCC & QEMU)
 

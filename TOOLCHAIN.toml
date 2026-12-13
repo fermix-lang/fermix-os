@@ -1,5 +1,5 @@
 # Versioned compiler contract decoupling fermix-os from fermix-lang/fermix.
-# Update `ref` to a 40-char commit SHA from `fermix-lang/fermix` whenever adopting
+# Update `ref` to a 40-char (SHA-1) or 64-char (SHA-256) commit SHA from `fermix-lang/fermix` whenever adopting
 # new bare-metal compiler features (see fermix-lang/fermix#32).
 
 [compiler]

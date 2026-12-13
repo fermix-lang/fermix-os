@@ -10,6 +10,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import bootstrap_compiler as bc  # noqa: E402
+import build_and_boot_qemu as qemu_build  # noqa: E402
 import verify_governance as gov  # noqa: E402
 
 
@@ -25,6 +26,11 @@ class FermixOsHarnessTests(unittest.TestCase):
         self.assertEqual(gov.check_toolchain_contract(ROOT), [])
         self.assertEqual(gov.check_kernel_fmx_hygiene(ROOT), [])
         self.assertEqual(gov.check_actions_sha_pinning(ROOT), [])
+
+    def test_m1_kernel_modules_present_and_hygienic(self) -> None:
+        for mod in qemu_build.KERNEL_MODULES:
+            self.assertTrue((ROOT / "kernel" / "src" / f"{mod}.fmx").is_file())
+        self.assertEqual(gov.check_kernel_fmx_hygiene(ROOT), [])
 
     def test_pr_metadata_enforces_plain_zh_heading(self) -> None:
         ok = (

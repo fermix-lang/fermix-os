@@ -11,7 +11,7 @@ from pathlib import Path
 
 from bootstrap_compiler import ROOT, bootstrap_fermix1
 
-KERNEL_MODULES: tuple[str, ...] = ("pmm", "vmm", "heap", "sched", "kmain")
+KERNEL_MODULES: tuple[str, ...] = ("pmm", "vmm", "heap", "sched", "spsc", "kmain")
 
 EXPECTED_SERIAL_LINES: tuple[str, ...] = (
     "[fermix-os] x86_64 long mode active",
@@ -22,6 +22,8 @@ EXPECTED_SERIAL_LINES: tuple[str, ...] = (
     "[fermix-os] K5 SCHED ok | pit_hz=200 ticks=",
     "threads=3 work=4/4/4 rr_interleave=12",
     "reaped=3 PASS",
+    "[fermix-os] K6 SPSC ok | cap=64 msgs=96 wrap=1 dropped=2 empty_ok=1 csum=0x9f8a7a711d2352e5",
+    "reaped=2 PASS",
     "[fermix-os] M1 ok | K1=IDT K2=PMM K3=VMM K4=HEAP PASS",
     "[fermix-os] boot ok | fermix_kmain=0x464d5830 | frames=256 PASS",
 )

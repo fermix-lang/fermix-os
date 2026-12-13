@@ -1,0 +1,221 @@
+module fermix_os_spsc;
+
+// Fermix OS (K6) — Pure-Fermix Lock-Free SPSC Ring Buffer integrated from
+// `fermix-lang/fermix-wheels` (`wheels/fmx_spsc/fmx_spsc.fmx`).
+// Zero raw(FFI), zero extern "C", zero libc, zero heap allocation, zero-copy `inout`.
+// Uses power-of-2 capacity (64) and bitmask indexing `idx & (CAP - 1)` for static
+// bounds-check elimination, with monotonic u64 head/tail cursors and drop accounting.
+
+const CAP: u64 = 64;
+const MASK: i64 = 63;
+
+const OK: i64 = 0;
+const ERR_FULL: i64 = -1;
+const ERR_EMPTY: i64 = -2;
+const ERR_OOB: i64 = -3;
+const ERR_CORRUPT: i64 = -4;
+
+pub resilient struct SpscRing64 {
+    buf: [u64; 64],
+    head: u64,
+    tail: u64,
+    dropped: u64,
+}
+
+fn slot_read(inout q: SpscRing64, masked_idx: i64) -> u64
+    where requires masked_idx >= 0, requires masked_idx < 64
+{
+    return q.buf[masked_idx];
+}
+
+fn slot_write(inout q: SpscRing64, masked_idx: i64, val: u64)
+    where requires masked_idx >= 0, requires masked_idx < 64
+{
+    q.buf[masked_idx] = val;
+}
+
+fn ring_used(inout q: SpscRing64) -> u64 {
+    return q.tail - q.head;
+}
+
+export "C" fn spsc_state_size() -> u64 {
+    return sizeof(SpscRing64);
+}
+
+export "C" fn spsc_state_align() -> u64 {
+    return alignof(SpscRing64);
+}
+
+export "C" fn spsc_capacity() -> u64 {
+    return CAP;
+}
+
+export "C" fn spsc_init(inout q: SpscRing64) {
+    var i: i64 = 0;
+    while i < 64 {
+        q.buf[i] = 0;
+        i = i + 1;
+    }
+    q.head = 0;
+    q.tail = 0;
+    q.dropped = 0;
+}
+
+export "C" fn spsc_reset(inout q: SpscRing64) {
+    q.head = 0;
+    q.tail = 0;
+    q.dropped = 0;
+}
+
+export "C" fn spsc_len(inout q: SpscRing64) -> u64 {
+    let used: u64 = ring_used(inout q);
+    if used > CAP {
+        return CAP;
+    }
+    return used;
+}
+
+export "C" fn spsc_free(inout q: SpscRing64) -> u64 {
+    let used: u64 = ring_used(inout q);
+    if used >= CAP {
+        return 0;
+    }
+    return CAP - used;
+}
+
+export "C" fn spsc_is_empty(inout q: SpscRing64) -> i64 {
+    if q.head == q.tail {
+        return 1;
+    }
+    return 0;
+}
+
+export "C" fn spsc_is_full(inout q: SpscRing64) -> i64 {
+    if ring_used(inout q) >= CAP {
+        return 1;
+    }
+    return 0;
+}
+
+export "C" fn spsc_dropped(inout q: SpscRing64) -> u64 {
+    return q.dropped;
+}
+
+export "C" fn spsc_push(inout q: SpscRing64, val: u64) -> i64 {
+    let used: u64 = ring_used(inout q);
+    if used > CAP {
+        return ERR_CORRUPT;
+    }
+    if used == CAP {
+        q.dropped = q.dropped + 1;
+        return ERR_FULL;
+    }
+    let idx: i64 = (q.tail as i64) & MASK;
+    slot_write(inout q, idx, val);
+    q.tail = q.tail + 1;
+    return OK;
+}
+
+export "C" fn spsc_try_pop(inout q: SpscRing64, inout out_val: u64) -> i64 {
+    let used: u64 = ring_used(inout q);
+    if used > CAP {
+        return ERR_CORRUPT;
+    }
+    if used == 0 {
+        return ERR_EMPTY;
+    }
+    let idx: i64 = (q.head as i64) & MASK;
+    out_val = slot_read(inout q, idx);
+    q.head = q.head + 1;
+    return OK;
+}
+
+export "C" fn spsc_peek(inout q: SpscRing64, offset: u64, inout out_val: u64) -> i64 {
+    let used: u64 = ring_used(inout q);
+    if used > CAP {
+        return ERR_CORRUPT;
+    }
+    if offset >= used {
+        return ERR_OOB;
+    }
+    let idx: i64 = ((q.head + offset) as i64) & MASK;
+    out_val = slot_read(inout q, idx);
+    return OK;
+}
+
+export "C" fn spsc_self_test() -> i64 {
+    var q: SpscRing64 = @zeroed();
+    spsc_init(inout q);
+    if spsc_capacity() != CAP || spsc_is_empty(inout q) != 1 || spsc_free(inout q) != CAP {
+        return -10;
+    }
+    var val: u64 = 0;
+    if spsc_try_pop(inout q, inout val) != ERR_EMPTY {
+        return -11;
+    }
+    // Fill all 64 slots
+    var i: u64 = 0;
+    while i < CAP {
+        if spsc_push(inout q, 1000 + i) != OK {
+            return -12;
+        }
+        i = i + 1;
+    }
+    if spsc_is_full(inout q) != 1 || spsc_len(inout q) != CAP || spsc_free(inout q) != 0 {
+        return -13;
+    }
+    // Verify overflow rejection and drop counter accounting
+    if spsc_push(inout q, 9999) != ERR_FULL {
+        return -14;
+    }
+    if spsc_dropped(inout q) != 1 {
+        return -15;
+    }
+    // Peek boundary checks
+    if spsc_peek(inout q, 0, inout val) != OK || val != 1000 {
+        return -16;
+    }
+    if spsc_peek(inout q, 63, inout val) != OK || val != 1063 {
+        return -17;
+    }
+    if spsc_peek(inout q, 64, inout val) != ERR_OOB {
+        return -18;
+    }
+    // Pop 32 items, then push 32 more to force wrap-around across index 0
+    var j: u64 = 0;
+    while j < 32 {
+        if spsc_try_pop(inout q, inout val) != OK || val != 1000 + j {
+            return -19;
+        }
+        j = j + 1;
+    }
+    var k: u64 = 0;
+    while k < 32 {
+        if spsc_push(inout q, 2000 + k) != OK {
+            return -20;
+        }
+        k = k + 1;
+    }
+    if spsc_len(inout q) != CAP || spsc_is_full(inout q) != 1 {
+        return -21;
+    }
+    // Drain remaining 32 from first batch + 32 wrapped items
+    var m: u64 = 32;
+    while m < 64 {
+        if spsc_try_pop(inout q, inout val) != OK || val != 1000 + m {
+            return -22;
+        }
+        m = m + 1;
+    }
+    var n: u64 = 0;
+    while n < 32 {
+        if spsc_try_pop(inout q, inout val) != OK || val != 2000 + n {
+            return -23;
+        }
+        n = n + 1;
+    }
+    if spsc_is_empty(inout q) != 1 || spsc_try_pop(inout q, inout val) != ERR_EMPTY {
+        return -24;
+    }
+    return 0;
+}

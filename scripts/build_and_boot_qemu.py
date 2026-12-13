@@ -169,11 +169,18 @@ def boot_in_qemu(kernel_elf: Path) -> None:
     if proc.returncode != EXPECTED_QEMU_EXIT_CODE:
         diag = ""
         if qemu_log.is_file():
-            log_tail = qemu_log.read_text(encoding="utf-8")[-2000:]
-            diag += "\n--- QEMU INT/RESET LOG (tail) ---\n" + log_tail
-        kmain_c = kernel_elf.parent / "kmain.c"
-        if kmain_c.is_file():
-            diag += "\n--- EMITTED kmain.c ---\n" + kmain_c.read_text(encoding="utf-8")
+            log_text = qemu_log.read_text(encoding="utf-8")
+            diag += "\n--- QEMU INT/RESET LOG (head) ---\n" + log_text[:2500]
+        objdump_bin = shutil.which("objdump")
+        elf64 = kernel_elf.parent / "fermix-os-64.elf"
+        if objdump_bin and elf64.is_file():
+            dis = subprocess.run(
+                [objdump_bin, "-d", str(elf64)],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+            diag += "\n--- OBJDUMP (tail) ---\n" + dis.stdout[-3000:]
         raise RuntimeError(
             f"QEMU exited with {proc.returncode}, expected {EXPECTED_QEMU_EXIT_CODE}{diag}"
         )

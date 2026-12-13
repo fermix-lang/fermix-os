@@ -1,8 +1,9 @@
 /* Fermix OS — Minimal Multiboot1 -> x86_64 Long Mode Trampoline.
  *
- * Sets up 2 MiB identity-mapped page tables (first 1 GiB), enables PAE +
- * IA32_EFER.LME + Paging, loads a flat 64-bit GDT, and transfers control to
- * `kentry_x86_64` in 64-bit long mode.
+ * Preserves Multiboot1 magic (EAX) and multiboot_info_t physical address (EBX),
+ * sets up bootstrap 2 MiB identity-mapped page tables (first 1 GiB), enables
+ * PAE + IA32_EFER.{LME,NXE} + Paging, loads a bootstrap 64-bit GDT, and
+ * transfers control to `kentry_x86_64(mb_magic, mb_info_addr)` in long mode.
  */
 
 .section .multiboot, "a"
@@ -24,9 +25,18 @@ pd_table:
     .skip 4096
 
 .align 16
+.global stack_bottom
+.global stack_top
 stack_bottom:
-    .skip 16384
+    .skip 262144
 stack_top:
+
+.align 16
+.global ist1_stack_bottom
+.global ist1_stack_top
+ist1_stack_bottom:
+    .skip 16384
+ist1_stack_top:
 
 .section .rodata
 .align 8
@@ -47,6 +57,10 @@ gdt64_ptr:
 
 _start32:
     cli
+
+    /* Preserve Multiboot1 magic (EAX -> ESI) and info pointer (EBX -> EBP). */
+    movl %eax, %esi
+    movl %ebx, %ebp
 
     /* Zero PML4, PDPT, and PD tables (3 * 4096 bytes) */
     movl $pml4_table, %edi
@@ -85,10 +99,10 @@ _start32:
     orl $(1 << 5), %eax
     movl %eax, %cr4
 
-    /* Enable Long Mode (LME) in IA32_EFER MSR (0xC0000080) */
+    /* Enable Long Mode (LME, bit 8) and No-Execute (NXE, bit 11) in IA32_EFER */
     movl $0xC0000080, %ecx
     rdmsr
-    orl $(1 << 8), %eax
+    orl $((1 << 8) | (1 << 11)), %eax
     wrmsr
 
     /* Enable Paging in CR0 */
@@ -110,6 +124,10 @@ _start64:
     movw %ax, %gs
 
     movabsq $stack_top, %rsp
+
+    /* Pass Multiboot1 magic (EDI) and info physical address (ESI) to C HAL. */
+    movl %esi, %edi
+    movl %ebp, %esi
     xorq %rbp, %rbp
 
     call kentry_x86_64

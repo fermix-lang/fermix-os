@@ -11,7 +11,17 @@ from pathlib import Path
 
 from bootstrap_compiler import ROOT, bootstrap_fermix1
 
-EXPECTED_BOOT_LINE = "[fermix-os] boot ok | fermix_kmain=0x464d5830 | frames=256 PASS"
+KERNEL_MODULES: tuple[str, ...] = ("pmm", "vmm", "heap", "kmain")
+
+EXPECTED_SERIAL_LINES: tuple[str, ...] = (
+    "[fermix-os] x86_64 long mode active",
+    "[fermix-os] K1 GDT/TSS/IDT ok | #DE=0 #UD=6 PASS",
+    "[fermix-os] K2 PMM ok | usable_frames=",
+    "[fermix-os] K3 VMM ok | cr3_wx=1 #PF=14 cr2=0x402000 PASS",
+    "[fermix-os] K4 HEAP ok | slab+coalesce+oob+double_free PASS",
+    "[fermix-os] M1 ok | K1=IDT K2=PMM K3=VMM K4=HEAP PASS",
+    "[fermix-os] boot ok | fermix_kmain=0x464d5830 | frames=256 PASS",
+)
 EXPECTED_QEMU_EXIT_CODE = 33  # isa-debug-exit: ((0x10 << 1) | 1)
 
 
@@ -29,15 +39,6 @@ def build_kernel(fermix_dir: Path | None, requested_cc: str | None) -> Path:
     tc = bootstrap_fermix1(root=ROOT, fermix_dir=fermix_dir, requested_cc=requested_cc)
     build_dir = ROOT / "build"
     build_dir.mkdir(parents=True, exist_ok=True)
-
-    kmain_fmx = ROOT / "kernel" / "src" / "kmain.fmx"
-    diag_file = build_dir / "kmain.diag"
-    kmain_prefix = build_dir / "kmain"
-    kmain_c = build_dir / "kmain.c"
-
-    print(f"[fermix-os] checking & emitting {kmain_fmx.relative_to(ROOT)} via {tc.source_label}...")
-    run([str(tc.fermix1), "check", str(kmain_fmx), str(diag_file)], cwd=ROOT)
-    run([str(tc.fermix1), "emit", "--lib", str(kmain_fmx), str(kmain_prefix)], cwd=ROOT)
 
     freestanding_cflags = [
         *tc.cc,
@@ -60,36 +61,49 @@ def build_kernel(fermix_dir: Path | None, requested_cc: str | None) -> Path:
         "-Werror",
     ]
 
-    boot_asm = ROOT / "boot" / "x86_64" / "multiboot.S"
-    hal_c = ROOT / "boot" / "x86_64" / "hal.c"
     shim_inc = ROOT / "boot" / "freestanding_shim"
+    kernel_objs: list[Path] = []
+    for mod in KERNEL_MODULES:
+        fmx_path = ROOT / "kernel" / "src" / f"{mod}.fmx"
+        diag_file = build_dir / f"{mod}.diag"
+        out_prefix = build_dir / mod
+        out_c = build_dir / f"{mod}.c"
+        out_o = build_dir / f"{mod}.o"
+        rel_fmx = fmx_path.relative_to(ROOT)
+        print(f"[fermix-os] checking & emitting {rel_fmx} via {tc.source_label}...")
+        run([str(tc.fermix1), "check", str(fmx_path), str(diag_file)], cwd=ROOT)
+        run([str(tc.fermix1), "emit", "--lib", str(fmx_path), str(out_prefix)], cwd=ROOT)
+        run(
+            [
+                *freestanding_cflags,
+                f"-I{shim_inc}",
+                f"-I{build_dir}",
+                "-c",
+                str(out_c),
+                "-o",
+                str(out_o),
+            ],
+            cwd=ROOT,
+        )
+        kernel_objs.append(out_o)
+
+    boot_asm = ROOT / "boot" / "x86_64" / "multiboot.S"
+    isr_asm = ROOT / "boot" / "x86_64" / "isr.S"
+    hal_c = ROOT / "boot" / "x86_64" / "hal.c"
     linker_ld = ROOT / "boot" / "x86_64" / "linker.ld"
 
     boot_o = build_dir / "multiboot.o"
+    isr_o = build_dir / "isr.o"
     hal_o = build_dir / "hal.o"
-    kmain_o = build_dir / "kmain.o"
     elf64 = build_dir / "fermix-os-64.elf"
     elf_mb = build_dir / "fermix-os.elf"
 
-    print("[fermix-os] assembling x86_64 Multiboot1 long-mode trampoline...")
+    print("[fermix-os] assembling x86_64 Multiboot1 trampoline & ISR stubs...")
     run([*tc.cc, "-m64", "-c", str(boot_asm), "-o", str(boot_o)], cwd=ROOT)
+    run([*tc.cc, "-m64", "-c", str(isr_asm), "-o", str(isr_o)], cwd=ROOT)
 
     print("[fermix-os] compiling minimal x86_64 HAL...")
-    run([*freestanding_cflags, "-c", str(hal_c), "-o", str(hal_o)], cwd=ROOT)
-
-    print("[fermix-os] compiling pure-Fermix kernel (freestanding, zero libc)...")
-    run(
-        [
-            *freestanding_cflags,
-            f"-I{shim_inc}",
-            f"-I{build_dir}",
-            "-c",
-            str(kmain_c),
-            "-o",
-            str(kmain_o),
-        ],
-        cwd=ROOT,
-    )
+    run([*freestanding_cflags, f"-I{build_dir}", "-c", str(hal_c), "-o", str(hal_o)], cwd=ROOT)
 
     ld_bin = shutil.which("ld")
     objcopy_bin = shutil.which("objcopy")
@@ -108,8 +122,9 @@ def build_kernel(fermix_dir: Path | None, requested_cc: str | None) -> Path:
             "-T",
             str(linker_ld),
             str(boot_o),
+            str(isr_o),
             str(hal_o),
-            str(kmain_o),
+            *(str(obj) for obj in kernel_objs),
             "-o",
             str(elf64),
         ],
@@ -174,22 +189,13 @@ def boot_in_qemu(kernel_elf: Path) -> None:
                 for ln in qemu_log.read_text(encoding="utf-8").splitlines()
                 if any(k in ln for k in ("check_exception", "v=", "IP=", "CR2="))
             ]
-            diag += "\n--- QEMU EXCEPTIONS ---\n" + "\n".join(log_lines[:30])
-        objdump_bin = shutil.which("objdump")
-        elf64 = kernel_elf.parent / "fermix-os-64.elf"
-        if objdump_bin and elf64.is_file():
-            dis = subprocess.run(
-                [objdump_bin, "-d", "--disassemble=frame_alloc", str(elf64)],
-                check=False,
-                capture_output=True,
-                text=True,
-            )
-            diag += "\n--- OBJDUMP frame_alloc ---\n" + dis.stdout[:3000]
+            diag += "\n--- QEMU EXCEPTIONS ---\n" + "\n".join(log_lines[:40])
         raise RuntimeError(
             f"QEMU exited with {proc.returncode}, expected {EXPECTED_QEMU_EXIT_CODE}{diag}"
         )
-    if EXPECTED_BOOT_LINE not in output:
-        raise RuntimeError(f"Missing expected serial boot line: {EXPECTED_BOOT_LINE!r}")
+    for expected in EXPECTED_SERIAL_LINES:
+        if expected not in output:
+            raise RuntimeError(f"Missing expected serial boot line: {expected!r}")
     print("[fermix-os] QEMU BARE-METAL BOOT VERIFICATION PASSED")
 
 

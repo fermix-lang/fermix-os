@@ -1,14 +1,119 @@
-/* Fermix OS — Minimal x86_64 Hardware Abstraction Layer (COM1 UART + QEMU exit).
+/* Fermix OS — Minimal x86_64 Hardware Abstraction Layer (GDT/TSS, IDT, COM1,
+ * Multiboot1 mmap handoff, CR3/CR0.WP/INVLPG, and QEMU debug-exit).
  *
  * Kept intentionally tiny until fermix-lang/fermix#32 delivers bare-metal
  * `raw(Asm)`, MMIO `volatile`, `--freestanding`, and pluggable `fermix_trap`.
  */
 
+#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
-extern int64_t fermix_kmain(void);
-extern int64_t fermix_os_total_frames(void);
+#include "heap.h"
+#include "kmain.h"
+#include "pmm.h"
+#include "vmm.h"
+
+/* Linker-exported page-aligned kernel section symbols. */
+extern char __kernel_start[];
+extern char __text_start[];
+extern char __text_end[];
+extern char __rodata_start[];
+extern char __rodata_end[];
+extern char __data_start[];
+extern char __kernel_end[];
+extern char stack_top[];
+extern char ist1_stack_top[];
+
+/* Assembly helpers in boot/x86_64/isr.S. */
+extern uint64_t isr_stub_table[32];
+extern void isr_stub_default(void);
+extern void hal_load_gdt_and_tss(const void *gdtr, uint16_t tss_selector);
+extern void hal_test_trigger_de(void);
+extern char hal_test_de_fault_rip[];
+extern char hal_test_de_resume_rip[];
+extern void hal_test_trigger_ud(void);
+extern char hal_test_ud_fault_rip[];
+extern char hal_test_ud_resume_rip[];
+extern void hal_test_trigger_pf(uint64_t unmapped_addr);
+extern char hal_test_pf_fault_rip[];
+extern char hal_test_pf_resume_rip[];
+
+typedef struct __attribute__((packed)) {
+    uint16_t limit;
+    uint64_t base;
+} DescriptorTablePtr;
+
+typedef struct __attribute__((packed)) {
+    uint32_t reserved0;
+    uint64_t rsp[3];
+    uint64_t reserved1;
+    uint64_t ist[7];
+    uint64_t reserved2;
+    uint16_t reserved3;
+    uint16_t iomap_base;
+} Tss64;
+
+typedef struct __attribute__((packed)) {
+    uint16_t offset_low;
+    uint16_t selector;
+    uint8_t ist;
+    uint8_t type_attr;
+    uint16_t offset_mid;
+    uint32_t offset_high;
+    uint32_t zero;
+} IdtEntry;
+
+typedef struct __attribute__((packed)) {
+    uint64_t rax, rbx, rcx, rdx, rsi, rdi, rbp;
+    uint64_t r8, r9, r10, r11, r12, r13, r14, r15;
+    uint64_t vector;
+    uint64_t error_code;
+    uint64_t rip;
+    uint64_t cs;
+    uint64_t rflags;
+    uint64_t rsp;
+    uint64_t ss;
+} TrapFrame;
+
+typedef struct __attribute__((packed)) {
+    uint32_t flags;
+    uint32_t mem_lower;
+    uint32_t mem_upper;
+    uint32_t boot_device;
+    uint32_t cmdline;
+    uint32_t mods_count;
+    uint32_t mods_addr;
+    uint32_t syms[4];
+    uint32_t mmap_length;
+    uint32_t mmap_addr;
+} MultibootInfo;
+
+typedef struct __attribute__((packed)) {
+    uint32_t size;
+    uint64_t addr;
+    uint64_t len;
+    uint32_t type;
+} MultibootMmapEntry;
+
+/* Static hardware tables and pure-Fermix kernel subsystem state in .bss. */
+static uint64_t g_gdt[7] __attribute__((aligned(16)));
+static Tss64 g_tss __attribute__((aligned(16)));
+static IdtEntry g_idt[256] __attribute__((aligned(16)));
+
+static PhysFrameAllocator g_pmm __attribute__((aligned(64)));
+static VmmPageTables g_vmm __attribute__((aligned(4096)));
+static KernelHeap g_heap __attribute__((aligned(64)));
+
+/* Controlled exception self-test state. */
+static volatile bool g_exc_test_active = false;
+static volatile uint64_t g_exc_expected_vec = 0;
+static volatile uint64_t g_exc_expected_rip = 0;
+static volatile uint64_t g_exc_resume_rip = 0;
+static volatile bool g_exc_caught = false;
+static volatile uint64_t g_exc_observed_vec = 0;
+static volatile uint64_t g_exc_observed_err = 0;
+static volatile uint64_t g_exc_observed_cr2 = 0;
 
 static inline void outb(uint16_t port, uint8_t val) {
     __asm__ volatile("outb %0, %1" : : "a"(val), "Nd"(port));
@@ -18,6 +123,27 @@ static inline uint8_t inb(uint16_t port) {
     uint8_t ret = 0;
     __asm__ volatile("inb %1, %0" : "=a"(ret) : "Nd"(port));
     return ret;
+}
+
+static inline uint64_t read_cr2(void) {
+    uint64_t val = 0;
+    __asm__ volatile("movq %%cr2, %0" : "=r"(val));
+    return val;
+}
+
+static inline void write_cr3(uint64_t pml4_phys) {
+    __asm__ volatile("movq %0, %%cr3" : : "r"(pml4_phys) : "memory");
+}
+
+static inline void enable_cr0_wp(void) {
+    uint64_t cr0 = 0;
+    __asm__ volatile("movq %%cr0, %0" : "=r"(cr0));
+    cr0 |= (1ULL << 16); /* CR0.WP: enforce read-only pages in Ring 0 */
+    __asm__ volatile("movq %0, %%cr0" : : "r"(cr0) : "memory");
+}
+
+static inline void invlpg_addr(uint64_t va) {
+    __asm__ volatile("invlpg (%0)" : : "r"(va) : "memory");
 }
 
 static void serial_init(void) {
@@ -121,14 +247,334 @@ void *memcpy(void *restrict dst, const void *restrict src, size_t n) {
     return dst;
 }
 
-void kentry_x86_64(void) {
+static const char *exception_mnemonic(uint64_t vec) {
+    switch (vec) {
+        case 0:  return "#DE";
+        case 6:  return "#UD";
+        case 8:  return "#DF";
+        case 13: return "#GP";
+        case 14: return "#PF";
+        default: return "#EXC";
+    }
+}
+
+void x86_64_exception_handler(TrapFrame *tf) {
+    uint64_t cr2 = (tf->vector == 14ULL) ? read_cr2() : 0ULL;
+
+    fermix_os_serial_write("[fermix-os] EXC vector=");
+    serial_write_i64((int64_t)tf->vector);
+    fermix_os_serial_write(" (");
+    fermix_os_serial_write(exception_mnemonic(tf->vector));
+    fermix_os_serial_write(") err=");
+    serial_write_hex64(tf->error_code);
+    fermix_os_serial_write(" rip=");
+    serial_write_hex64(tf->rip);
+    if (tf->vector == 14ULL) {
+        fermix_os_serial_write(" cr2=");
+        serial_write_hex64(cr2);
+    }
+    fermix_os_serial_write("\n");
+
+    if (g_exc_test_active && tf->vector == g_exc_expected_vec && tf->rip == g_exc_expected_rip) {
+        g_exc_caught = true;
+        g_exc_observed_vec = tf->vector;
+        g_exc_observed_err = tf->error_code;
+        g_exc_observed_cr2 = cr2;
+        tf->rip = g_exc_resume_rip;
+        return;
+    }
+
+    fermix_os_panic("unhandled CPU exception");
+}
+
+static void gdt_tss_init(void) {
+    memset(&g_tss, 0, sizeof(g_tss));
+    g_tss.rsp[0] = (uint64_t)(uintptr_t)stack_top;
+    g_tss.ist[0] = (uint64_t)(uintptr_t)ist1_stack_top; /* IST1 for #DF */
+    g_tss.iomap_base = (uint16_t)sizeof(g_tss);
+
+    uint64_t tss_base = (uint64_t)(uintptr_t)&g_tss;
+    uint64_t tss_limit = (uint64_t)(sizeof(g_tss) - 1U);
+
+    g_gdt[0] = 0x0000000000000000ULL; /* 0x00: Null */
+    g_gdt[1] = 0x00AF9A000000FFFFULL; /* 0x08: Kernel CS (64-bit RX) */
+    g_gdt[2] = 0x00AF92000000FFFFULL; /* 0x10: Kernel DS (64-bit RW) */
+    g_gdt[3] = 0x00AFF2000000FFFFULL; /* 0x18: User DS */
+    g_gdt[4] = 0x00AFFA000000FFFFULL; /* 0x20: User CS */
+    /* 0x28..0x30: 16-byte 64-bit Available TSS descriptor (type=0x9, P=1) */
+    g_gdt[5] = (tss_limit & 0xFFFFULL)
+             | ((tss_base & 0xFFFFFFULL) << 16)
+             | (0x89ULL << 40)
+             | (((tss_limit >> 16) & 0xFULL) << 48)
+             | (((tss_base >> 24) & 0xFFULL) << 56);
+    g_gdt[6] = (tss_base >> 32) & 0xFFFFFFFFULL;
+
+    DescriptorTablePtr gdtr = {
+        .limit = (uint16_t)(sizeof(g_gdt) - 1U),
+        .base = (uint64_t)(uintptr_t)g_gdt,
+    };
+    hal_load_gdt_and_tss(&gdtr, 0x28U);
+}
+
+static void idt_set_gate(uint8_t vec, uint64_t handler, uint8_t ist) {
+    g_idt[vec].offset_low = (uint16_t)(handler & 0xFFFFULL);
+    g_idt[vec].selector = 0x08U;
+    g_idt[vec].ist = ist & 0x7U;
+    g_idt[vec].type_attr = 0x8EU; /* Present | DPL=0 | 64-bit Interrupt Gate */
+    g_idt[vec].offset_mid = (uint16_t)((handler >> 16) & 0xFFFFULL);
+    g_idt[vec].offset_high = (uint32_t)((handler >> 32) & 0xFFFFFFFFULL);
+    g_idt[vec].zero = 0U;
+}
+
+static void idt_init(void) {
+    uint64_t def_handler = (uint64_t)(uintptr_t)isr_stub_default;
+    for (uint32_t i = 0; i < 256U; i++) {
+        idt_set_gate((uint8_t)i, def_handler, 0U);
+    }
+    for (uint32_t i = 0; i < 32U; i++) {
+        uint8_t ist = (i == 8U) ? 1U : 0U; /* Use IST1 for #DF (vector 8) */
+        idt_set_gate((uint8_t)i, isr_stub_table[i], ist);
+    }
+    DescriptorTablePtr idtr = {
+        .limit = (uint16_t)(sizeof(g_idt) - 1U),
+        .base = (uint64_t)(uintptr_t)g_idt,
+    };
+    __asm__ volatile("lidt (%0)" : : "r"(&idtr) : "memory");
+}
+
+static bool run_k1_exception_tests(void) {
+    /* Test #DE (vector 0) */
+    g_exc_caught = false;
+    g_exc_expected_vec = 0ULL;
+    g_exc_expected_rip = (uint64_t)(uintptr_t)hal_test_de_fault_rip;
+    g_exc_resume_rip = (uint64_t)(uintptr_t)hal_test_de_resume_rip;
+    g_exc_test_active = true;
+    hal_test_trigger_de();
+    g_exc_test_active = false;
+    if (!g_exc_caught || g_exc_observed_vec != 0ULL) {
+        return false;
+    }
+
+    /* Test #UD (vector 6) */
+    g_exc_caught = false;
+    g_exc_expected_vec = 6ULL;
+    g_exc_expected_rip = (uint64_t)(uintptr_t)hal_test_ud_fault_rip;
+    g_exc_resume_rip = (uint64_t)(uintptr_t)hal_test_ud_resume_rip;
+    g_exc_test_active = true;
+    hal_test_trigger_ud();
+    g_exc_test_active = false;
+    if (!g_exc_caught || g_exc_observed_vec != 6ULL) {
+        return false;
+    }
+
+    return true;
+}
+
+static void init_k2_pmm_from_multiboot(uint32_t mb_magic, uint32_t mb_info_addr) {
+    fermix_pmm_init(&g_pmm);
+
+    if (mb_magic != 0x2BADB002U || mb_info_addr == 0U) {
+        fermix_os_panic("K2: invalid Multiboot1 magic/info pointer");
+    }
+
+    const MultibootInfo *mbi = (const MultibootInfo *)(uintptr_t)mb_info_addr;
+    if ((mbi->flags & (1U << 6)) == 0U || mbi->mmap_length == 0U) {
+        fermix_os_panic("K2: Multiboot1 mmap missing");
+    }
+
+    uint64_t cursor = (uint64_t)mbi->mmap_addr;
+    uint64_t end = cursor + (uint64_t)mbi->mmap_length;
+    while (cursor < end) {
+        const MultibootMmapEntry *ent = (const MultibootMmapEntry *)(uintptr_t)cursor;
+        if (ent->type == 1U && ent->len > 0ULL && ent->addr < 0x10000000ULL) {
+            fermix_pmm_add_usable_region(&g_pmm, (int64_t)ent->addr, (int64_t)ent->len);
+        }
+        uint64_t step = (uint64_t)ent->size + 4ULL;
+        if (step < 24ULL) {
+            break;
+        }
+        cursor += step;
+    }
+
+    /* Reserve low 1 MiB, kernel image, and Multiboot metadata. */
+    int64_t kstart = (int64_t)(uintptr_t)__kernel_start;
+    int64_t kend = (int64_t)(uintptr_t)__kernel_end;
+    fermix_pmm_reserve_region(&g_pmm, 0, 0x00100000LL);
+    fermix_pmm_reserve_region(&g_pmm, kstart, kend - kstart);
+    fermix_pmm_reserve_region(&g_pmm, (int64_t)mb_info_addr, (int64_t)sizeof(MultibootInfo));
+    fermix_pmm_reserve_region(&g_pmm, (int64_t)mbi->mmap_addr, (int64_t)mbi->mmap_length);
+
+    int64_t rc = fermix_pmm_self_test(&g_pmm, kend);
+    if (rc != 0) {
+        fermix_os_serial_write("[fermix-os] K2 PMM self-test failed rc=");
+        serial_write_i64(rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("K2 PMM self-test failed");
+    }
+
+    fermix_os_serial_write("[fermix-os] K2 PMM ok | usable_frames=");
+    serial_write_i64(fermix_pmm_usable_count(&g_pmm));
+    fermix_os_serial_write(" free_frames=");
+    serial_write_i64(fermix_pmm_free_count(&g_pmm));
+    fermix_os_serial_write(" PASS\n");
+}
+
+static void init_and_verify_k3_vmm(void) {
+    int64_t pool_phys = (int64_t)(uintptr_t)&g_vmm.entries[0];
+    if (fermix_vmm_init(&g_vmm, pool_phys) != 0) {
+        fermix_os_panic("K3 VMM init failed");
+    }
+
+    int64_t text_s = (int64_t)(uintptr_t)__text_start;
+    int64_t text_e = (int64_t)(uintptr_t)__text_end;
+    int64_t ro_s = (int64_t)(uintptr_t)__rodata_start;
+    int64_t ro_e = (int64_t)(uintptr_t)__rodata_end;
+    int64_t data_s = (int64_t)(uintptr_t)__data_start;
+
+    /* Identity-map first 4 MiB in 4 KiB pages with strict W^X permissions. */
+    for (int64_t addr = 0; addr < 0x00400000LL; addr += 4096LL) {
+        int64_t perm = 3; /* PERM_RW_NX */
+        if (addr >= text_s && addr < text_e) {
+            perm = 1; /* PERM_RX (.text) */
+        } else if (addr >= ro_s && addr < ro_e) {
+            perm = 2; /* PERM_RO_NX (.rodata) */
+        }
+        if (fermix_vmm_map_4k(&g_vmm, addr, addr, perm) != 0) {
+            fermix_os_panic("K3 VMM 4K map failed");
+        }
+    }
+
+    /* Leave [0x00400000, 0x00600000) unmapped for dynamic VMM & #PF tests. */
+    /* Identity-map [0x00600000, 0x40000000) via 2 MiB RW+NX large pages. */
+    for (int64_t addr = 0x00600000LL; addr < 0x40000000LL; addr += 0x00200000LL) {
+        if (fermix_vmm_map_2m(&g_vmm, addr, addr, 3) != 0) {
+            fermix_os_panic("K3 VMM 2M map failed");
+        }
+    }
+
+    /* Activate Ring-0 write-protect and switch CR3 to pure-Fermix PML4. */
+    enable_cr0_wp();
+    write_cr3((uint64_t)pool_phys);
+
+    int64_t test_pa = fermix_pmm_alloc(&g_pmm);
+    if (test_pa < 0) {
+        fermix_os_panic("K3 VMM test frame alloc failed");
+    }
+
+    int64_t wx_rc = fermix_vmm_verify_wx(&g_vmm, text_s, ro_s, data_s, 0x00401000LL, test_pa);
+    if (wx_rc != 0) {
+        fermix_os_serial_write("[fermix-os] K3 VMM W^X verify failed rc=");
+        serial_write_i64(wx_rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("K3 VMM W^X verification failed");
+    }
+
+    /* Live hardware mapping test: map -> write/read -> unmap -> controlled #PF. */
+    const int64_t live_va = 0x00402000LL;
+    if (fermix_vmm_map_4k(&g_vmm, live_va, test_pa, 3) != 0) {
+        fermix_os_panic("K3 VMM live map failed");
+    }
+    invlpg_addr((uint64_t)live_va);
+
+    volatile uint64_t *mapped_ptr = (volatile uint64_t *)(uintptr_t)live_va;
+    *mapped_ptr = 0x5A5A464D5831ULL;
+    if (*mapped_ptr != 0x5A5A464D5831ULL) {
+        fermix_os_panic("K3 VMM live memory readback mismatch");
+    }
+
+    if (fermix_vmm_unmap_4k(&g_vmm, live_va) != test_pa) {
+        fermix_os_panic("K3 VMM live unmap failed");
+    }
+    invlpg_addr((uint64_t)live_va);
+
+    /* Trigger controlled #PF on unmapped live_va and verify IDT catches vector 14 + CR2. */
+    g_exc_caught = false;
+    g_exc_expected_vec = 14ULL;
+    g_exc_expected_rip = (uint64_t)(uintptr_t)hal_test_pf_fault_rip;
+    g_exc_resume_rip = (uint64_t)(uintptr_t)hal_test_pf_resume_rip;
+    g_exc_test_active = true;
+    hal_test_trigger_pf((uint64_t)live_va);
+    g_exc_test_active = false;
+    if (!g_exc_caught || g_exc_observed_vec != 14ULL || g_exc_observed_cr2 != (uint64_t)live_va) {
+        fermix_os_panic("K3 VMM controlled #PF verification failed");
+    }
+
+    if (fermix_pmm_free(&g_pmm, test_pa) != 0) {
+        fermix_os_panic("K3 VMM test frame free failed");
+    }
+
+    fermix_os_serial_write("[fermix-os] K3 VMM ok | cr3_wx=1 #PF=14 cr2=");
+    serial_write_hex64(g_exc_observed_cr2);
+    fermix_os_serial_write(" PASS\n");
+}
+
+static void init_and_verify_k4_heap(void) {
+    /* Back the 16 KiB kernel heap with 4 real PMM frames mapped RW+NX via VMM. */
+    const int64_t heap_va_base = 0x00410000LL;
+    for (int64_t page = 0; page < 4; page++) {
+        int64_t pa = fermix_pmm_alloc(&g_pmm);
+        if (pa < 0) {
+            fermix_os_panic("K4 HEAP PMM frame alloc failed");
+        }
+        int64_t va = heap_va_base + page * 4096LL;
+        if (fermix_vmm_map_4k(&g_vmm, va, pa, 3) != 0) {
+            fermix_os_panic("K4 HEAP VMM map failed");
+        }
+        invlpg_addr((uint64_t)va);
+    }
+
+    int64_t rc = fermix_heap_self_test(&g_heap, heap_va_base);
+    if (rc != 0) {
+        fermix_os_serial_write("[fermix-os] K4 HEAP self-test failed rc=");
+        serial_write_i64(rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("K4 HEAP self-test failed");
+    }
+
+    /* Live hardware read/write smoke test on a heap-allocated RW+NX block. */
+    int64_t ptr_addr = fermix_heap_alloc(&g_heap, 128);
+    if (ptr_addr < heap_va_base) {
+        fermix_os_panic("K4 HEAP live alloc failed");
+    }
+    volatile uint64_t *slot = (volatile uint64_t *)(uintptr_t)ptr_addr;
+    *slot = 0x464D583448454150ULL;
+    if (*slot != 0x464D583448454150ULL) {
+        fermix_os_panic("K4 HEAP live memory readback mismatch");
+    }
+    if (fermix_heap_free(&g_heap, ptr_addr) != 0) {
+        fermix_os_panic("K4 HEAP live free failed");
+    }
+
+    fermix_os_serial_write("[fermix-os] K4 HEAP ok | slab+coalesce+oob+double_free PASS\n");
+}
+
+void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
     serial_init();
     fermix_os_serial_write("[fermix-os] x86_64 long mode active\n");
 
+    /* K1: 64-bit GDT/TSS & IDT exception handling + controlled fault verification */
+    gdt_tss_init();
+    idt_init();
+    if (!run_k1_exception_tests()) {
+        fermix_os_panic("K1 GDT/TSS/IDT controlled exception test failed");
+    }
+    fermix_os_serial_write("[fermix-os] K1 GDT/TSS/IDT ok | #DE=0 #UD=6 PASS\n");
+
+    /* K2: Multiboot1 memory map parsing + pure-Fermix real PMM */
+    init_k2_pmm_from_multiboot(mb_magic, mb_info_addr);
+
+    /* K3: Pure-Fermix 4-level VMM page tables + W^X CR3 switch + #PF verification */
+    init_and_verify_k3_vmm();
+
+    /* K4: Pure-Fermix slab + coalescing block kernel heap allocator */
+    init_and_verify_k4_heap();
+
+    /* M0 baseline pure-Fermix entry point verification */
     int64_t total_frames = fermix_os_total_frames();
     int64_t result = fermix_kmain();
 
     if (result == 0x464D5830LL) {
+        fermix_os_serial_write("[fermix-os] M1 ok | K1=IDT K2=PMM K3=VMM K4=HEAP PASS\n");
         fermix_os_serial_write("[fermix-os] boot ok | fermix_kmain=");
         serial_write_hex64((uint64_t)result);
         fermix_os_serial_write(" | frames=");

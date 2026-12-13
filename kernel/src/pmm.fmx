@@ -1,0 +1,262 @@
+module fermix_os_pmm;
+
+// Fermix OS (K2) — Pure-Fermix Physical Page Frame Allocator (PMM).
+// Zero raw(FFI), zero extern "C", zero libc.
+// Tracks up to 256 MiB (65,536 x 4 KiB frames) populated from Multiboot1 mmap.
+
+const FRAME_SIZE: i64 = 4096;
+const FRAME_SHIFT: i64 = 12;
+const BITMAP_WORDS: i64 = 1024;      // 1024 * 64 = 65,536 physical frames
+const MAX_FRAMES: i64 = 65536;       // 256 MiB max tracked physical RAM
+const LOW_MEM_LIMIT: i64 = 1048576;  // 1 MiB low-memory floor
+
+pub resilient struct PhysFrameAllocator {
+    words: [u64; 1024],
+    total_usable: i64,
+    free_count: i64,
+    reserved_count: i64,
+    highest_frame: i64,
+}
+
+fn all_ones_u64() -> u64 {
+    let one: u64 = 1;
+    let hi: u64 = one << 63;
+    return hi | (hi - one);
+}
+
+fn align_up_frame(addr: i64) -> i64 {
+    if addr <= 0 {
+        return 0;
+    }
+    return (addr + FRAME_SIZE - 1) >> FRAME_SHIFT;
+}
+
+fn align_down_frame(addr: i64) -> i64 {
+    if addr <= 0 {
+        return 0;
+    }
+    return addr >> FRAME_SHIFT;
+}
+
+export "C" fn fermix_pmm_init(inout pmm: PhysFrameAllocator) {
+    let full: u64 = all_ones_u64();
+    var i: i64 = 0;
+    while i < BITMAP_WORDS {
+        pmm.words[i] = full;
+        i = i + 1;
+    }
+    pmm.total_usable = 0;
+    pmm.free_count = 0;
+    pmm.reserved_count = 0;
+    pmm.highest_frame = 0;
+}
+
+export "C" fn fermix_pmm_add_usable_region(inout pmm: PhysFrameAllocator, base: i64, len: i64) -> i64 {
+    if len <= 0 || base < 0 {
+        return 0;
+    }
+    let end_addr: i64 = base + len;
+    if end_addr <= base {
+        return 0;
+    }
+    var start_f: i64 = align_up_frame(base);
+    var end_f: i64 = align_down_frame(end_addr);
+    if start_f < 0 {
+        start_f = 0;
+    }
+    if end_f > MAX_FRAMES {
+        end_f = MAX_FRAMES;
+    }
+    if end_f <= start_f {
+        return 0;
+    }
+
+    let one: u64 = 1;
+    var added: i64 = 0;
+    var f: i64 = start_f;
+    while f < end_f {
+        let w: i64 = f >> 6;
+        let b: u64 = (f & 63) as u64;
+        let mask: u64 = one << b;
+        let word: u64 = pmm.words[w];
+        if (word & mask) != 0 {
+            pmm.words[w] = word ^ mask;
+            pmm.total_usable = pmm.total_usable + 1;
+            pmm.free_count = pmm.free_count + 1;
+            added = added + 1;
+            if f > pmm.highest_frame {
+                pmm.highest_frame = f;
+            }
+        }
+        f = f + 1;
+    }
+    return added;
+}
+
+export "C" fn fermix_pmm_reserve_region(inout pmm: PhysFrameAllocator, base: i64, len: i64) -> i64 {
+    if len <= 0 {
+        return 0;
+    }
+    var start_addr: i64 = base;
+    if start_addr < 0 {
+        start_addr = 0;
+    }
+    let end_addr: i64 = start_addr + len;
+    if end_addr <= start_addr {
+        return 0;
+    }
+    var start_f: i64 = align_down_frame(start_addr);
+    var end_f: i64 = align_up_frame(end_addr);
+    if start_f < 0 {
+        start_f = 0;
+    }
+    if end_f > MAX_FRAMES {
+        end_f = MAX_FRAMES;
+    }
+    if end_f <= start_f {
+        return 0;
+    }
+
+    let one: u64 = 1;
+    var reserved: i64 = 0;
+    var f: i64 = start_f;
+    while f < end_f {
+        let w: i64 = f >> 6;
+        let b: u64 = (f & 63) as u64;
+        let mask: u64 = one << b;
+        let word: u64 = pmm.words[w];
+        if (word & mask) == 0 {
+            pmm.words[w] = word | mask;
+            pmm.free_count = pmm.free_count - 1;
+            pmm.reserved_count = pmm.reserved_count + 1;
+            reserved = reserved + 1;
+        }
+        f = f + 1;
+    }
+    return reserved;
+}
+
+export "C" fn fermix_pmm_alloc(inout pmm: PhysFrameAllocator) -> i64 {
+    if pmm.free_count <= 0 {
+        return -1;
+    }
+    let full: u64 = all_ones_u64();
+    let one: u64 = 1;
+    var w: i64 = 0;
+    while w < BITMAP_WORDS {
+        let word: u64 = pmm.words[w];
+        if word != full {
+            var b: u64 = 0;
+            while b < 64 {
+                let mask: u64 = one << b;
+                if (word & mask) == 0 {
+                    pmm.words[w] = word | mask;
+                    pmm.free_count = pmm.free_count - 1;
+                    let frame_idx: i64 = (w << 6) + (b as i64);
+                    return frame_idx << FRAME_SHIFT;
+                }
+                b = b + 1;
+            }
+        }
+        w = w + 1;
+    }
+    return -1;
+}
+
+export "C" fn fermix_pmm_free(inout pmm: PhysFrameAllocator, addr: i64) -> i64 {
+    if addr < LOW_MEM_LIMIT {
+        return -1;
+    }
+    if (addr & 4095) != 0 {
+        return -1;
+    }
+    let frame_idx: i64 = addr >> FRAME_SHIFT;
+    if frame_idx < 0 || frame_idx >= MAX_FRAMES {
+        return -1;
+    }
+    let w: i64 = frame_idx >> 6;
+    let b: u64 = (frame_idx & 63) as u64;
+    let one: u64 = 1;
+    let mask: u64 = one << b;
+    let word: u64 = pmm.words[w];
+    if (word & mask) == 0 {
+        return -2; // Double-free detected
+    }
+    pmm.words[w] = word ^ mask;
+    pmm.free_count = pmm.free_count + 1;
+    return 0;
+}
+
+export "C" fn fermix_pmm_free_count(inout pmm: PhysFrameAllocator) -> i64 {
+    return pmm.free_count;
+}
+
+export "C" fn fermix_pmm_usable_count(inout pmm: PhysFrameAllocator) -> i64 {
+    return pmm.total_usable;
+}
+
+export "C" fn fermix_pmm_self_test(inout pmm: PhysFrameAllocator, kernel_end: i64) -> i64 {
+    let initial_free: i64 = pmm.free_count;
+    // QEMU boots with 128 MiB; expect well over 1,000 usable 4 KiB frames.
+    if initial_free < 1024 {
+        return -10;
+    }
+
+    let f0: i64 = fermix_pmm_alloc(inout pmm);
+    let f1: i64 = fermix_pmm_alloc(inout pmm);
+    let f2: i64 = fermix_pmm_alloc(inout pmm);
+    let f3: i64 = fermix_pmm_alloc(inout pmm);
+    if f0 < kernel_end || f1 < kernel_end || f2 < kernel_end || f3 < kernel_end {
+        return -11;
+    }
+    if (f0 & 4095) != 0 || (f1 & 4095) != 0 || (f2 & 4095) != 0 || (f3 & 4095) != 0 {
+        return -12;
+    }
+    if f0 == f1 || f1 == f2 || f2 == f3 || f0 == f2 || f0 == f3 || f1 == f3 {
+        return -13;
+    }
+    if pmm.free_count != initial_free - 4 {
+        return -14;
+    }
+
+    // Free middle frame, verify double-free (-2), unaligned (-1), and OOB (-1)
+    if fermix_pmm_free(inout pmm, f1) != 0 {
+        return -15;
+    }
+    if fermix_pmm_free(inout pmm, f1) != -2 {
+        return -16;
+    }
+    if fermix_pmm_free(inout pmm, f1 + 19) != -1 {
+        return -17;
+    }
+    if fermix_pmm_free(inout pmm, 4096) != -1 {
+        return -18;
+    }
+    if fermix_pmm_free(inout pmm, MAX_FRAMES * FRAME_SIZE) != -1 {
+        return -19;
+    }
+
+    // Re-allocate and confirm reuse of f1
+    let reused: i64 = fermix_pmm_alloc(inout pmm);
+    if reused != f1 {
+        return -20;
+    }
+
+    // Release all 4 frames and confirm exact free-count restoration
+    if fermix_pmm_free(inout pmm, f0) != 0 {
+        return -21;
+    }
+    if fermix_pmm_free(inout pmm, reused) != 0 {
+        return -22;
+    }
+    if fermix_pmm_free(inout pmm, f2) != 0 {
+        return -23;
+    }
+    if fermix_pmm_free(inout pmm, f3) != 0 {
+        return -24;
+    }
+    if pmm.free_count != initial_free {
+        return -25;
+    }
+    return 0;
+}

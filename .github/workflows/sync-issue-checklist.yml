@@ -1,0 +1,23 @@
+name: Automation · Sync Issue Checklist
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [closed]
+
+concurrency:
+  group: sync-issue-checklist-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  sync-issue-checklist:
+    name: Sync Issue Checklist
+    if: github.event_name == 'push' || github.event.pull_request.merged == true
+    uses: fermix-lang/.github/.github/workflows/sync-issue-checklist.yml@12bdb80c571065082bf6f29d070e12348d6c3dff
+    with:
+      control_plane_ref: 12bdb80c571065082bf6f29d070e12348d6c3dff

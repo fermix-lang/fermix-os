@@ -1,0 +1,166 @@
+#!/usr/bin/env python3
+"""Mechanical governance gate for fermix-lang/fermix-os."""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+from pathlib import Path
+
+from bootstrap_compiler import ROOT, load_toolchain_contract
+
+REQUIRED_FILES: tuple[str, ...] = (
+    "LICENSE",
+    "LICENSE-MULAN",
+    "AGENTS.md",
+    "README.md",
+    "README.zh-CN.md",
+    "TOOLCHAIN.toml",
+    ".gitattributes",
+    "boot/x86_64/linker.ld",
+    "boot/x86_64/multiboot.S",
+    "boot/x86_64/hal.c",
+    "kernel/src/kmain.fmx",
+    "scripts/bootstrap_compiler.py",
+    "scripts/build_and_boot_qemu.py",
+    "scripts/verify_governance.py",
+    ".github/workflows/ci.yml",
+    ".github/workflows/pr-governance.yml",
+    ".github/dependabot.yml",
+)
+
+FORBIDDEN_KERNEL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("raw(FFI)", re.compile(r"\braw\s*\(\s*FFI\s*\)")),
+    ("using(FFI)", re.compile(r"\busing\s*\(\s*FFI\s*\)")),
+    ('extern "C"', re.compile(r'\bextern\s+"C"')),
+    ("as *void", re.compile(r"\bas\s+\*void\b")),
+)
+
+USES_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
+SHA_PIN_RE = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+CONVENTIONAL_TITLE_RE = re.compile(
+    r"^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: .+"
+)
+
+
+def check_required_and_forbidden_files(root: Path = ROOT) -> list[str]:
+    errors: list[str] = []
+    for rel in REQUIRED_FILES:
+        if not (root / rel).is_file():
+            errors.append(f"Missing required governance file: {rel}")
+    if (root / "TODO.md").exists():
+        errors.append("Root TODO.md is forbidden (track work in GitHub Issues/Discussions).")
+    return errors
+
+
+def check_toolchain_contract(root: Path = ROOT) -> list[str]:
+    try:
+        load_toolchain_contract(root / "TOOLCHAIN.toml")
+    except (OSError, ValueError) as exc:
+        return [f"Invalid TOOLCHAIN.toml: {exc}"]
+    return []
+
+
+def check_kernel_fmx_hygiene(root: Path = ROOT) -> list[str]:
+    errors: list[str] = []
+    kernel_src = root / "kernel" / "src"
+    if not kernel_src.is_dir():
+        return ["Missing kernel/src/ directory."]
+    for fmx in sorted(kernel_src.rglob("*.fmx")):
+        rel = fmx.relative_to(root).as_posix()
+        for lineno, line in enumerate(fmx.read_text(encoding="utf-8").splitlines(), start=1):
+            if line.lstrip().startswith("//"):
+                continue
+            for label, pattern in FORBIDDEN_KERNEL_PATTERNS:
+                if pattern.search(line):
+                    errors.append(f"{rel}:{lineno}: safe kernel source must not contain `{label}`")
+    return errors
+
+
+def check_actions_sha_pinning(root: Path = ROOT) -> list[str]:
+    errors: list[str] = []
+    wf_dir = root / ".github" / "workflows"
+    if not wf_dir.is_dir():
+        return ["Missing .github/workflows/ directory."]
+    for yml in sorted(wf_dir.glob("*.yml")):
+        rel = yml.relative_to(root).as_posix()
+        text = yml.read_text(encoding="utf-8")
+        if "permissions:" not in text:
+            errors.append(f"{rel}: missing explicit top-level `permissions:` block")
+        for lineno, line in enumerate(text.splitlines(), start=1):
+            match = USES_RE.match(line)
+            if match is None:
+                continue
+            target = match.group(1)
+            if target.startswith("./"):
+                continue
+            if not SHA_PIN_RE.match(target):
+                errors.append(
+                    f"{rel}:{lineno}: GitHub Action `{target}` must be pinned to a "
+                    "40-char commit SHA"
+                )
+    return errors
+
+
+def check_pr_metadata(pr_title: str, pr_body: str, pr_author: str = "") -> list[str]:
+    if pr_author.strip() == "dependabot[bot]":
+        return []
+    errors: list[str] = []
+    title = pr_title.strip()
+    if title and not CONVENTIONAL_TITLE_RE.match(title):
+        errors.append(
+            f"PR title `{title}` must follow English Conventional Commits "
+            "(e.g. `feat(kernel): add paging table`)."
+        )
+    if pr_body:
+        zh_match = re.search(r"(?m)^##\s+简体中文\s*$", pr_body)
+        has_collapsed_zh = bool(
+            re.search(r"(?m)^\s*<details\b[^>]*>\s*<summary>\s*简体中文\s*</summary>", pr_body)
+        )
+        if has_collapsed_zh:
+            errors.append(
+                "PR body must use a plain `## 简体中文` heading instead of "
+                "`<details><summary>简体中文</summary>`."
+            )
+        elif zh_match is None:
+            errors.append("PR body must include a top-level `## 简体中文` section.")
+        if "## Summary" not in pr_body:
+            errors.append("PR body must include an English `## Summary` section.")
+        elif zh_match is not None and zh_match.start() > pr_body.index("## Summary"):
+            errors.append("PR body must place `## 简体中文` before `## Summary`.")
+        if "## Verification" not in pr_body or "- [" not in pr_body:
+            errors.append("PR body must include a `## Verification` checklist with checkboxes.")
+    return errors
+
+
+def main() -> int:
+    all_errors: list[str] = []
+    all_errors.extend(check_required_and_forbidden_files())
+    all_errors.extend(check_toolchain_contract())
+    all_errors.extend(check_kernel_fmx_hygiene())
+    all_errors.extend(check_actions_sha_pinning())
+    if "--check-pr" in sys.argv[1:]:
+        all_errors.extend(
+            check_pr_metadata(
+                pr_title=os.environ.get("PR_TITLE", ""),
+                pr_body=os.environ.get("PR_BODY", ""),
+                pr_author=os.environ.get("PR_AUTHOR", ""),
+            )
+        )
+
+    if all_errors:
+        print("Governance check FAILED:", file=sys.stderr)
+        for err in all_errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    print(
+        "Governance check PASSED: dual licenses, bilingual docs, pinned TOOLCHAIN.toml, "
+        "pure-Fermix kernel hygiene, and SHA-pinned Actions."
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

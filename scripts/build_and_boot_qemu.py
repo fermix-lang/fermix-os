@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""Build bare-metal x86_64 Fermix OS kernel and verify live boot in QEMU."""
+
+from __future__ import annotations
+
+import argparse
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+from bootstrap_compiler import ROOT, bootstrap_fermix1
+
+EXPECTED_BOOT_LINE = "[fermix-os] boot ok | fermix_kmain=0x464d5830 | frames=256 PASS"
+EXPECTED_QEMU_EXIT_CODE = 33  # isa-debug-exit: ((0x10 << 1) | 1)
+
+
+def run(cmd: list[str], cwd: Path) -> str:
+    res = subprocess.run(cmd, check=False, cwd=str(cwd), capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"Command failed ({res.returncode}): {' '.join(cmd)}\n"
+            f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        )
+    return res.stdout
+
+
+def build_kernel(fermix_dir: Path | None, requested_cc: str | None) -> Path:
+    tc = bootstrap_fermix1(root=ROOT, fermix_dir=fermix_dir, requested_cc=requested_cc)
+    build_dir = ROOT / "build"
+    build_dir.mkdir(parents=True, exist_ok=True)
+
+    kmain_fmx = ROOT / "kernel" / "src" / "kmain.fmx"
+    diag_file = build_dir / "kmain.diag"
+    kmain_prefix = build_dir / "kmain"
+    kmain_c = build_dir / "kmain.c"
+
+    print(f"[fermix-os] checking & emitting {kmain_fmx.relative_to(ROOT)} via {tc.source_label}...")
+    run([str(tc.fermix1), "check", str(kmain_fmx), str(diag_file)], cwd=ROOT)
+    run([str(tc.fermix1), "emit", "--lib", str(kmain_fmx), str(kmain_prefix)], cwd=ROOT)
+
+    freestanding_cflags = [
+        *tc.cc,
+        "-m64",
+        "-std=c23",
+        "-O2",
+        "-fwrapv",
+        "-ffreestanding",
+        "-nostdlib",
+        "-fno-builtin",
+        "-fno-pic",
+        "-fno-pie",
+        "-fno-stack-protector",
+        "-mno-red-zone",
+        "-mno-mmx",
+        "-mno-sse",
+        "-mno-sse2",
+        "-mcmodel=kernel",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ]
+
+    boot_asm = ROOT / "boot" / "x86_64" / "multiboot.S"
+    hal_c = ROOT / "boot" / "x86_64" / "hal.c"
+    shim_inc = ROOT / "boot" / "freestanding_shim"
+    linker_ld = ROOT / "boot" / "x86_64" / "linker.ld"
+
+    boot_o = build_dir / "multiboot.o"
+    hal_o = build_dir / "hal.o"
+    kmain_o = build_dir / "kmain.o"
+    elf64 = build_dir / "fermix-os-64.elf"
+    elf_mb = build_dir / "fermix-os.elf"
+
+    print("[fermix-os] assembling x86_64 Multiboot1 long-mode trampoline...")
+    run([*tc.cc, "-m64", "-c", str(boot_asm), "-o", str(boot_o)], cwd=ROOT)
+
+    print("[fermix-os] compiling minimal x86_64 HAL...")
+    run([*freestanding_cflags, "-c", str(hal_c), "-o", str(hal_o)], cwd=ROOT)
+
+    print("[fermix-os] compiling pure-Fermix kernel (freestanding, zero libc)...")
+    run(
+        [
+            *freestanding_cflags,
+            f"-I{shim_inc}",
+            f"-I{build_dir}",
+            "-c",
+            str(kmain_c),
+            "-o",
+            str(kmain_o),
+        ],
+        cwd=ROOT,
+    )
+
+    ld_bin = shutil.which("ld")
+    objcopy_bin = shutil.which("objcopy")
+    if not ld_bin or not objcopy_bin:
+        raise RuntimeError("GNU binutils (`ld` and `objcopy`) are required to link fermix-os.elf")
+
+    print("[fermix-os] linking bare-metal ELF image...")
+    run(
+        [
+            ld_bin,
+            "-m",
+            "elf_x86_64",
+            "-nostdlib",
+            "-T",
+            str(linker_ld),
+            str(boot_o),
+            str(hal_o),
+            str(kmain_o),
+            "-o",
+            str(elf64),
+        ],
+        cwd=ROOT,
+    )
+    # Wrap ELF64 physical segments in an ELF32 Multiboot1 container so
+    # `qemu-system-x86_64 -kernel` boots directly into our .code32 -> .code64 trampoline.
+    run([objcopy_bin, "-O", "elf32-i386", str(elf64), str(elf_mb)], cwd=ROOT)
+    print(f"[fermix-os] built {elf_mb} ({elf_mb.stat().st_size} bytes)")
+    return elf_mb
+
+
+def boot_in_qemu(kernel_elf: Path) -> None:
+    qemu_bin = shutil.which("qemu-system-x86_64")
+    if not qemu_bin:
+        raise RuntimeError("`qemu-system-x86_64` not found on PATH.")
+
+    cmd = [
+        qemu_bin,
+        "-kernel",
+        str(kernel_elf),
+        "-m",
+        "128M",
+        "-nographic",
+        "-no-reboot",
+        "-no-shutdown",
+        "-device",
+        "isa-debug-exit,iobase=0xf4,iosize=0x04",
+    ]
+    print(f"[fermix-os] booting QEMU: {' '.join(cmd)}")
+    proc = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=20)
+    output = f"{proc.stdout}\n{proc.stderr}"
+    print(output.strip())
+
+    if proc.returncode != EXPECTED_QEMU_EXIT_CODE:
+        raise RuntimeError(
+            f"QEMU exited with {proc.returncode}, expected {EXPECTED_QEMU_EXIT_CODE}"
+        )
+    if EXPECTED_BOOT_LINE not in output:
+        raise RuntimeError(f"Missing expected serial boot line: {EXPECTED_BOOT_LINE!r}")
+    print("[fermix-os] QEMU BARE-METAL BOOT VERIFICATION PASSED")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Build and boot Fermix OS in QEMU.")
+    parser.add_argument("--fermix-dir", type=Path, default=None, help="Local fermix checkout dir.")
+    parser.add_argument("--cc", type=str, default=None, help="Override C23 compiler.")
+    parser.add_argument("--build-only", action="store_true", help="Build ELF without running QEMU.")
+    args = parser.parse_args()
+
+    try:
+        kernel_elf = build_kernel(args.fermix_dir, args.cc)
+        if not args.build_only:
+            boot_in_qemu(kernel_elf)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        print(f"[fermix-os] FAIL: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

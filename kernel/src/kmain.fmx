@@ -1,0 +1,142 @@
+module fermix_os_kmain;
+
+// Fermix OS — Pure-Fermix Bare-Metal Kernel Entry & Physical Frame Allocator.
+// Zero raw(FFI), zero extern "C", zero libc: compiled into freestanding x86_64
+// code and executed directly inside QEMU long mode.
+
+const FRAME_SIZE: i64 = 4096;
+const PHYS_POOL_BASE: i64 = 2097152; // 0x00200000 (2 MiB physical base)
+const BITMAP_WORDS: i64 = 4;         // 4 * 64 = 256 physical 4 KiB frames (1 MiB)
+const TOTAL_FRAMES: i64 = 256;
+const BOOT_OK_MAGIC: i64 = 1179473968; // 0x464D5830 ("FMX0")
+
+pub resilient struct FrameAllocator {
+    words: [u64; 4],
+    free_count: i64,
+    base_addr: i64,
+}
+
+fn frame_alloc_init(inout fa: FrameAllocator) {
+    var i: i64 = 0;
+    while i < BITMAP_WORDS {
+        fa.words[i] = 0;
+        i = i + 1;
+    }
+    fa.free_count = TOTAL_FRAMES;
+    fa.base_addr = PHYS_POOL_BASE;
+}
+
+fn frame_alloc(inout fa: FrameAllocator) -> i64 {
+    if fa.free_count <= 0 {
+        return -1;
+    }
+    let one: u64 = 1;
+    var w: i64 = 0;
+    while w < BITMAP_WORDS {
+        let word: u64 = fa.words[w];
+        var b: u64 = 0;
+        while b < 64 {
+            let mask: u64 = one << b;
+            if (word & mask) == 0 {
+                fa.words[w] = word | mask;
+                fa.free_count = fa.free_count - 1;
+                let frame_idx: i64 = w * 64 + (b as i64);
+                return fa.base_addr + frame_idx * FRAME_SIZE;
+            }
+            b = b + 1;
+        }
+        w = w + 1;
+    }
+    return -1;
+}
+
+fn frame_free(inout fa: FrameAllocator, addr: i64) -> i64 {
+    if addr < fa.base_addr {
+        return -1;
+    }
+    let offset: i64 = addr - fa.base_addr;
+    if (offset & 4095) != 0 {
+        return -1;
+    }
+    let frame_idx: i64 = offset >> 12;
+    if frame_idx < 0 || frame_idx >= TOTAL_FRAMES {
+        return -1;
+    }
+    let w: i64 = frame_idx >> 6;
+    let b: u64 = (frame_idx & 63) as u64;
+    let one: u64 = 1;
+    let mask: u64 = one << b;
+    let word: u64 = fa.words[w];
+    if (word & mask) == 0 {
+        return -2; // Double-free detected
+    }
+    fa.words[w] = word ^ mask;
+    fa.free_count = fa.free_count + 1;
+    return 0;
+}
+
+export "C" fn fermix_os_total_frames() -> i64 {
+    return TOTAL_FRAMES;
+}
+
+export "C" fn fermix_kmain() -> i64 {
+    var fa: FrameAllocator = @zeroed();
+    frame_alloc_init(inout fa);
+
+    // 1. Allocate first 3 frames and verify sequential 4 KiB physical addresses
+    let f0: i64 = frame_alloc(inout fa);
+    let f1: i64 = frame_alloc(inout fa);
+    let f2: i64 = frame_alloc(inout fa);
+    if f0 != PHYS_POOL_BASE || f1 != PHYS_POOL_BASE + FRAME_SIZE || f2 != PHYS_POOL_BASE + 2 * FRAME_SIZE {
+        return -10;
+    }
+    if fa.free_count != TOTAL_FRAMES - 3 {
+        return -11;
+    }
+
+    // 2. Free middle frame, reject double-free & unaligned free, then verify reuse
+    if frame_free(inout fa, f1) != 0 {
+        return -12;
+    }
+    if frame_free(inout fa, f1) != -2 {
+        return -13;
+    }
+    if frame_free(inout fa, f1 + 17) != -1 {
+        return -14;
+    }
+    let reused: i64 = frame_alloc(inout fa);
+    if reused != f1 {
+        return -15;
+    }
+
+    // 3. Exhaust remaining 253 frames across all 4 bitmap words, verify OOM (-1)
+    var count: i64 = 3;
+    while count < TOTAL_FRAMES {
+        let addr: i64 = frame_alloc(inout fa);
+        if addr != PHYS_POOL_BASE + count * FRAME_SIZE {
+            return -16;
+        }
+        count = count + 1;
+    }
+    if fa.free_count != 0 {
+        return -17;
+    }
+    if frame_alloc(inout fa) != -1 {
+        return -18;
+    }
+
+    // 4. Release all 256 frames and confirm clean full recovery
+    var idx: i64 = 0;
+    while idx < TOTAL_FRAMES {
+        let rc: i64 = frame_free(inout fa, PHYS_POOL_BASE + idx * FRAME_SIZE);
+        if rc != 0 {
+            return -19;
+        }
+        idx = idx + 1;
+    }
+    if fa.free_count != TOTAL_FRAMES {
+        return -20;
+    }
+
+    return BOOT_OK_MAGIC;
+}

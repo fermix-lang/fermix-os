@@ -1,0 +1,65 @@
+name: CI · Build & Boot Fermix OS (QEMU)
+run-name: CI · ${{ github.ref_name }} · ${{ github.event_name }}
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  governance-and-harness:
+    name: Governance, Lint & Harness Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
+
+      - name: Ruff lint
+        run: uv run --with ruff ruff check scripts tests
+
+      - name: Mypy strict typecheck
+        run: uv run --with mypy mypy scripts tests
+
+      - name: Repository governance gate
+        run: python3 scripts/verify_governance.py
+
+      - name: Harness unit tests
+        run: python3 -m unittest discover -s tests -v
+
+  qemu-boot:
+    name: Build & Boot Kernel in QEMU (x86_64)
+    needs: governance-and-harness
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install QEMU (x86_64)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86
+
+      - name: Verify C23 compiler & QEMU
+        run: |
+          gcc --version
+          qemu-system-x86_64 --version
+
+      - name: Bootstrap pinned fermix1, build bare-metal ELF & boot in QEMU
+        run: python3 scripts/build_and_boot_qemu.py

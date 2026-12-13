@@ -1,0 +1,8 @@
+# Versioned compiler contract decoupling fermix-os from fermix-lang/fermix.
+# Update `ref` to a 40-char commit SHA from `fermix-lang/fermix` whenever adopting
+# new bare-metal compiler features (see fermix-lang/fermix#32).
+
+[compiler]
+repo = "fermix-lang/fermix"
+ref = "17e164d9031d1a4c644b131301baf99dca87e902"
+bootstrap = "seed"

@@ -1,0 +1,31 @@
+name: CI · PR Governance Gate
+run-name: CI · PR Governance · ${{ github.head_ref || github.ref_name }}
+
+on:
+  pull_request:
+    types: [opened, edited, reopened, synchronize, labeled, unlabeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-governance-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pr-governance:
+    name: PR Governance Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Run repository & PR governance checks
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: python3 scripts/verify_governance.py --check-pr

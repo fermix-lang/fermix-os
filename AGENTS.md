@@ -1,0 +1,22 @@
+# AGENTS.md · Fermix OS 内核仓库执行手册
+
+本手册定义 `fermix-lang/fermix-os` 操作系统内核仓库的工程红线与裸机狗粮协作规范；组织治理见 [fermix-lang/.github/GOVERNANCE.md](https://github.com/fermix-lang/.github/blob/main/GOVERNANCE.md)。
+
+## 1. 六条绝对红线
+
+1. **编译器与内核严格解耦**：本仓只通过 [`TOOLCHAIN.toml`](TOOLCHAIN.toml) 锁定 `fermix-lang/fermix` 的 40 位 Commit SHA 引导零 Rust Stage-1 `fermix1`（本地联调可用 `--fermix-dir` / `FERMIX_REPO_DIR` 覆盖），严禁拷贝编译器源码或硬编码宿主机路径。
+2. **最小化非 Fermix 引导层**：`boot/` 仅允许承载硬件架构启动汇编（Multiboot / 长模式切换 / 链接脚本）与最小 HAL；随着 [`fermix-lang/fermix#32`](https://github.com/fermix-lang/fermix/issues/32) 的 `--freestanding`、MMIO `volatile`、`@interrupt` 与裸机 `raw(Asm)` 落地，必须逐步将 `boot/freestanding_shim/` 与 C HAL 迁回纯 Fermix 并删除过渡代码。
+3. **纯 Fermix 内核业务逻辑与零静默绕过**：`kernel/src/*.fmx` 必须以安全 Fermix 编写（严禁私自夹带 `raw(FFI)` / `extern "C"` 绕过检查）；凡因编写内核暴露出的编译器前端、区间证明、代码生成或裸机 ABI 缺陷，必须向 `fermix-lang/fermix` 提交最小复现并跟踪修复。
+4. **每次改动必须真机/QEMU 实跑验证**：内核改动必须在 QEMU 无头引导验证中通过串口断言与 ISA debug-exit 退出码校验，禁止用仅通过编译代替实际启动测试；按函数/子系统契约边界组织测试，禁止按补丁/PR/ADR 叙事追加僵尸用例。
+5. **供应链与门禁底线**：GitHub Actions 第三方 Action 必须锁定 40 位完整 Commit SHA 并声明最小 `permissions:`；禁止根目录 `TODO.md`；保持 `.gitattributes` 统一 `eol=lf`。
+6. **分支与 PR 规范**：仅可在独立分支（`feat/*`、`fix/*`、`kernel/*`、`agent/*`）开发并提 PR，严禁直推或擅自合并 `main`；PR 标题使用英文 Conventional Commits，正文顶部（`## Summary` 之前）使用原生 `## 简体中文` 章节（禁止套 `<details>`）。
+
+## 2. 本地验证命令
+
+```bash
+uv run --with ruff ruff check scripts tests
+uv run --with mypy mypy scripts tests
+python3 scripts/verify_governance.py
+python3 -m unittest discover -s tests -v
+python3 scripts/build_and_boot_qemu.py
+```

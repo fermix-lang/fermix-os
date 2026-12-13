@@ -127,6 +127,7 @@ def boot_in_qemu(kernel_elf: Path) -> None:
     if not qemu_bin:
         raise RuntimeError("`qemu-system-x86_64` not found on PATH.")
 
+    qemu_log = kernel_elf.parent / "qemu.log"
     cmd = [
         qemu_bin,
         "-kernel",
@@ -140,6 +141,10 @@ def boot_in_qemu(kernel_elf: Path) -> None:
         "-serial",
         "stdio",
         "-no-reboot",
+        "-d",
+        "int,cpu_reset",
+        "-D",
+        str(qemu_log),
         "-device",
         "isa-debug-exit,iobase=0xf4,iosize=0x04",
     ]
@@ -162,8 +167,15 @@ def boot_in_qemu(kernel_elf: Path) -> None:
     print(output.strip())
 
     if proc.returncode != EXPECTED_QEMU_EXIT_CODE:
+        diag = ""
+        if qemu_log.is_file():
+            log_tail = qemu_log.read_text(encoding="utf-8")[-2000:]
+            diag += "\n--- QEMU INT/RESET LOG (tail) ---\n" + log_tail
+        kmain_c = kernel_elf.parent / "kmain.c"
+        if kmain_c.is_file():
+            diag += "\n--- EMITTED kmain.c ---\n" + kmain_c.read_text(encoding="utf-8")
         raise RuntimeError(
-            f"QEMU exited with {proc.returncode}, expected {EXPECTED_QEMU_EXIT_CODE}"
+            f"QEMU exited with {proc.returncode}, expected {EXPECTED_QEMU_EXIT_CODE}{diag}"
         )
     if EXPECTED_BOOT_LINE not in output:
         raise RuntimeError(f"Missing expected serial boot line: {EXPECTED_BOOT_LINE!r}")

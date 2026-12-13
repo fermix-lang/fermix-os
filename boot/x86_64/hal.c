@@ -53,7 +53,7 @@ void fermix_os_serial_write(const char *s) {
 }
 
 static void serial_write_hex64(uint64_t val) {
-    static const char digits[16] = "0123456789abcdef";
+    static const char digits[] = "0123456789abcdef";
     fermix_os_serial_write("0x");
     bool started = false;
     for (int shift = 60; shift >= 0; shift -= 4) {

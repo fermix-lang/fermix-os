@@ -55,7 +55,6 @@ def build_kernel(fermix_dir: Path | None, requested_cc: str | None) -> Path:
         "-mno-mmx",
         "-mno-sse",
         "-mno-sse2",
-        "-mcmodel=kernel",
         "-Wall",
         "-Wextra",
         "-Werror",

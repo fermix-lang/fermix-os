@@ -29,3 +29,10 @@ jobs:
           PR_BODY: ${{ github.event.pull_request.body }}
           PR_AUTHOR: ${{ github.event.pull_request.user.login }}
         run: python3 scripts/verify_governance.py --check-pr
+
+  org-pr-governance:
+    name: Org PR Governance & Actionlint
+    uses: fermix-lang/.github/.github/workflows/pr-governance.yml@12bdb80c571065082bf6f29d070e12348d6c3dff
+    with:
+      control_plane_ref: 12bdb80c571065082bf6f29d070e12348d6c3dff
+      run_actionlint: true

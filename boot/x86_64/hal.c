@@ -14,6 +14,7 @@
 #include "kmain.h"
 #include "pmm.h"
 #include "sched.h"
+#include "spsc.h"
 #include "vmm.h"
 
 /* Linker-exported page-aligned kernel section symbols. */
@@ -107,6 +108,10 @@ enum {
     K5_STEPS_PER_WORKER = 4,
     K5_STACK_SIZE = 8192,
     K5_PIT_HZ = 200,
+    K6_RING_CAP = 64,
+    K6_TOTAL_MSGS = 96,
+    K6_OVERFLOW_PROBES = 2,
+    K6_SLICES_PER_THREAD = 3,
 };
 
 /* Static hardware tables and pure-Fermix kernel subsystem state in .bss. */
@@ -118,6 +123,13 @@ static PhysFrameAllocator g_pmm __attribute__((aligned(64)));
 static VmmPageTables g_vmm __attribute__((aligned(4096)));
 static KernelHeap g_heap __attribute__((aligned(64)));
 static KernelScheduler g_sched __attribute__((aligned(64)));
+static SpscRing64 g_k6_ring __attribute__((aligned(64)));
+static volatile uint64_t g_k6_prod_csum = 0;
+static volatile uint64_t g_k6_cons_csum = 0;
+static volatile uint64_t g_k6_produced = 0;
+static volatile uint64_t g_k6_consumed = 0;
+static volatile uint64_t g_k6_overflow_rejected = 0;
+static volatile uint64_t g_k6_empty_rejected = 0;
 
 static uint8_t g_kthread_stacks[K5_MAX_THREADS][K5_STACK_SIZE] __attribute__((aligned(16)));
 static uint64_t g_kthread_rsp[K5_MAX_THREADS];
@@ -751,6 +763,181 @@ static void init_and_verify_k5_sched(void) {
     fermix_os_serial_write(" PASS\n");
 }
 
+/* K6: Pure-Fermix lock-free SPSC ring buffer (from fermix-wheels `fmx_spsc`)
+ * exercised across real K5 PIT-scheduled producer & consumer kernel threads.
+ */
+static inline uint64_t k6_encode_frame(uint64_t seq) {
+    uint64_t tag = (seq * 0x9E3779B1ULL + 0x464D5836ULL) & 0xFFFFFFFFULL;
+    return (seq << 32) | tag;
+}
+
+static inline uint64_t k6_mix_checksum(uint64_t acc, uint64_t frame) {
+    return (acc ^ frame) * 0x100000001B3ULL;
+}
+
+static void k6_producer_entry(int64_t tid) {
+    static const uint64_t burst_sizes[K6_SLICES_PER_THREAD] = {64ULL, 16ULL, 16ULL};
+    uint64_t seq = 0;
+    uint64_t csum = 0xCBF29CE484222325ULL;
+
+    for (int64_t slice = 0; slice < K6_SLICES_PER_THREAD; slice++) {
+        wait_one_pit_tick();
+        uint64_t count = burst_sizes[slice];
+        for (uint64_t i = 0; i < count; i++) {
+            uint64_t frame = k6_encode_frame(seq);
+            if (spsc_push(&g_k6_ring, frame) != 0) {
+                fermix_os_panic("K6 SPSC producer unexpected push failure");
+            }
+            csum = k6_mix_checksum(csum, frame);
+            seq++;
+        }
+        if (slice == 0) {
+            if (spsc_is_full(&g_k6_ring) != 1 || spsc_free(&g_k6_ring) != 0ULL) {
+                fermix_os_panic("K6 SPSC expected full ring after initial burst");
+            }
+            for (uint64_t p = 0; p < (uint64_t)K6_OVERFLOW_PROBES; p++) {
+                if (spsc_push(&g_k6_ring, 0xDEAD0000ULL + p) != -1) {
+                    fermix_os_panic("K6 SPSC expected ERR_FULL on overflow probe");
+                }
+                g_k6_overflow_rejected++;
+            }
+        }
+        g_k6_produced = seq;
+        g_k6_prod_csum = csum;
+
+        __asm__ volatile("cli" : : : "memory");
+        int64_t done = fermix_sched_record_work(&g_sched, tid);
+        if (done != slice + 1) {
+            fermix_os_panic("K6 SPSC producer work accounting mismatch");
+        }
+        kthread_yield_locked();
+        __asm__ volatile("sti" : : : "memory");
+    }
+}
+
+static void k6_consumer_entry(int64_t tid) {
+    static const uint64_t drain_sizes[K6_SLICES_PER_THREAD] = {32ULL, 32ULL, 32ULL};
+    uint64_t expected_seq = 0;
+    uint64_t csum = 0xCBF29CE484222325ULL;
+
+    for (int64_t slice = 0; slice < K6_SLICES_PER_THREAD; slice++) {
+        wait_one_pit_tick();
+        uint64_t count = drain_sizes[slice];
+        for (uint64_t i = 0; i < count; i++) {
+            uint64_t frame = 0;
+            if (spsc_try_pop(&g_k6_ring, &frame) != 0) {
+                fermix_os_panic("K6 SPSC consumer unexpected pop failure");
+            }
+            uint64_t expected_frame = k6_encode_frame(expected_seq);
+            if (frame != expected_frame) {
+                fermix_os_panic("K6 SPSC frame sequence/payload mismatch");
+            }
+            csum = k6_mix_checksum(csum, frame);
+            expected_seq++;
+        }
+        if (slice == K6_SLICES_PER_THREAD - 1) {
+            uint64_t dummy = 0;
+            if (spsc_is_empty(&g_k6_ring) != 1 || spsc_try_pop(&g_k6_ring, &dummy) != -2) {
+                fermix_os_panic("K6 SPSC expected ERR_EMPTY after final drain");
+            }
+            g_k6_empty_rejected++;
+        }
+        g_k6_consumed = expected_seq;
+        g_k6_cons_csum = csum;
+
+        __asm__ volatile("cli" : : : "memory");
+        int64_t done = fermix_sched_record_work(&g_sched, tid);
+        if (done != slice + 1) {
+            fermix_os_panic("K6 SPSC consumer work accounting mismatch");
+        }
+        kthread_yield_locked();
+        __asm__ volatile("sti" : : : "memory");
+    }
+}
+
+static void init_and_verify_k6_spsc(void) {
+    int64_t unit_rc = spsc_self_test();
+    if (unit_rc != 0) {
+        fermix_os_serial_write("[fermix-os] K6 SPSC unit self-test failed rc=");
+        serial_write_i64(unit_rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("K6 SPSC unit self-test failed");
+    }
+
+    spsc_init(&g_k6_ring);
+    g_k6_prod_csum = 0;
+    g_k6_cons_csum = 0;
+    g_k6_produced = 0;
+    g_k6_consumed = 0;
+    g_k6_overflow_rejected = 0;
+    g_k6_empty_rejected = 0;
+
+    if (fermix_sched_init(&g_sched, 1) != 0) {
+        fermix_os_panic("K6 SPSC scheduler init failed");
+    }
+
+    int64_t prod_tid = fermix_sched_spawn(&g_sched, 1);
+    int64_t cons_tid = fermix_sched_spawn(&g_sched, 1);
+    if (prod_tid != 1 || cons_tid != 2) {
+        fermix_os_panic("K6 SPSC worker spawn failed");
+    }
+    kthread_prepare_stack(prod_tid, k6_producer_entry);
+    kthread_prepare_stack(cons_tid, k6_consumer_entry);
+
+    g_pit_ticks = 0;
+    g_sched_active = true;
+    pic_remap_and_unmask_irq0();
+    pit_init_hz(K5_PIT_HZ);
+
+    for (;;) {
+        __asm__ volatile("cli" : : : "memory");
+        if (fermix_sched_pending_workers(&g_sched) == 0) {
+            break;
+        }
+        kthread_yield_locked();
+    }
+
+    pic_mask_all();
+    g_sched_active = false;
+
+    int64_t reaped = fermix_sched_reap(&g_sched);
+    if (reaped != 2) {
+        fermix_os_panic("K6 SPSC reap count mismatch");
+    }
+
+    int64_t interleave_rc = fermix_sched_verify_interleaving(&g_sched, 2, K6_SLICES_PER_THREAD);
+    if (interleave_rc != 0) {
+        fermix_os_serial_write("[fermix-os] K6 SPSC interleaving verify failed rc=");
+        serial_write_i64(interleave_rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("K6 SPSC interleaving verification failed");
+    }
+
+    uint64_t dropped = spsc_dropped(&g_k6_ring);
+    if (g_k6_produced != (uint64_t)K6_TOTAL_MSGS || g_k6_consumed != (uint64_t)K6_TOTAL_MSGS ||
+        g_k6_prod_csum != g_k6_cons_csum || dropped != (uint64_t)K6_OVERFLOW_PROBES ||
+        g_k6_overflow_rejected != (uint64_t)K6_OVERFLOW_PROBES || g_k6_empty_rejected != 1ULL ||
+        spsc_is_empty(&g_k6_ring) != 1) {
+        fermix_os_panic("K6 SPSC producer/consumer verification failed");
+    }
+
+    fermix_os_serial_write("[fermix-os] K6 SPSC ok | cap=");
+    serial_write_i64((int64_t)spsc_capacity());
+    fermix_os_serial_write(" msgs=");
+    serial_write_i64((int64_t)g_k6_consumed);
+    fermix_os_serial_write(" wrap=1 dropped=");
+    serial_write_i64((int64_t)dropped);
+    fermix_os_serial_write(" empty_ok=");
+    serial_write_i64((int64_t)g_k6_empty_rejected);
+    fermix_os_serial_write(" csum=");
+    serial_write_hex64(g_k6_cons_csum);
+    fermix_os_serial_write(" ticks=");
+    serial_write_i64(fermix_sched_ticks(&g_sched));
+    fermix_os_serial_write(" reaped=");
+    serial_write_i64(reaped);
+    fermix_os_serial_write(" PASS\n");
+}
+
 void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
     serial_init();
     fermix_os_serial_write("[fermix-os] x86_64 long mode active\n");
@@ -774,6 +961,9 @@ void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
 
     /* K5: 8259 PIC + PIT timer IRQ0 + pure-Fermix multi-kernel-thread round-robin scheduler */
     init_and_verify_k5_sched();
+
+    /* K6: Pure-Fermix lock-free SPSC ring buffer across K5 PIT producer/consumer threads */
+    init_and_verify_k6_spsc();
 
     /* M0 baseline pure-Fermix entry point verification */
     int64_t total_frames = fermix_os_total_frames();

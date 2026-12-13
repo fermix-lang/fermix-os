@@ -103,6 +103,8 @@ def build_kernel(fermix_dir: Path | None, requested_cc: str | None) -> Path:
             "-m",
             "elf_x86_64",
             "-nostdlib",
+            "-z",
+            "max-page-size=0x1000",
             "-T",
             str(linker_ld),
             str(boot_o),
@@ -131,14 +133,31 @@ def boot_in_qemu(kernel_elf: Path) -> None:
         str(kernel_elf),
         "-m",
         "128M",
-        "-nographic",
+        "-display",
+        "none",
+        "-monitor",
+        "none",
+        "-serial",
+        "stdio",
         "-no-reboot",
-        "-no-shutdown",
         "-device",
         "isa-debug-exit,iobase=0xf4,iosize=0x04",
     ]
     print(f"[fermix-os] booting QEMU: {' '.join(cmd)}")
-    proc = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=20)
+    try:
+        proc = subprocess.run(cmd, check=False, capture_output=True, text=True, timeout=15)
+    except subprocess.TimeoutExpired as exc:
+        raw_out = exc.stdout or ""
+        raw_err = exc.stderr or ""
+        out_str = (
+            raw_out.decode("utf-8", errors="replace") if isinstance(raw_out, bytes) else raw_out
+        )
+        err_str = (
+            raw_err.decode("utf-8", errors="replace") if isinstance(raw_err, bytes) else raw_err
+        )
+        raise RuntimeError(
+            f"QEMU timed out after 15s.\nSTDOUT:\n{out_str}\nSTDERR:\n{err_str}"
+        ) from exc
     output = f"{proc.stdout}\n{proc.stderr}"
     print(output.strip())
 

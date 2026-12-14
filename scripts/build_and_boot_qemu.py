@@ -66,7 +66,7 @@ def build_kernel(fermix_dir: Path | None, requested_cc: str | None) -> Path:
         "-Werror",
     ]
 
-    shim_inc = ROOT / "boot" / "freestanding_shim"
+    trap_hdr = ROOT / "boot" / "x86_64" / "fmx_trap.h"
     kernel_objs: list[Path] = []
     for mod in KERNEL_MODULES:
         fmx_path = ROOT / "kernel" / "src" / f"{mod}.fmx"
@@ -80,11 +80,22 @@ def build_kernel(fermix_dir: Path | None, requested_cc: str | None) -> Path:
         diag_text = diag_file.read_text(encoding="utf-8").strip()
         if diag_text:
             raise RuntimeError(f"Fermix diagnostics for {rel_fmx}:\n{diag_text}")
-        run([str(tc.fermix1), "emit", "--lib", str(fmx_path), str(out_prefix)], cwd=ROOT)
+        run(
+            [
+                str(tc.fermix1),
+                "emit",
+                "--lib",
+                "--profile=freestanding",
+                str(fmx_path),
+                str(out_prefix),
+            ],
+            cwd=ROOT,
+        )
         run(
             [
                 *freestanding_cflags,
-                f"-I{shim_inc}",
+                "-include",
+                str(trap_hdr),
                 f"-I{build_dir}",
                 "-c",
                 str(out_c),

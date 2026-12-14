@@ -23,7 +23,7 @@
 - **零 Rust 工具链契约**：仅通过 [`TOOLCHAIN.toml`](TOOLCHAIN.toml) 锁定 `fermix-lang/fermix` 的 40 位（SHA-1）或 64 位（SHA-256）Commit SHA，直接拉取纯文本 ISO C23 引导种子构建 `fermix1`。
 - **真实 `x86_64` 长模式引导与中断异常（`M0` / `K1`）**：最小 Multiboot1 启动跳板（`boot/x86_64/multiboot.S`、`isr.S`、`hal.c`、`linker.ld`）切入 64 位长模式、配置 GDT/TSS 与 IDT 异常向量（`#DE`/`#UD`/`#DF`/`#GP`/`#PF`）、初始化 COM1（`0x3F8`）串口，随后转入纯 Fermix 内核子系统。
 - **纯 Fermix 内核子系统（`M1` `K2–K4` 与 `M2` `K5–K6`）**：100% 安全 Fermix（零 `raw(FFI)`、零 `extern "C"`、零 `libc`），已落地真实物理页帧分配器（`K2`）、4 级 W^X 页表管理器（`K3`）、Slab + 合并块内核堆（`K4`）、PIT 定时器与轮转内核线程调度器（`K5`），以及复用 `fermix-wheels` 的无锁 SPSC 环形缓冲（`K6` 部分）。
-- **显式追踪 Phase 2 编译器缺口**：在 [`fermix-lang/fermix#32`](https://github.com/fermix-lang/fermix/issues/32)（`--freestanding`、可插拔 `fermix_trap`、MMIO `volatile`、裸机 `raw(Asm)`）落地前，`boot/freestanding_shim/` 下每个过渡头文件均显式标注 `fermix#32`，待编译器特性到位后立刻删除，绝不静默绕过。
+- **原生 `--profile=freestanding` 与可插拔 `FMX_TRAP`（已删除 `boot/freestanding_shim/`）**：全部内核模块已通过 `fermix1 emit --lib --profile=freestanding` 零 `libc` 头文件编译，[`boot/x86_64/fmx_trap.h`](boot/x86_64/fmx_trap.h) 将 `FMX_TRAP(code)` 直接接至 `fermix_os_trap()`；剩余最小 C HAL 过渡代码继续跟踪 [`fermix-lang/fermix#32`](https://github.com/fermix-lang/fermix/issues/32)（`@interrupt`、MMIO `volatile`、裸机 `raw(Asm)`）。
 - **QEMU 自动化 CI 门禁**：每次推送与 PR 均自动构建 `fermix-os.elf` 并在 `qemu-system-x86_64` 中无头启动，断言 M0–M2 全链路 COM1 串口输出与 ISA debug-exit 退出码（`33`）。
 
 ### 纯 Fermix 内核模块清单（`kernel/src/*.fmx`）

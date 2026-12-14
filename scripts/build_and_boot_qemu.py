@@ -35,6 +35,8 @@ KERNEL_MODULES: tuple[str, ...] = (
     "hid",
     "fb",
     "wm_comp",
+    "panel",
+    "terminal",
     "kmain",
 )
 
@@ -65,6 +67,8 @@ EXPECTED_SERIAL_LINES: tuple[str, ...] = (
     "[fermix-os] M2 ok | K5=SCHED K6=SPSC+VIRTIO K7=FREESTANDING PASS",
     "[fermix-os] M3 ok | K8=RING3+SYSCALL+ELF64 K9=FMX1_HOT_UPGRADE CAP=PURE_CAP+DOMAINS PASS",
     "[fermix-os] P1 FMXPKG ok | self_test=1 PASS",
+    "[fermix-os] D2 PANEL ok | tabs=8 launchers=4 hit_test=1 telemetry=4P4LPE PASS",
+    "[fermix-os] D2 TERMINAL ok | viewports=2 utf8_bs=1 scrollback=64 cap_cmds=5 no_root=1 PASS",
     "[fermix-os] M4 ok | K10=PROC K11=VFS+SHELL K12=SMP K13=VIRTIO-NET+DNS PASS",
     "[fermix-os] boot ok | fermix_kmain=0x464d5830 | frames=256 PASS",
 )

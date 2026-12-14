@@ -62,7 +62,9 @@ def check_required_and_forbidden_files(root: Path = ROOT) -> list[str]:
     if (root / "TODO.md").exists():
         errors.append("Root TODO.md is forbidden (track work in GitHub Issues/Discussions).")
     if (root / "boot" / "freestanding_shim").exists():
-        errors.append("boot/freestanding_shim/ is forbidden after K7 adoption of --profile=freestanding.")
+        errors.append(
+            "boot/freestanding_shim/ is forbidden after K7 adoption of --profile=freestanding."
+        )
     return errors
 
 

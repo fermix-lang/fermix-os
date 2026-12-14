@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import sys
 import tempfile
 import unittest
@@ -183,6 +184,7 @@ class FermixOsHarnessTests(unittest.TestCase):
         for rel in (
             "boot/uefi_x86_64/uefi_trap.h",
             "boot/uefi_x86_64/uefi_types.h",
+            "boot/uefi_x86_64/font_zh16.h",
             "boot/uefi_x86_64/uefi_ap_tramp.S",
             "boot/uefi_x86_64/xhci.h",
             "boot/uefi_x86_64/xhci.c",
@@ -192,6 +194,29 @@ class FermixOsHarnessTests(unittest.TestCase):
             self.assertTrue((ROOT / rel).is_file(), f"Missing UEFI file: {rel}")
         for mod in ("hybrid_sched", "hid", "fb", "cap", "vfs", "shell"):
             self.assertIn(mod, uefi_build.UEFI_KERNEL_MODULES)
+
+        # Verify font_zh16.h is sorted and covers 100% of CJK strings in efi_boot.c
+        font_text = (ROOT / "boot" / "uefi_x86_64" / "font_zh16.h").read_text(encoding="utf-8")
+        codepoints = [
+            int(m, 16)
+            for m in re.findall(r"^\s+\{0x([0-9A-F]+)U,\s*\{", font_text, flags=re.MULTILINE)
+        ]
+        self.assertGreaterEqual(len(codepoints), 200)
+        self.assertEqual(codepoints, sorted(set(codepoints)))
+        defined_set = set(codepoints)
+
+        boot_text = (ROOT / "boot" / "uefi_x86_64" / "efi_boot.c").read_text(encoding="utf-8")
+        used_cjk: set[int] = set()
+        for match in re.finditer(r'"((?:[^"\\]|\\.)*)"', boot_text):
+            lit = match.group(1)
+            if "\\x" not in lit:
+                continue
+            decoded = lit.encode("latin1").decode("unicode_escape").encode("latin1").decode("utf-8")
+            for ch in decoded:
+                if ord(ch) > 0x7F:
+                    used_cjk.add(ord(ch))
+        self.assertTrue(used_cjk, "Expected UTF-8 CJK UI strings in efi_boot.c")
+        self.assertEqual(sorted(used_cjk - defined_set), [])
 
         with tempfile.TemporaryDirectory() as td:
             ppm = Path(td) / "test.ppm"

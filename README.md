@@ -46,7 +46,7 @@ Following the classic GNU architectural split, `fermix-lang` separates the compi
 | [`kernel/src/smp.fmx`](kernel/src/smp.fmx) | M4 · K12 | Pure-Fermix SMP state (`SmpState`), per-CPU LAPIC/APIC-timer accounting, cross-core scheduled task dispatch/completion, and cross-core O(1) `CapTable` generational revocation verification (`-smp 2`) |
 | [`kernel/src/hybrid_sched.fmx`](kernel/src/hybrid_sched.fmx) | UEFI Live | Pure-Fermix 4P + 4LPE hybrid cluster scheduler (`CORE_TYPE_P`/`CORE_TYPE_LPE`/`CORE_TYPE_SYM`, separated P-cluster UI vs LPE-cluster background runqueues, symmetric QEMU fallback, deterministic `fermix_hybrid_sched_stress`) |
 | [`kernel/src/hid.fmx`](kernel/src/hid.fmx) | UEFI Live | Pure-Fermix USB HID Boot-Protocol mouse (3/4/5-byte) & keyboard (8-byte) decoder, cursor clamping, and clickable UI button hit-testing |
-| [`kernel/src/fb.fmx`](kernel/src/fb.fmx) | UEFI Live | Pure-Fermix UEFI GOP linear framebuffer layout, BGRX/RGBX pixel packer, auto-2x HiDPI scaler (`width >= 1920`), built-in 8x16 bitmap font, arrow cursor bitmap, and interactive capability shell console ring |
+| [`kernel/src/fb.fmx`](kernel/src/fb.fmx) | UEFI Live | Pure-Fermix UEFI GOP dirty-rect compositor primitives (`FbDirtyRect`, `FbSurfaceDesc` for Mini-Xfce `#20`), minimal 30px top status bar + fullscreen high-contrast UTF-8 terminal layout (paired with PAT/WC RAM backbuffer, 64-bit `rep movsq` flush, and 16x16 CJK bitmap font subset) |
 
 ## Quick Start (Linux / WSL with GCC & QEMU)
 

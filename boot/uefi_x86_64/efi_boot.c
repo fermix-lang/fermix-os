@@ -1,11 +1,14 @@
 /* Fermix OS — UEFI x86_64 Bootloader, ACPI MADT (xAPIC + x2APIC) SMP Bring-Up,
- * GOP Framebuffer Bridge, RAM-Only Capability VFS+Shell, and xHCI/PS2 Interactive Loop.
+ * GOP PAT/WC RAM Backbuffer + Dirty-Rect `rep movsq` Compositor Bridge,
+ * Minimal Top Status Bar + Fullscreen High-Contrast UTF-8 Chinese/English Terminal,
+ * RAM-Only Capability VFS+Shell, and xHCI/PS2 Interactive Loop.
  *
  * Strictly RAM-only on real hardware (ZERO NVMe/SATA/USB disk writes).
  * Pure-Fermix kernel modules (`hybrid_sched.fmx`, `hid.fmx`, `fb.fmx`, `vfs.fmx`,
- * `cap.fmx`, `shell.fmx`) implement all scheduling, HID decoding, layout, font,
- * capability security, and VFS/Shell logic.
+ * `cap.fmx`, `shell.fmx`) implement scheduling, HID decoding, dirty-rect & layout
+ * contracts (Mini-Xfce #20 foundation), capability security, and VFS/Shell logic.
  */
+#include "font_zh16.h"
 #include "uefi_types.h"
 #include "xhci.h"
 
@@ -55,19 +58,18 @@ void uefi_memcpy(void *dst, const void *src, size_t n) {
 static int g_com1_present = 0;
 
 static void com1_init(void) {
-    /* Probe COM1 scratch register (0x3FF) first */
     uefi_outb(0x3F8 + 7, 0xA5);
     if (uefi_inb(0x3F8 + 7) != 0xA5) {
         g_com1_present = 0;
         return;
     }
-    uefi_outb(0x3F8 + 1, 0x00); /* Disable interrupts */
-    uefi_outb(0x3F8 + 3, 0x80); /* Enable DLAB */
-    uefi_outb(0x3F8 + 0, 0x01); /* 115200 baud */
     uefi_outb(0x3F8 + 1, 0x00);
-    uefi_outb(0x3F8 + 3, 0x03); /* 8N1 */
-    uefi_outb(0x3F8 + 2, 0xC7); /* FIFO */
-    uefi_outb(0x3F8 + 4, 0x0B); /* RTS/DSR */
+    uefi_outb(0x3F8 + 3, 0x80);
+    uefi_outb(0x3F8 + 0, 0x01);
+    uefi_outb(0x3F8 + 1, 0x00);
+    uefi_outb(0x3F8 + 3, 0x03);
+    uefi_outb(0x3F8 + 2, 0xC7);
+    uefi_outb(0x3F8 + 4, 0x0B);
     g_com1_present = 1;
 }
 
@@ -124,7 +126,7 @@ __attribute__((noreturn)) void fermix_os_trap(int code) {
 }
 
 /* =========================================================================
- * CPUID, MSR, TSC Delay, and DMA Pool Allocator (< 4 GiB)
+ * CPUID, MSR, TSC Delay, PAT Write-Combining, and DMA Pool Allocator
  * ========================================================================= */
 static inline void cpuid_ex(uint32_t leaf, uint32_t subleaf, uint32_t *a, uint32_t *b,
                             uint32_t *c, uint32_t *d) {
@@ -157,9 +159,9 @@ static inline uint64_t rdtsc_now(void) {
 }
 
 static uint64_t g_tsc_per_us = 2000ULL;
+static uint64_t g_boot_tsc = 0;
 
 static void calibrate_tsc_via_pit(void) {
-    /* Use PIT channel 2 one-shot (~10ms = 11932 ticks) if port 0x61 responds */
     uint8_t p61 = uefi_inb(0x61);
     if (p61 == 0xFF) {
         g_tsc_per_us = 2400ULL;
@@ -202,6 +204,139 @@ void *uefi_dma_alloc(size_t size, size_t align) {
     g_dma_off = aligned + size;
     uefi_memzero(ptr, size);
     return ptr;
+}
+
+/* Pre-allocated page-table split pool (< 4 GiB) for PAT Write-Combining on GOP VRAM */
+static uintptr_t g_pt_pool_base = 0;
+static size_t g_pt_pool_pages = 0;
+static size_t g_pt_pool_used = 0;
+static int g_pat_wc_active = 0;
+static uint64_t g_pat_msr_val = 0;
+static uint64_t g_pat_wc_pages = 0;
+
+static uint64_t *pt_pool_alloc_page(void) {
+    if (g_pt_pool_base == 0 || g_pt_pool_used >= g_pt_pool_pages) {
+        return NULL;
+    }
+    uint64_t *p = (uint64_t *)(g_pt_pool_base + g_pt_pool_used * 4096U);
+    g_pt_pool_used++;
+    uefi_memzero(p, 4096U);
+    return p;
+}
+
+/* Configure IA32_PAT PA4 = WC (0x01) and mark [fb_phys, fb_phys + fb_bytes) pages as WC
+ * by walking the UEFI identity page tables and splitting 1GiB / 2MiB pages cleanly if needed.
+ */
+static void enable_gop_pat_wc(uint64_t fb_phys, uint64_t fb_bytes) {
+    if (fb_phys == 0 || fb_bytes == 0) return;
+
+    uint32_t d1 = 0;
+    cpuid_ex(1, 0, NULL, NULL, NULL, &d1);
+    if ((d1 & (1U << 16)) == 0) {
+        return; /* CPU does not support PAT */
+    }
+
+    /* Program IA32_PAT (MSR 0x277): set PA4 (bits 39:32) = 0x01 (Write-Combining).
+     * PA0..PA3 remain untouched (WB, WT, UC-, UC) so no existing mapping changes semantics.
+     */
+    uint64_t pat = rdmsr(0x277U);
+    pat = (pat & ~(0xFFULL << 32)) | (0x01ULL << 32);
+    g_pat_msr_val = pat;
+    wrmsr(0x277U, pat);
+
+    uint64_t cr0 = 0;
+    uint64_t cr3 = 0;
+    __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
+    __asm__ volatile("mov %%cr3, %0" : "=r"(cr3));
+
+    /* Temporarily clear CR0.WP (bit 16) in case firmware marked page-table pages RO */
+    if ((cr0 & (1ULL << 16)) != 0) {
+        __asm__ volatile("mov %0, %%cr0" : : "r"(cr0 & ~(1ULL << 16)) : "memory");
+    }
+
+    uint64_t *pml4 = (uint64_t *)(uintptr_t)(cr3 & 0x000FFFFFFFFFF000ULL);
+    uint64_t start = fb_phys & ~0xFFFULL;
+    uint64_t end = (fb_phys + fb_bytes + 0xFFFULL) & ~0xFFFULL;
+    uint64_t marked = 0;
+
+    uint64_t addr = start;
+    while (addr < end) {
+        uint64_t i4 = (addr >> 39) & 0x1FFULL;
+        uint64_t i3 = (addr >> 30) & 0x1FFULL;
+        uint64_t i2 = (addr >> 21) & 0x1FFULL;
+        uint64_t i1 = (addr >> 12) & 0x1FFULL;
+
+        uint64_t e4 = pml4[i4];
+        if ((e4 & 1ULL) == 0) break;
+        uint64_t *pdpt = (uint64_t *)(uintptr_t)(e4 & 0x000FFFFFFFFFF000ULL);
+
+        uint64_t e3 = pdpt[i3];
+        if ((e3 & 1ULL) == 0) break;
+
+        /* Split 1 GiB huge page into 512 x 2 MiB pages so only GOP VRAM gets WC */
+        if ((e3 & (1ULL << 7)) != 0) {
+            uint64_t *new_pd = pt_pool_alloc_page();
+            if (!new_pd) break;
+            uint64_t base1g = e3 & 0x000FFFFFC0000000ULL;
+            uint64_t flags = e3 & 0x800000000000007FULL;
+            uint64_t pat_bit = (e3 & (1ULL << 12)) ? (1ULL << 12) : 0ULL;
+            for (uint64_t k = 0; k < 512ULL; k++) {
+                new_pd[k] = (base1g + (k << 21)) | flags | (1ULL << 7) | pat_bit;
+            }
+            pdpt[i3] = ((uint64_t)(uintptr_t)new_pd) | 0x03ULL;
+            e3 = pdpt[i3];
+        }
+
+        uint64_t *pd = (uint64_t *)(uintptr_t)(e3 & 0x000FFFFFFFFFF000ULL);
+        uint64_t e2 = pd[i2];
+        if ((e2 & 1ULL) == 0) break;
+
+        if ((e2 & (1ULL << 7)) != 0) {
+            /* 2 MiB Large Page: if fully covered by [start, end), mark WC in place! */
+            uint64_t page2m_end = (addr & ~0x1FFFFFULL) + 0x200000ULL;
+            if ((addr & 0x1FFFFFULL) == 0 && page2m_end <= end) {
+                /* PA4 for 2MiB PDE: PAT(bit 12)=1, PCD(bit 4)=0, PWT(bit 3)=0 */
+                pd[i2] = (e2 & ~((1ULL << 4) | (1ULL << 3))) | (1ULL << 12);
+                marked += 512ULL;
+                addr = page2m_end;
+                continue;
+            }
+            /* Partially overlapping 2 MiB page: split into 512 x 4 KiB pages */
+            uint64_t *new_pt = pt_pool_alloc_page();
+            if (!new_pt) {
+                addr += 0x1000ULL;
+                continue;
+            }
+            uint64_t base2m = e2 & 0x000FFFFFFFE00000ULL;
+            uint64_t flags = e2 & 0x800000000000007FULL;
+            uint64_t pte_pat = (e2 & (1ULL << 12)) ? (1ULL << 7) : 0ULL;
+            for (uint64_t k = 0; k < 512ULL; k++) {
+                new_pt[k] = (base2m + (k << 12)) | flags | pte_pat;
+            }
+            pd[i2] = ((uint64_t)(uintptr_t)new_pt) | 0x03ULL;
+            e2 = pd[i2];
+        }
+
+        uint64_t *pt = (uint64_t *)(uintptr_t)(e2 & 0x000FFFFFFFFFF000ULL);
+        uint64_t e1 = pt[i1];
+        if ((e1 & 1ULL) != 0) {
+            /* PA4 for 4KiB PTE: PAT(bit 7)=1, PCD(bit 4)=0, PWT(bit 3)=0 */
+            pt[i1] = (e1 & ~((1ULL << 4) | (1ULL << 3))) | (1ULL << 7);
+            marked++;
+        }
+        addr += 0x1000ULL;
+    }
+
+    /* Flush TLB via CR3 reload and restore CR0.WP */
+    __asm__ volatile("mov %0, %%cr3" : : "r"(cr3) : "memory");
+    if ((cr0 & (1ULL << 16)) != 0) {
+        __asm__ volatile("mov %0, %%cr0" : : "r"(cr0) : "memory");
+    }
+
+    if (marked > 0) {
+        g_pat_wc_active = 1;
+        g_pat_wc_pages = marked;
+    }
 }
 
 /* =========================================================================
@@ -255,7 +390,7 @@ static uint32_t read_local_core_type(void) {
     if (max_leaf < 0x1AU) return 0x00U;
     uint32_t d7 = 0;
     cpuid_ex(7, 0, NULL, NULL, NULL, &d7);
-    if ((d7 & (1U << 15)) == 0) return 0x00U; /* Hybrid flag not set */
+    if ((d7 & (1U << 15)) == 0) return 0x00U;
     uint32_t a1a = 0;
     cpuid_ex(0x1AU, 0, &a1a, NULL, NULL, NULL);
     uint32_t ct = (a1a >> 24) & 0xFFU;
@@ -321,9 +456,7 @@ extern const uint8_t uefi_ap_patch_mb_entry[];
 extern const uint8_t uefi_ap_patch_mb_slot[];
 
 static uint32_t lapic_read_id(void) {
-    if (g_is_x2apic) {
-        return (uint32_t)rdmsr(0x802U);
-    }
+    if (g_is_x2apic) return (uint32_t)rdmsr(0x802U);
     return uefi_mmio_r32(g_lapic_mmio + 0x20U) >> 24;
 }
 
@@ -332,17 +465,13 @@ static void lapic_enable_local(void) {
     if ((base_msr & (1ULL << 11)) == 0) {
         wrmsr(0x1BU, base_msr | (1ULL << 11));
     }
-    if (g_is_x2apic) {
-        wrmsr(0x80FU, 0x1FFULL);
-    } else {
-        uefi_mmio_w32(g_lapic_mmio + 0xF0U, 0x1FFU);
-    }
+    if (g_is_x2apic) wrmsr(0x80FU, 0x1FFULL);
+    else uefi_mmio_w32(g_lapic_mmio + 0xF0U, 0x1FFU);
 }
 
 static void lapic_send_ipi(uint32_t dest_id, uint32_t icr_lo) {
     if (g_is_x2apic) {
-        uint64_t icr = ((uint64_t)dest_id << 32) | (uint64_t)icr_lo;
-        wrmsr(0x830U, icr);
+        wrmsr(0x830U, ((uint64_t)dest_id << 32) | (uint64_t)icr_lo);
     } else {
         for (int i = 0; i < 10000; i++) {
             if ((uefi_mmio_r32(g_lapic_mmio + 0x300U) & (1U << 12)) == 0) break;
@@ -359,6 +488,10 @@ static void lapic_send_ipi(uint32_t dest_id, uint32_t icr_lo) {
 
 void uefi_ap_entry(uint64_t slot) {
     if (slot < MAX_UEFI_CPUS) {
+        /* Keep IA32_PAT consistent across all logical processors (Intel SDM requirement) */
+        if (g_pat_wc_active && g_pat_msr_val != 0) {
+            wrmsr(0x277U, g_pat_msr_val);
+        }
         lapic_enable_local();
         g_ap_lapic_ids[slot] = lapic_read_id();
         g_ap_core_types[slot] = read_local_core_type();
@@ -431,7 +564,6 @@ static void parse_acpi_madt(void *rsdp_ptr, uint32_t bsp_lapic_id) {
         int usable = 0;
         uint32_t apic_id = 0;
         if (etype == 0 && elen >= 8) {
-            /* Type 0: Processor Local APIC */
             uint32_t flags = 0;
             uefi_memcpy(&flags, p + 4, 4);
             if ((flags & 0x03U) != 0) {
@@ -439,7 +571,6 @@ static void parse_acpi_madt(void *rsdp_ptr, uint32_t bsp_lapic_id) {
                 usable = 1;
             }
         } else if (etype == 9 && elen >= 16) {
-            /* Type 9: Processor Local x2APIC */
             uint32_t flags = 0;
             uefi_memcpy(&apic_id, p + 4, 4);
             uefi_memcpy(&flags, p + 8, 4);
@@ -476,7 +607,6 @@ static void bring_up_aps(uint64_t tramp_phys, HybridSchedState *sched) {
     uint8_t *dst = (uint8_t *)(uintptr_t)tramp_phys;
     uefi_memcpy(dst, uefi_ap_tramp_start, tramp_len);
 
-    /* Patch relocatable 32-bit physical addresses inside copied trampoline */
     uint32_t base32 = (uint32_t)tramp_phys;
     uint32_t *patch_locs[] = {
         (uint32_t *)(dst + (size_t)(uefi_ap_patch_pm32_jmp - uefi_ap_tramp_start)),
@@ -506,16 +636,12 @@ static void bring_up_aps(uint64_t tramp_phys, HybridSchedState *sched) {
         mb[3] = (uint64_t)slot;
         uefi_mb();
 
-        /* INIT IPI (assert) */
         lapic_send_ipi(target_id, 0x00004500U);
         uefi_delay_us(10000);
-        /* SIPI #1 */
         lapic_send_ipi(target_id, 0x00004600U | sipi_vec);
         uefi_delay_us(200);
-        /* SIPI #2 */
         lapic_send_ipi(target_id, 0x00004600U | sipi_vec);
 
-        /* Bounded wait up to 50 ms so real HW never hangs */
         for (uint32_t w = 0; w < 500U; w++) {
             if (g_ap_online[slot] != 0) break;
             uefi_delay_us(100);
@@ -528,7 +654,84 @@ static void bring_up_aps(uint64_t tramp_phys, HybridSchedState *sched) {
 }
 
 /* =========================================================================
- * Pure-Fermix RAM-Only FMXFS001 VFS + CapTable + Interactive Shell
+ * String Formatting Helpers (Zero libc)
+ * ========================================================================= */
+static size_t cstr_len(const char *s) {
+    size_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static int cstr_eq(const char *a, const char *b) {
+    while (*a && *b) {
+        if (*a != *b) return 0;
+        a++;
+        b++;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
+typedef struct {
+    char *buf;
+    size_t cap;
+    size_t len;
+} StrBuf;
+
+static void sb_init(StrBuf *sb, char *buf, size_t cap) {
+    sb->buf = buf;
+    sb->cap = cap;
+    sb->len = 0;
+    if (cap > 0) buf[0] = '\0';
+}
+
+static void sb_puts(StrBuf *sb, const char *s) {
+    while (*s && sb->len + 1 < sb->cap) {
+        sb->buf[sb->len++] = *s++;
+    }
+    if (sb->cap > 0) sb->buf[sb->len] = '\0';
+}
+
+static void sb_putc(StrBuf *sb, char c) {
+    if (sb->len + 1 < sb->cap) {
+        sb->buf[sb->len++] = c;
+        sb->buf[sb->len] = '\0';
+    }
+}
+
+static void sb_put_u64(StrBuf *sb, uint64_t v) {
+    char tmp[24];
+    int n = 0;
+    if (v == 0) {
+        sb_putc(sb, '0');
+        return;
+    }
+    while (v > 0 && n < 22) {
+        tmp[n++] = (char)('0' + (v % 10ULL));
+        v /= 10ULL;
+    }
+    while (n > 0) sb_putc(sb, tmp[--n]);
+}
+
+static void sb_put_u2(StrBuf *sb, uint64_t v) {
+    sb_putc(sb, (char)('0' + ((v / 10ULL) % 10ULL)));
+    sb_putc(sb, (char)('0' + (v % 10ULL)));
+}
+
+static void sb_put_hex16(StrBuf *sb, uint16_t v) {
+    static const char HX[] = "0123456789ABCDEF";
+    sb_putc(sb, HX[(v >> 12) & 0xFU]);
+    sb_putc(sb, HX[(v >> 8) & 0xFU]);
+    sb_putc(sb, HX[(v >> 4) & 0xFU]);
+    sb_putc(sb, HX[v & 0xFU]);
+}
+
+static void sb_put_hex32(StrBuf *sb, uint32_t v) {
+    sb_put_hex16(sb, (uint16_t)(v >> 16));
+    sb_put_hex16(sb, (uint16_t)(v & 0xFFFFU));
+}
+
+/* =========================================================================
+ * Global OS State (Pure-Fermix Kernel Modules + Clock)
  * ========================================================================= */
 static uint8_t g_ram_disk[32 * 512];
 static VfsState g_vfs;
@@ -538,8 +741,15 @@ static FbConsoleLog g_console;
 static HybridSchedState g_hybrid;
 static HidState g_hid;
 static FbLayout g_layout;
+static FbDirtyRect g_dirty;
+static FbSurfaceDesc g_surf_panel;
+static FbSurfaceDesc g_surf_term;
 static XhciInfo g_xhci_info;
 static EFI_RUNTIME_SERVICES *g_rt_services = NULL;
+
+static uint64_t g_ram_total_mb = 0;
+static int g_rtc_valid = 0;
+static uint32_t g_rtc_base_sec = 0; /* Seconds since midnight at boot */
 
 static void put_le32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xFFU);
@@ -548,50 +758,527 @@ static void put_le32(uint8_t *p, uint32_t v) {
     p[3] = (uint8_t)((v >> 24) & 0xFFU);
 }
 
-static size_t cstr_len(const char *s) {
-    size_t n = 0;
-    while (s[n]) n++;
-    return n;
-}
-
-static void console_log_line(const char *s) {
+static void console_log_kind(const char *s, uint8_t kind) {
     int64_t row = fermix_fb_log_next_line(&g_console);
-    for (size_t i = 0; s[i] && i < 63; i++) {
+    (void)fermix_fb_log_set_kind(&g_console, row, kind);
+    for (size_t i = 0; s[i] && i < 127; i++) {
         uint8_t ch = (uint8_t)s[i];
         if (ch == '\n' || ch == '\r') break;
         (void)fermix_fb_log_push_char(&g_console, row, ch);
     }
 }
 
+static void console_log_line(const char *s) {
+    console_log_kind(s, 0U);
+}
+
+/* =========================================================================
+ * UEFI GOP RAM Backbuffer + Dirty-Rect `rep movsq` Compositor Engine
+ * ========================================================================= */
+static uint32_t *g_fb_vram = NULL;
+static uint32_t *g_backbuf = NULL;
+static uint32_t *g_render_buf = NULL;
+static uint32_t g_fb_w = 0;
+static uint32_t g_fb_h = 0;
+static uint32_t g_fb_stride = 0;
+static uint32_t g_fb_fmt = 1; /* 1=BGRX, 0=RGBX */
+static uint64_t g_present_count = 0;
+
+/* Cursor background save/restore (strictly from WB RAM Backbuffer, never reads VRAM!) */
+static uint32_t g_cursor_bg[24 * 36];
+static int g_cursor_drawn = 0;
+static int64_t g_cursor_saved_x = 0;
+static int64_t g_cursor_saved_y = 0;
+
+static inline uint32_t pack_rgb(uint32_t rgb) {
+    return fermix_fb_pack_color(g_fb_fmt, rgb);
+}
+
+static inline void fb_mark_dirty(int64_t x, int64_t y, int64_t w, int64_t h) {
+    (void)fermix_fb_dirty_union(&g_dirty, (int64_t)g_fb_w, (int64_t)g_fb_h, x, y, w, h);
+}
+
+/* Fast 64-bit write-combining blit of dirty rectangle from WB RAM backbuffer to GOP VRAM */
+static void fb_present(void) {
+    if (!g_fb_vram || !g_backbuf) return;
+    if (fermix_fb_dirty_is_empty(&g_dirty)) return;
+
+    int64_t x0 = g_dirty.x0;
+    int64_t y0 = g_dirty.y0;
+    int64_t x1 = g_dirty.x1;
+    int64_t y1 = g_dirty.y1;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int64_t)g_fb_w) x1 = (int64_t)g_fb_w;
+    if (y1 > (int64_t)g_fb_h) y1 = (int64_t)g_fb_h;
+
+    int64_t span_px = x1 - x0;
+    if (span_px <= 0 || y1 <= y0) {
+        fermix_fb_dirty_reset(&g_dirty);
+        return;
+    }
+
+    uint64_t qwords = (uint64_t)span_px >> 1;
+    int has_tail = (span_px & 1) != 0;
+
+    for (int64_t y = y0; y < y1; y++) {
+        size_t row_off = (size_t)y * (size_t)g_fb_stride + (size_t)x0;
+        uint32_t *dst = g_fb_vram + row_off;
+        const uint32_t *src = g_backbuf + row_off;
+        if (qwords > 0) {
+            void *d = dst;
+            const void *s = src;
+            uint64_t cnt = qwords;
+            __asm__ volatile("cld; rep movsq"
+                             : "+D"(d), "+S"(s), "+c"(cnt)
+                             :
+                             : "memory");
+        }
+        if (has_tail) {
+            dst[span_px - 1] = src[span_px - 1];
+        }
+    }
+
+    /* Flush CPU write-combining buffers to display controller */
+    __asm__ volatile("sfence" : : : "memory");
+    fermix_fb_dirty_reset(&g_dirty);
+    g_present_count++;
+}
+
+static void fb_fill_rect(int64_t x, int64_t y, int64_t w, int64_t h, uint32_t rgb) {
+    if (!g_render_buf || w <= 0 || h <= 0) return;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > (int64_t)g_fb_w) w = (int64_t)g_fb_w - x;
+    if (y + h > (int64_t)g_fb_h) h = (int64_t)g_fb_h - y;
+    if (w <= 0 || h <= 0) return;
+
+    uint32_t px = pack_rgb(rgb);
+    uint64_t px2 = ((uint64_t)px << 32) | (uint64_t)px;
+    for (int64_t row = 0; row < h; row++) {
+        uint32_t *dst = g_render_buf + (size_t)(y + row) * (size_t)g_fb_stride + (size_t)x;
+        int64_t col = 0;
+        if ((((uintptr_t)dst) & 7U) != 0 && col < w) {
+            dst[col++] = px;
+        }
+        uint64_t *dst64 = (uint64_t *)(dst + col);
+        int64_t pairs = (w - col) >> 1;
+        for (int64_t k = 0; k < pairs; k++) {
+            dst64[k] = px2;
+        }
+        col += pairs * 2;
+        if (col < w) {
+            dst[col] = px;
+        }
+    }
+    fb_mark_dirty(x, y, w, h);
+}
+
+static void fb_draw_ascii_char(int64_t x, int64_t y, uint8_t ch, uint32_t fg_rgb, int64_t sc) {
+    uint32_t fg = pack_rgb(fg_rgb);
+    for (int64_t r = 0; r < 16; r++) {
+        uint8_t bits = fermix_fb_glyph_row(ch, r);
+        if (bits == 0) continue;
+        for (int64_t c = 0; c < 8; c++) {
+            if ((bits & (0x80U >> c)) != 0) {
+                for (int64_t sy = 0; sy < sc; sy++) {
+                    int64_t py = y + r * sc + sy;
+                    if (py < 0 || py >= (int64_t)g_fb_h) continue;
+                    uint32_t *dst = g_render_buf + (size_t)py * (size_t)g_fb_stride;
+                    for (int64_t sx = 0; sx < sc; sx++) {
+                        int64_t px = x + c * sc + sx;
+                        if (px >= 0 && px < (int64_t)g_fb_w) dst[px] = fg;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void fb_draw_zh16_char(int64_t x, int64_t y, uint32_t cp, uint32_t fg_rgb, int64_t sc) {
+    const uint16_t *rows = fermix_zh16_lookup(cp);
+    uint32_t fg = pack_rgb(fg_rgb);
+    if (!rows) {
+        /* Fallback clean hollow box for any unmapped glyph */
+        for (int64_t r = 1; r < 15; r++) {
+            uint16_t bits = (r == 1 || r == 14) ? 0x7FFEU : 0x4002U;
+            for (int64_t c = 0; c < 16; c++) {
+                if ((bits & (0x8000U >> c)) != 0) {
+                    for (int64_t sy = 0; sy < sc; sy++) {
+                        int64_t py = y + r * sc + sy;
+                        if (py < 0 || py >= (int64_t)g_fb_h) continue;
+                        uint32_t *dst = g_render_buf + (size_t)py * (size_t)g_fb_stride;
+                        for (int64_t sx = 0; sx < sc; sx++) {
+                            int64_t px = x + c * sc + sx;
+                            if (px >= 0 && px < (int64_t)g_fb_w) dst[px] = fg;
+                        }
+                    }
+                }
+            }
+        }
+        return;
+    }
+    for (int64_t r = 0; r < 16; r++) {
+        uint16_t bits = rows[r];
+        if (bits == 0) continue;
+        for (int64_t c = 0; c < 16; c++) {
+            if ((bits & (0x8000U >> c)) != 0) {
+                for (int64_t sy = 0; sy < sc; sy++) {
+                    int64_t py = y + r * sc + sy;
+                    if (py < 0 || py >= (int64_t)g_fb_h) continue;
+                    uint32_t *dst = g_render_buf + (size_t)py * (size_t)g_fb_stride;
+                    for (int64_t sx = 0; sx < sc; sx++) {
+                        int64_t px = x + c * sc + sx;
+                        if (px >= 0 && px < (int64_t)g_fb_w) dst[px] = fg;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/* Measure rendered pixel width of a UTF-8 string (ASCII=8*sc, CJK=16*sc) */
+static int64_t fb_measure_utf8(const char *s, int64_t sc) {
+    int64_t w = 0;
+    const uint8_t *p = (const uint8_t *)s;
+    while (*p) {
+        if (*p < 0x80U) {
+            w += 8 * sc;
+            p++;
+        } else if ((*p & 0xE0U) == 0xC0U && p[1] != 0) {
+            w += 8 * sc;
+            p += 2;
+        } else if ((*p & 0xF0U) == 0xE0U && p[1] != 0 && p[2] != 0) {
+            w += 16 * sc;
+            p += 3;
+        } else if ((*p & 0xF8U) == 0xF0U && p[1] != 0 && p[2] != 0 && p[3] != 0) {
+            w += 16 * sc;
+            p += 4;
+        } else {
+            p++;
+        }
+    }
+    return w;
+}
+
+static int64_t fb_draw_utf8(int64_t x, int64_t y, const char *s, uint32_t fg_rgb, int64_t sc) {
+    if (!g_render_buf || !s) return x;
+    int64_t start_x = x;
+    int64_t cx = x;
+    const uint8_t *p = (const uint8_t *)s;
+    while (*p) {
+        if (*p < 0x80U) {
+            fb_draw_ascii_char(cx, y, *p, fg_rgb, sc);
+            cx += 8 * sc;
+            p++;
+        } else if ((*p & 0xE0U) == 0xC0U && p[1] != 0) {
+            uint32_t cp = ((uint32_t)(p[0] & 0x1FU) << 6) | (uint32_t)(p[1] & 0x3FU);
+            fb_draw_zh16_char(cx, y, cp, fg_rgb, sc);
+            cx += 16 * sc;
+            p += 2;
+        } else if ((*p & 0xF0U) == 0xE0U && p[1] != 0 && p[2] != 0) {
+            uint32_t cp = ((uint32_t)(p[0] & 0x0FU) << 12) |
+                          ((uint32_t)(p[1] & 0x3FU) << 6) |
+                          (uint32_t)(p[2] & 0x3FU);
+            fb_draw_zh16_char(cx, y, cp, fg_rgb, sc);
+            cx += 16 * sc;
+            p += 3;
+        } else {
+            p++;
+        }
+    }
+    if (cx > start_x) {
+        fb_mark_dirty(start_x, y, cx - start_x, 16 * sc);
+    }
+    return cx;
+}
+
+static void cursor_restore(void) {
+    if (!g_cursor_drawn || !g_render_buf) return;
+    int64_t sc = g_layout.scale;
+    int64_t cw = 12 * sc;
+    int64_t ch = 18 * sc;
+    for (int64_t dy = 0; dy < ch; dy++) {
+        int64_t py = g_cursor_saved_y + dy;
+        if (py < 0 || py >= (int64_t)g_fb_h) continue;
+        uint32_t *dst = g_render_buf + (size_t)py * (size_t)g_fb_stride;
+        for (int64_t dx = 0; dx < cw; dx++) {
+            int64_t px = g_cursor_saved_x + dx;
+            if (px < 0 || px >= (int64_t)g_fb_w) continue;
+            dst[px] = g_cursor_bg[dy * cw + dx];
+        }
+    }
+    fb_mark_dirty(g_cursor_saved_x, g_cursor_saved_y, cw, ch);
+    g_cursor_drawn = 0;
+}
+
+static void cursor_draw(int64_t cx, int64_t cy) {
+    if (!g_render_buf) return;
+    int64_t sc = g_layout.scale;
+    int64_t cw = 12 * sc;
+    int64_t ch = 18 * sc;
+    uint32_t col_border = pack_rgb(0x000000);
+    uint32_t col_fill = pack_rgb(0xFFFFFF);
+
+    g_cursor_saved_x = cx;
+    g_cursor_saved_y = cy;
+    for (int64_t dy = 0; dy < ch; dy++) {
+        int64_t py = cy + dy;
+        for (int64_t dx = 0; dx < cw; dx++) {
+            int64_t px = cx + dx;
+            uint32_t saved = 0;
+            if (px >= 0 && px < (int64_t)g_fb_w && py >= 0 && py < (int64_t)g_fb_h) {
+                saved = g_render_buf[(size_t)py * (size_t)g_fb_stride + (size_t)px];
+            }
+            g_cursor_bg[dy * cw + dx] = saved;
+            uint8_t k = fermix_fb_cursor_pixel(dx / sc, dy / sc);
+            if (k != 0 && px >= 0 && px < (int64_t)g_fb_w && py >= 0 && py < (int64_t)g_fb_h) {
+                g_render_buf[(size_t)py * (size_t)g_fb_stride + (size_t)px] =
+                    (k == 1) ? col_border : col_fill;
+            }
+        }
+    }
+    fb_mark_dirty(cx, cy, cw, ch);
+    g_cursor_drawn = 1;
+}
+
+/* =========================================================================
+ * Minimal Top Status Bar (30px logical) + Fullscreen Pure-Black Terminal UI
+ * ========================================================================= */
+static char g_input_line[80];
+static size_t g_input_len = 0;
+
+static void format_clock_str(char out[12]) {
+    uint64_t elapsed_sec = 0;
+    if (g_tsc_per_us > 0) {
+        elapsed_sec = (rdtsc_now() - g_boot_tsc) / (g_tsc_per_us * 1000000ULL);
+    }
+    uint64_t sec_total = (g_rtc_valid ? (uint64_t)g_rtc_base_sec : 0ULL) + elapsed_sec;
+    uint64_t hh = (sec_total / 3600ULL) % 24ULL;
+    uint64_t mm = (sec_total / 60ULL) % 60ULL;
+    uint64_t ss = sec_total % 60ULL;
+
+    StrBuf sb;
+    sb_init(&sb, out, 12);
+    sb_put_u2(&sb, hh);
+    sb_putc(&sb, ':');
+    sb_put_u2(&sb, mm);
+    sb_putc(&sb, ':');
+    sb_put_u2(&sb, ss);
+}
+
+static void render_top_panel(int present_now) {
+    if (!g_render_buf) return;
+    int restore_cur = g_cursor_drawn;
+    if (restore_cur) cursor_restore();
+
+    int64_t sc = g_layout.scale;
+    int64_t bar_h = g_layout.topbar_h;
+
+    /* Deep charcoal bar + crisp 1px subtle separator */
+    fb_fill_rect(0, 0, g_layout.width, bar_h - sc, 0x16161A);
+    fb_fill_rect(0, bar_h - sc, g_layout.width, sc, 0x2A2A32);
+
+    /* Left: OS Brand */
+    fb_draw_utf8(12 * sc, 7 * sc, "Fermix OS", 0x58A6FF, sc);
+
+    /* 5 compact minimal top-bar menu items (clickable via mouse & verified in CI) */
+    static const char *PANEL_BTNS[5] = {
+        "@docs",
+        "hello",
+        "\xe8\x83\xbd\xe5\x8a\x9b", /* 能力 */
+        "\xe5\x8e\x8b\xe6\xb5\x8b", /* 压测 */
+        "\xe9\x87\x8d\xe5\x90\xaf", /* 重启 */
+    };
+    for (int i = 0; i < 5; i++) {
+        int hovered = (g_hid.hovered_btn == i);
+        uint32_t bg = (i == 4) ? (hovered ? 0x991B1B : 0x23191B)
+                               : (hovered ? 0x2A2D38 : 0x1F2028);
+        uint32_t fg = (i == 4) ? (hovered ? 0xFFFFFF : 0xF85149)
+                               : (hovered ? 0xFFFFFF : 0xC9D1D9);
+        fb_fill_rect(g_layout.btn_x[i], g_layout.btn_y[i], g_layout.btn_w[i], g_layout.btn_h[i], bg);
+        int64_t tw = fb_measure_utf8(PANEL_BTNS[i], sc);
+        int64_t tx = g_layout.btn_x[i] + (g_layout.btn_w[i] - tw) / 2;
+        if (tx < g_layout.btn_x[i] + 2 * sc) tx = g_layout.btn_x[i] + 2 * sc;
+        int64_t ty = g_layout.btn_y[i] + (g_layout.btn_h[i] - 16 * sc) / 2;
+        fb_draw_utf8(tx, ty, PANEL_BTNS[i], fg, sc);
+    }
+
+    /* Right: Compact telemetry segments — Clock | USB Mouse | RAM | 4P+4LPE Cores */
+    char clock_buf[12];
+    format_clock_str(clock_buf);
+
+    char core_buf[36];
+    StrBuf csb;
+    sb_init(&csb, core_buf, sizeof(core_buf));
+    sb_puts(&csb, "\xe6\xa0\xb8\xe5\xbf\x83:"); /* 核心: */
+    if (g_hybrid.p_core_count > 0 || g_hybrid.lpe_core_count > 0) {
+        sb_put_u64(&csb, (uint64_t)g_hybrid.p_core_count);
+        sb_puts(&csb, "P+");
+        sb_put_u64(&csb, (uint64_t)g_hybrid.lpe_core_count);
+        sb_puts(&csb, "LPE");
+    } else {
+        sb_put_u64(&csb, (uint64_t)g_hybrid.online_cpus);
+        sb_putc(&csb, '/');
+        sb_put_u64(&csb, (uint64_t)g_hybrid.discovered_cpus);
+    }
+
+    char ram_buf[32];
+    StrBuf rsb;
+    sb_init(&rsb, ram_buf, sizeof(ram_buf));
+    sb_puts(&rsb, "\xe5\x86\x85\xe5\xad\x98:"); /* 内存: */
+    if (g_ram_total_mb > 0) {
+        sb_put_u64(&rsb, g_ram_total_mb);
+        sb_puts(&rsb, "MB");
+    } else {
+        sb_puts(&rsb, "RAM");
+    }
+
+    const char *mouse_txt = g_xhci_info.mouse_bound
+                                ? "\xe9\xbc\xa0\xe6\xa0\x87:\xe5\xb0\xb1\xe7\xbb\xaa"  /* 鼠标:就绪 */
+                                : "\xe9\xbc\xa0\xe6\xa0\x87:\xe7\xad\x89\xe5\xbe\x85"; /* 鼠标:等待 */
+    uint32_t mouse_col = g_xhci_info.mouse_bound ? 0x3FB950 : 0xD29922;
+
+    int64_t rx = g_layout.width - 12 * sc;
+    int64_t ty = 7 * sc;
+
+    int64_t w_clk = fb_measure_utf8(clock_buf, sc);
+    rx -= w_clk;
+    fb_draw_utf8(rx, ty, clock_buf, 0xF0F6FC, sc);
+
+    rx -= 14 * sc;
+    int64_t w_ms = fb_measure_utf8(mouse_txt, sc);
+    rx -= w_ms;
+    fb_draw_utf8(rx, ty, mouse_txt, mouse_col, sc);
+
+    rx -= 14 * sc;
+    int64_t w_ram = fb_measure_utf8(ram_buf, sc);
+    rx -= w_ram;
+    fb_draw_utf8(rx, ty, ram_buf, 0x8B949E, sc);
+
+    rx -= 14 * sc;
+    int64_t w_core = fb_measure_utf8(core_buf, sc);
+    rx -= w_core;
+    fb_draw_utf8(rx, ty, core_buf, 0x58A6FF, sc);
+
+    if (restore_cur) cursor_draw(g_hid.cursor_x, g_hid.cursor_y);
+    if (present_now) fb_present();
+}
+
+static uint32_t term_kind_color(uint8_t kind) {
+    if (kind == 1U) return 0x58A6FF; /* Prompt / command echo */
+    if (kind == 2U) return 0x79C0FF; /* Accent / banner header */
+    if (kind == 3U) return 0x3FB950; /* Success / OK */
+    if (kind == 4U) return 0xD29922; /* Warning / status */
+    if (kind == 5U) return 0xF85149; /* Error / denied */
+    return 0xF0F6FC;                 /* High-contrast crisp white */
+}
+
+static void render_terminal_input_line(int present_now) {
+    if (!g_render_buf) return;
+    int restore_cur = g_cursor_drawn;
+    if (restore_cur) cursor_restore();
+
+    int64_t sc = g_layout.scale;
+    int64_t pad_x = 14 * sc;
+    int64_t line_h = 20 * sc;
+    int64_t py = g_layout.term_y + g_layout.term_h - line_h - 10 * sc;
+
+    fb_fill_rect(0, py - 2 * sc, g_layout.width, line_h + 6 * sc, 0x000000);
+    int64_t cx = fb_draw_utf8(pad_x, py, "fermix@live:~$ ", 0x3FB950, sc);
+    g_input_line[g_input_len] = '\0';
+    cx = fb_draw_utf8(cx, py, g_input_line, 0xFFFFFF, sc);
+    fb_fill_rect(cx + 1 * sc, py + 1 * sc, 8 * sc, 14 * sc, 0x58A6FF);
+
+    if (restore_cur) cursor_draw(g_hid.cursor_x, g_hid.cursor_y);
+    if (present_now) fb_present();
+}
+
+static void render_terminal_body(int present_now) {
+    if (!g_render_buf) return;
+    int restore_cur = g_cursor_drawn;
+    if (restore_cur) cursor_restore();
+
+    int64_t sc = g_layout.scale;
+    int64_t pad_x = 14 * sc;
+    int64_t pad_y = 10 * sc;
+    int64_t line_h = 20 * sc;
+
+    /* Pure black fullscreen terminal canvas */
+    fb_fill_rect(g_layout.term_x, g_layout.term_y, g_layout.term_w, g_layout.term_h, 0x000000);
+
+    int64_t avail_h = g_layout.term_h - pad_y * 2 - line_h - 10 * sc;
+    int64_t max_lines = avail_h / line_h;
+    if (max_lines > 32) max_lines = 32;
+    if (max_lines < 1) max_lines = 1;
+
+    int64_t start_line = (g_console.line_count > max_lines) ? (g_console.line_count - max_lines) : 0;
+    int64_t ty = g_layout.term_y + pad_y;
+
+    for (int64_t li = start_line; li < g_console.line_count; li++) {
+        char lbuf[129];
+        int64_t llen = g_console.line_len[li];
+        if (llen > 128) llen = 128;
+        for (int64_t c = 0; c < llen; c++) {
+            lbuf[c] = (char)g_console.chars[li * 128 + c];
+        }
+        lbuf[llen] = '\0';
+        uint32_t col = term_kind_color(g_console.line_kind[li]);
+        fb_draw_utf8(pad_x, ty, lbuf, col, sc);
+        ty += line_h;
+    }
+
+    /* Render input prompt line directly into backbuffer */
+    int64_t py = g_layout.term_y + g_layout.term_h - line_h - 10 * sc;
+    int64_t cx = fb_draw_utf8(pad_x, py, "fermix@live:~$ ", 0x3FB950, sc);
+    g_input_line[g_input_len] = '\0';
+    cx = fb_draw_utf8(cx, py, g_input_line, 0xFFFFFF, sc);
+    fb_fill_rect(cx + 1 * sc, py + 1 * sc, 8 * sc, 14 * sc, 0x58A6FF);
+
+    if (restore_cur) cursor_draw(g_hid.cursor_x, g_hid.cursor_y);
+    if (present_now) fb_present();
+}
+
+static void render_full_screen(void) {
+    if (!g_render_buf) return;
+    cursor_restore();
+    render_top_panel(0);
+    render_terminal_body(0);
+    cursor_draw(g_hid.cursor_x, g_hid.cursor_y);
+    fb_present();
+}
+
+/* =========================================================================
+ * Pure-Fermix RAM-Only FMXFS001 VFS + CapTable + Interactive Capability Shell
+ * ========================================================================= */
 static void init_ram_only_vfs_and_shell(void) {
     uefi_memzero(g_ram_disk, sizeof(g_ram_disk));
 
-    const char *hello_txt = "Hello from Fermix OS UEFI Live! Pure-capability RAM-only VFS.";
-    const char *hw_txt = "Target: Core Ultra 5 226V (4P+4LPE) + Valkyrie M5 Lite xHCI.";
+    const char *hello_txt =
+        "Fermix OS \xe7\xba\xaf\xe8\x83\xbd\xe5\x8a\x9b\xe5\xbe\xae\xe5\x86\x85\xe6\xa0\xb8 (Pure-Capability RAM-only VFS, zero disk IO)";
+    const char *hw_txt =
+        "Core Ultra 5 226V (4P+4LPE) | GOP PAT/WC \xe5\x8f\x8c\xe7\xbc\x93\xe5\x86\xb2 | xHCI \xe9\xbc\xa0\xe6\xa0\x87\xe9\xa9\xb1\xe5\x8a\xa8";
     size_t hello_len = cstr_len(hello_txt);
     size_t hw_len = cstr_len(hw_txt);
 
-    /* Sector 2: FMXFS001 superblock */
     uint8_t *sb = &g_ram_disk[2 * 512];
     uefi_memcpy(sb, "FMXFS001", 8);
-    put_le32(sb + 8, 1);    /* version */
-    put_le32(sb + 12, 512); /* sector_size */
-    put_le32(sb + 16, 128); /* total_sectors */
-    put_le32(sb + 20, 3);   /* dir_table_sector */
-    put_le32(sb + 24, 4);   /* file_table_sector */
-    put_le32(sb + 28, 8);   /* data_start_sector */
-    put_le32(sb + 32, 2);   /* dir_count */
-    put_le32(sb + 36, 2);   /* file_count */
-    put_le32(sb + 40, 10);  /* next_data_sector */
+    put_le32(sb + 8, 1);
+    put_le32(sb + 12, 512);
+    put_le32(sb + 16, 128);
+    put_le32(sb + 20, 3);
+    put_le32(sb + 24, 4);
+    put_le32(sb + 28, 8);
+    put_le32(sb + 32, 2);
+    put_le32(sb + 36, 2);
+    put_le32(sb + 40, 10);
 
-    /* Sector 3: Directory table (docs=1, tmp=2) */
     uint8_t *dt = &g_ram_disk[3 * 512];
     put_le32(dt + 0, 1); put_le32(dt + 4, 1); put_le32(dt + 8, 4);
     uefi_memcpy(dt + 12, "docs", 4);
     put_le32(dt + 64, 2); put_le32(dt + 68, 1); put_le32(dt + 72, 3);
     uefi_memcpy(dt + 76, "tmp", 3);
 
-    /* Sector 4: File table half 0 (hello.txt @ sec 8, hardware.txt @ sec 9) */
     uint8_t *ft = &g_ram_disk[4 * 512];
     put_le32(ft + 0, 1); put_le32(ft + 4, 1); put_le32(ft + 8, 8);
     put_le32(ft + 12, (uint32_t)hello_len); put_le32(ft + 16, 9);
@@ -604,7 +1291,6 @@ static void init_ram_only_vfs_and_shell(void) {
     uefi_memcpy(&g_ram_disk[8 * 512], hello_txt, hello_len);
     uefi_memcpy(&g_ram_disk[9 * 512], hw_txt, hw_len);
 
-    /* Mount via pure-Fermix vfs.fmx */
     fermix_vfs_init(&g_vfs);
     VfsSectorBuf sbuf;
     uefi_memcpy(sbuf.bytes, &g_ram_disk[2 * 512], 512);
@@ -616,7 +1302,6 @@ static void init_ram_only_vfs_and_shell(void) {
     uefi_memcpy(sbuf.bytes, &g_ram_disk[5 * 512], 512);
     (void)fermix_vfs_load_file_table_half(&g_vfs, 1, &sbuf);
 
-    /* Mint capabilities via pure-Fermix cap.fmx & bind into shell.fmx */
     fermix_cap_table_init(&g_caps, 1, 0);
     int64_t docs_slot = fermix_cap_mint(&g_caps, 1, 1, 1 | 2 | 8);
     uint32_t docs_gen = fermix_cap_slot_gen(&g_caps, docs_slot);
@@ -640,39 +1325,188 @@ static void init_ram_only_vfs_and_shell(void) {
     (void)fermix_shell_bind_cap(&g_shell, &nb, tmp_slot, tmp_gen, 1, 2, 1 | 2, 0);
 }
 
-static void exec_shell_command(const char *cmd) {
-    char prompt_line[64];
-    prompt_line[0] = '$'; prompt_line[1] = ' ';
-    size_t clen = cstr_len(cmd);
-    if (clen > 58) clen = 58;
-    uefi_memcpy(prompt_line + 2, cmd, clen);
-    prompt_line[2 + clen] = '\0';
-    console_log_line(prompt_line);
-
-    /* Handle `stress` shortcut */
-    if (clen == 6 && cmd[0] == 's' && cmd[1] == 't' && cmd[2] == 'r' &&
-        cmd[3] == 'e' && cmd[4] == 's' && cmd[5] == 's') {
-        uint64_t csum = fermix_hybrid_sched_stress(&g_hybrid);
-        char buf[64];
-        uefi_memcpy(buf, "4P+4LPE stress ok | P=", 22);
-        size_t pos = 22;
-        uint64_t pv = g_hybrid.p_tasks_completed;
-        char tmp[20]; int tn = 0;
-        if (pv == 0) tmp[tn++] = '0';
-        while (pv > 0 && tn < 18) { tmp[tn++] = (char)('0' + (pv % 10)); pv /= 10; }
-        while (tn > 0) buf[pos++] = tmp[--tn];
-        uefi_memcpy(buf + pos, " LPE=", 5); pos += 5;
-        uint64_t lv = g_hybrid.lpe_tasks_completed;
-        if (lv == 0) tmp[tn++] = '0';
-        while (lv > 0 && tn < 18) { tmp[tn++] = (char)('0' + (lv % 10)); lv /= 10; }
-        while (tn > 0) buf[pos++] = tmp[--tn];
-        uefi_memcpy(buf + pos, " csum=0x", 8); pos += 8;
-        static const char HX[] = "0123456789abcdef";
-        for (int s = 28; s >= 0 && pos < 62; s -= 4) buf[pos++] = HX[(csum >> s) & 0xFU];
-        buf[pos] = '\0';
-        console_log_line(buf);
+static void print_usb_diagnostics(void) {
+    char buf[128];
+    StrBuf sb;
+    sb_init(&sb, buf, sizeof(buf));
+    if (!g_xhci_info.found) {
+        console_log_kind(
+            "\xe6\x9c\xaa\xe6\xa3\x80\xe6\xb5\x8b\xe5\x88\xb0 xHCI \xe6\x8e\xa7\xe5\x88\xb6\xe5\x99\xa8 (PS/2 \xe5\x90\x8e\xe5\xa4\x87\xe6\xa8\xa1\xe5\xbc\x8f)",
+            4U);
         return;
     }
+    sb_puts(&sb, "xHCI @ ");
+    sb_put_u2(&sb, g_xhci_info.pci_bus);
+    sb_putc(&sb, ':');
+    sb_put_u2(&sb, g_xhci_info.pci_dev);
+    sb_putc(&sb, '.');
+    sb_put_u64(&sb, g_xhci_info.pci_func);
+    sb_puts(&sb, " VID:");
+    sb_put_hex16(&sb, g_xhci_info.vendor_id);
+    sb_puts(&sb, " PID:");
+    sb_put_hex16(&sb, g_xhci_info.device_id);
+    sb_puts(&sb, " | \xe7\xab\xaf\xe5\x8f\xa3:"); /* 端口: */
+    sb_put_u64(&sb, g_xhci_info.active_ports);
+    sb_putc(&sb, '/');
+    sb_put_u64(&sb, g_xhci_info.max_ports);
+    sb_puts(&sb, " Hub:");
+    sb_put_u64(&sb, g_xhci_info.hubs_found);
+    console_log_kind(buf, 2U);
+
+    sb_init(&sb, buf, sizeof(buf));
+    sb_puts(&sb, "\xe9\xbc\xa0\xe6\xa0\x87:"); /* 鼠标: */
+    if (g_xhci_info.mouse_bound) {
+        sb_puts(&sb, "\xe5\xb0\xb1\xe7\xbb\xaa VID:"); /* 就绪 VID: */
+        sb_put_hex16(&sb, g_xhci_info.mouse_vid);
+        sb_puts(&sb, " PID:");
+        sb_put_hex16(&sb, g_xhci_info.mouse_pid);
+        sb_puts(&sb, g_xhci_info.mouse_proto ? " [Report]" : " [Boot]");
+        sb_puts(&sb, " ep=");
+        sb_put_u64(&sb, g_xhci_info.mouse_ep_count);
+    } else {
+        sb_puts(&sb, "\xe7\xad\x89\xe5\xbe\x85 (\xe5\x8f\xaf\xe8\xbe\x93\xe5\x85\xa5 usb rescan \xe9\x87\x8d\xe6\x89\xab)");
+    }
+    sb_puts(&sb, " | \xe6\x94\xb6\xe5\x8c\x85:"); /* 收包: */
+    sb_put_u64(&sb, g_hid.mouse_packets);
+    console_log_kind(buf, g_xhci_info.mouse_bound ? 3U : 4U);
+
+    for (uint32_t i = 0; i < g_xhci_info.dev_log_count; i++) {
+        const XhciDevSummary *d = &g_xhci_info.dev_log[i];
+        sb_init(&sb, buf, sizeof(buf));
+        sb_puts(&sb, "  P");
+        sb_put_u64(&sb, d->port);
+        if (d->hub_port > 0) {
+            sb_putc(&sb, '.');
+            sb_put_u64(&sb, d->hub_port);
+        }
+        sb_puts(&sb, " VID:");
+        sb_put_hex16(&sb, d->vid);
+        sb_puts(&sb, " PID:");
+        sb_put_hex16(&sb, d->pid);
+        sb_puts(&sb, " spd=");
+        sb_put_u64(&sb, d->speed);
+        if (d->kind == 4U) sb_puts(&sb, " [HUB]");
+        else if (d->kind == 3U) sb_puts(&sb, " [MOUSE+KBD]");
+        else if (d->kind == 2U) sb_puts(&sb, " [MOUSE]");
+        else if (d->kind == 1U) sb_puts(&sb, " [KBD]");
+        console_log_line(buf);
+    }
+}
+
+static void print_sysinfo(void) {
+    char buf[128];
+    StrBuf sb;
+
+    sb_init(&sb, buf, sizeof(buf));
+    sb_puts(&sb, "\xe5\xa4\x84\xe7\x90\x86\xe5\x99\xa8: "); /* 处理器: */
+    sb_puts(&sb, g_cpu_brand);
+    console_log_kind(buf, 2U);
+
+    sb_init(&sb, buf, sizeof(buf));
+    sb_puts(&sb, "\xe6\xa0\xb8\xe5\xbf\x83\xe6\x8b\x93\xe6\x89\x91: "); /* 核心拓扑: */
+    sb_put_u64(&sb, (uint64_t)g_hybrid.online_cpus);
+    sb_putc(&sb, '/');
+    sb_put_u64(&sb, (uint64_t)g_hybrid.discovered_cpus);
+    sb_puts(&sb, " (P=");
+    sb_put_u64(&sb, (uint64_t)g_hybrid.p_core_count);
+    sb_puts(&sb, " LPE=");
+    sb_put_u64(&sb, (uint64_t)g_hybrid.lpe_core_count);
+    sb_puts(&sb, " SYM=");
+    sb_put_u64(&sb, (uint64_t)g_hybrid.sym_core_count);
+    sb_puts(&sb, ") APIC=");
+    sb_puts(&sb, g_is_x2apic ? "x2APIC" : "xAPIC");
+    console_log_line(buf);
+
+    sb_init(&sb, buf, sizeof(buf));
+    sb_puts(&sb, "\xe6\x98\xbe\xe5\xad\x98: "); /* 显存: */
+    sb_put_u64(&sb, g_fb_w);
+    sb_putc(&sb, 'x');
+    sb_put_u64(&sb, g_fb_h);
+    sb_puts(&sb, " ");
+    sb_put_u64(&sb, (uint64_t)g_layout.scale);
+    sb_puts(&sb, "x | \xe5\x8f\x8c\xe7\xbc\x93\xe5\x86\xb2="); /* 双缓冲= */
+    sb_puts(&sb, g_backbuf ? "ON" : "OFF");
+    sb_puts(&sb, " PAT-WC=");
+    sb_puts(&sb, g_pat_wc_active ? "ON" : "OFF");
+    sb_puts(&sb, " (pages=");
+    sb_put_u64(&sb, g_pat_wc_pages);
+    sb_puts(&sb, ", flushes=");
+    sb_put_u64(&sb, g_present_count);
+    sb_putc(&sb, ')');
+    console_log_kind(buf, 3U);
+}
+
+static void trigger_reboot(void) {
+    console_log_kind(
+        "\xe6\xad\xa3\xe5\x9c\xa8\xe9\x87\x8d\xe6\x96\xb0\xe5\x90\xaf\xe5\x8a\xa8\xef\xbc\x8c\xe8\xaf\xb7\xe7\xa8\x8d\xe5\x80\x99...",
+        4U);
+    render_terminal_body(1);
+    uefi_delay_us(250000);
+    if (g_rt_services && g_rt_services->ResetSystem) {
+        g_rt_services->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
+    }
+    uefi_outb(0x64, 0xFE);
+    for (;;) __asm__ volatile("cli; hlt");
+}
+
+static void exec_shell_command(const char *cmd) {
+    char prompt_line[128];
+    StrBuf psb;
+    sb_init(&psb, prompt_line, sizeof(prompt_line));
+    sb_puts(&psb, "$ ");
+    sb_puts(&psb, cmd);
+    console_log_kind(prompt_line, 1U);
+
+    if (cstr_eq(cmd, "clear")) {
+        fermix_fb_log_init(&g_console);
+        return;
+    }
+    if (cstr_eq(cmd, "help")) {
+        console_log_kind(
+            "\xe5\xb8\xb8\xe7\x94\xa8\xe5\x91\xbd\xe4\xbb\xa4 (Commands):", 2U);
+        console_log_line("  ls @docs / ls @tmp          - \xe6\x9f\xa5\xe7\x9c\x8b\xe8\x83\xbd\xe5\x8a\x9b\xe7\x9b\xae\xe5\xbd\x95 (list dir)");
+        console_log_line("  cat @docs/hello.txt         - \xe8\xaf\xbb\xe5\x8f\x96\xe6\x96\x87\xe4\xbb\xb6 (read file)");
+        console_log_line("  caps                        - \xe6\x9f\xa5\xe7\x9c\x8b\xe6\xb4\xbb\xe8\xb7\x83\xe8\x83\xbd\xe5\x8a\x9b\xe5\x8f\xa5\xe6\x9f\x84 (capabilities)");
+        console_log_line("  stress                      - 4P+4LPE \xe8\xb0\x83\xe5\xba\xa6\xe5\x8e\x8b\xe6\xb5\x8b");
+        console_log_line("  sysinfo | usb | usb rescan  - \xe7\xa1\xac\xe4\xbb\xb6\xe4\xb8\x8e xHCI \xe9\xbc\xa0\xe6\xa0\x87\xe7\x8a\xb6\xe6\x80\x81");
+        console_log_line("  clear | reboot              - \xe6\xb8\x85\xe7\xa9\xba\xe7\xbb\x88\xe7\xab\xaf / \xe9\x87\x8d\xe5\x90\xaf\xe7\xb3\xbb\xe7\xbb\x9f");
+        return;
+    }
+    if (cstr_eq(cmd, "sysinfo")) {
+        print_sysinfo();
+        return;
+    }
+    if (cstr_eq(cmd, "usb")) {
+        print_usb_diagnostics();
+        return;
+    }
+    if (cstr_eq(cmd, "usb rescan")) {
+        (void)xhci_rescan(&g_xhci_info);
+        print_usb_diagnostics();
+        render_top_panel(0);
+        return;
+    }
+    if (cstr_eq(cmd, "reboot")) {
+        trigger_reboot();
+        return;
+    }
+    if (cstr_eq(cmd, "stress")) {
+        uint64_t csum = fermix_hybrid_sched_stress(&g_hybrid);
+        char buf[128];
+        StrBuf sb;
+        sb_init(&sb, buf, sizeof(buf));
+        sb_puts(&sb, "4P+4LPE \xe8\xb0\x83\xe5\xba\xa6\xe5\x8e\x8b\xe6\xb5\x8b\xe9\x80\x9a\xe8\xbf\x87 | P=");
+        sb_put_u64(&sb, g_hybrid.p_tasks_completed);
+        sb_puts(&sb, " LPE=");
+        sb_put_u64(&sb, g_hybrid.lpe_tasks_completed);
+        sb_puts(&sb, " csum=0x");
+        sb_put_hex32(&sb, (uint32_t)csum);
+        console_log_kind(buf, 3U);
+        return;
+    }
+
+    size_t clen = cstr_len(cmd);
+    if (clen > 63) clen = 63;
 
     ShellLineBuf line;
     uefi_memzero(&line, sizeof(line));
@@ -683,30 +1517,38 @@ static void exec_shell_command(const char *cmd) {
     uefi_memzero(&parsed, sizeof(parsed));
     int64_t rc = fermix_shell_parse_cmd(&g_shell, &line, &parsed);
     if (rc != 0) {
-        if (rc == -4) console_log_line("ERR: sudo forbidden (zero ambient root)");
-        else if (rc == -5) console_log_line("ERR: global / forbidden (use @docs or @tmp)");
-        else console_log_line("ERR: unknown/invalid capability command");
+        if (rc == -4) {
+            console_log_kind(
+                "\xe6\x8b\x92\xe7\xbb\x9d: \xe7\xa6\x81\xe6\xad\xa2 sudo (\xe9\x9b\xb6\xe6\xa0\xb9\xe6\x9d\x83\xe9\x99\x90\xe7\xba\xaf\xe8\x83\xbd\xe5\x8a\x9b\xe5\x86\x85\xe6\xa0\xb8)",
+                5U);
+        } else if (rc == -5) {
+            console_log_kind(
+                "\xe6\x8b\x92\xe7\xbb\x9d: \xe7\xa6\x81\xe6\xad\xa2\xe5\x85\xa8\xe5\xb1\x80\xe6\xa0\xb9\xe7\x9b\xae\xe5\xbd\x95 / (\xe8\xaf\xb7\xe4\xbd\xbf\xe7\x94\xa8 @docs \xe6\x88\x96 @tmp)",
+                5U);
+        } else {
+            console_log_kind(
+                "\xe6\x9c\xaa\xe7\x9f\xa5\xe5\x91\xbd\xe4\xbb\xa4 (\xe8\xbe\x93\xe5\x85\xa5 help \xe6\x9f\xa5\xe7\x9c\x8b\xe5\xb8\xae\xe5\x8a\xa9)",
+                5U);
+        }
         return;
     }
 
     if (parsed.cmd_kind == 4) {
-        /* caps */
         ShellOutBuf out;
         uefi_memzero(&out, sizeof(out));
         (void)fermix_shell_format_caps(&g_shell, &out);
-        char line_out[64];
-        size_t n = (out.len > 62) ? 62U : (size_t)out.len;
+        char line_out[128];
+        size_t n = (out.len > 126) ? 126U : (size_t)out.len;
         uefi_memcpy(line_out, out.bytes, n);
         line_out[n] = '\0';
-        console_log_line(line_out);
+        console_log_kind(line_out, 3U);
     } else if (parsed.cmd_kind == 1) {
-        /* ls @cap */
         int64_t bi = parsed.binding_idx;
         VfsTextBuf out;
         uefi_memzero(&out, sizeof(out));
         if (fermix_vfs_list_dir(&g_vfs, g_shell.obj_id[bi], parsed.effective_rights, &out) >= 0) {
-            char line_out[64];
-            size_t n = (out.len > 62) ? 62U : (size_t)out.len;
+            char line_out[128];
+            size_t n = (out.len > 126) ? 126U : (size_t)out.len;
             if (n == 0) {
                 console_log_line("(empty)");
             } else {
@@ -715,10 +1557,9 @@ static void exec_shell_command(const char *cmd) {
                 console_log_line(line_out);
             }
         } else {
-            console_log_line("ERR: capability denied");
+            console_log_kind("\xe6\x8b\x92\xe7\xbb\x9d: \xe8\x83\xbd\xe5\x8a\x9b\xe6\x9d\x83\xe9\x99\x90\xe4\xb8\x8d\xe8\xb6\xb3", 5U);
         }
     } else if (parsed.cmd_kind == 2) {
-        /* cat @cap/file */
         int64_t bi = parsed.binding_idx;
         VfsPathBuf vp;
         uefi_memzero(&vp, sizeof(vp));
@@ -727,7 +1568,7 @@ static void exec_shell_command(const char *cmd) {
         int64_t fslot = fermix_vfs_open_at(&g_vfs, g_shell.obj_id[bi], parsed.effective_rights,
                                            1U, 0, &vp);
         if (fslot < 0) {
-            console_log_line("ERR: file not found or cap denied");
+            console_log_kind("\xe9\x94\x99\xe8\xaf\xaf: \xe6\x96\x87\xe4\xbb\xb6\xe4\xb8\x8d\xe5\xad\x98\xe5\x9c\xa8\xe6\x88\x96\xe8\x83\xbd\xe5\x8a\x9b\xe8\xa2\xab\xe6\x8b\x92\xe7\xbb\x9d", 5U);
             return;
         }
         int64_t sec = fermix_vfs_file_sector(&g_vfs, fslot);
@@ -737,8 +1578,8 @@ static void exec_shell_command(const char *cmd) {
             uefi_memzero(&tout, sizeof(tout));
             uefi_memcpy(sbuf.bytes, &g_ram_disk[sec * 512], 512);
             if (fermix_vfs_read_file_extract(&g_vfs, fslot, &sbuf, &tout) >= 0) {
-                char line_out[64];
-                size_t n = (tout.len > 62) ? 62U : (size_t)tout.len;
+                char line_out[128];
+                size_t n = (tout.len > 126) ? 126U : (size_t)tout.len;
                 uefi_memcpy(line_out, tout.bytes, n);
                 line_out[n] = '\0';
                 console_log_line(line_out);
@@ -747,376 +1588,13 @@ static void exec_shell_command(const char *cmd) {
     }
 }
 
-/* =========================================================================
- * UEFI GOP Linear Framebuffer Renderer (using pure-Fermix fb.fmx font & layout)
- * ========================================================================= */
-static uint32_t *g_fb_ptr = NULL;
-static uint32_t g_fb_w = 0;
-static uint32_t g_fb_h = 0;
-static uint32_t g_fb_stride = 0;
-static uint32_t g_fb_fmt = 1; /* 1=BGRX, 0=RGBX */
-
-/* Cursor background save/restore (supports up to 2x scale: 24x36 pixels = 864 u32) */
-static uint32_t g_cursor_bg[24 * 36];
-static int g_cursor_drawn = 0;
-static int64_t g_cursor_saved_x = 0;
-static int64_t g_cursor_saved_y = 0;
-
-static inline uint32_t pack_rgb(uint32_t rgb) {
-    return fermix_fb_pack_color(g_fb_fmt, rgb);
-}
-
-static void fb_fill_rect(int64_t x, int64_t y, int64_t w, int64_t h, uint32_t rgb) {
-    if (!g_fb_ptr || w <= 0 || h <= 0) return;
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > (int64_t)g_fb_w) w = (int64_t)g_fb_w - x;
-    if (y + h > (int64_t)g_fb_h) h = (int64_t)g_fb_h - y;
-    if (w <= 0 || h <= 0) return;
-
-    uint32_t px = pack_rgb(rgb);
-    for (int64_t row = 0; row < h; row++) {
-        uint32_t *dst = g_fb_ptr + (size_t)(y + row) * g_fb_stride + (size_t)x;
-        for (int64_t col = 0; col < w; col++) {
-            dst[col] = px;
-        }
-    }
-}
-
-static void fb_draw_border(int64_t x, int64_t y, int64_t w, int64_t h, int64_t t, uint32_t rgb) {
-    fb_fill_rect(x, y, w, t, rgb);
-    fb_fill_rect(x, y + h - t, w, t, rgb);
-    fb_fill_rect(x, y, t, h, rgb);
-    fb_fill_rect(x + w - t, y, t, h, rgb);
-}
-
-static void fb_draw_char(int64_t x, int64_t y, char ch, uint32_t fg_rgb, int64_t sc) {
-    uint32_t fg = pack_rgb(fg_rgb);
-    for (int64_t r = 0; r < 16; r++) {
-        uint8_t bits = fermix_fb_glyph_row((uint8_t)ch, r);
-        if (bits == 0) continue;
-        for (int64_t c = 0; c < 8; c++) {
-            if ((bits & (0x80U >> c)) != 0) {
-                for (int64_t sy = 0; sy < sc; sy++) {
-                    int64_t py = y + r * sc + sy;
-                    if (py < 0 || py >= (int64_t)g_fb_h) continue;
-                    uint32_t *dst = g_fb_ptr + (size_t)py * g_fb_stride;
-                    for (int64_t sx = 0; sx < sc; sx++) {
-                        int64_t px = x + c * sc + sx;
-                        if (px >= 0 && px < (int64_t)g_fb_w) dst[px] = fg;
-                    }
-                }
-            }
-        }
-    }
-}
-
-static void fb_draw_str(int64_t x, int64_t y, const char *s, uint32_t fg_rgb, int64_t sc) {
-    int64_t cx = x;
-    while (*s) {
-        fb_draw_char(cx, y, *s++, fg_rgb, sc);
-        cx += 8 * sc;
-    }
-}
-
-static void fb_draw_u64(int64_t x, int64_t y, uint64_t v, uint32_t fg_rgb, int64_t sc) {
-    char buf[24];
-    int n = 0;
-    if (v == 0) {
-        buf[0] = '0'; buf[1] = '\0';
-        fb_draw_str(x, y, buf, fg_rgb, sc);
-        return;
-    }
-    char rev[24];
-    while (v > 0 && n < 22) { rev[n++] = (char)('0' + (v % 10ULL)); v /= 10ULL; }
-    for (int i = 0; i < n; i++) buf[i] = rev[n - 1 - i];
-    buf[n] = '\0';
-    fb_draw_str(x, y, buf, fg_rgb, sc);
-}
-
-static void fb_draw_hex16(int64_t x, int64_t y, uint16_t v, uint32_t fg_rgb, int64_t sc) {
-    static const char HX[] = "0123456789ABCDEF";
-    char buf[5];
-    buf[0] = HX[(v >> 12) & 0xFU];
-    buf[1] = HX[(v >> 8) & 0xFU];
-    buf[2] = HX[(v >> 4) & 0xFU];
-    buf[3] = HX[v & 0xFU];
-    buf[4] = '\0';
-    fb_draw_str(x, y, buf, fg_rgb, sc);
-}
-
-static void cursor_restore(void) {
-    if (!g_cursor_drawn || !g_fb_ptr) return;
-    int64_t sc = g_layout.scale;
-    int64_t cw = 12 * sc;
-    int64_t ch = 18 * sc;
-    for (int64_t dy = 0; dy < ch; dy++) {
-        int64_t py = g_cursor_saved_y + dy;
-        if (py < 0 || py >= (int64_t)g_fb_h) continue;
-        for (int64_t dx = 0; dx < cw; dx++) {
-            int64_t px = g_cursor_saved_x + dx;
-            if (px < 0 || px >= (int64_t)g_fb_w) continue;
-            g_fb_ptr[(size_t)py * g_fb_stride + (size_t)px] = g_cursor_bg[dy * cw + dx];
-        }
-    }
-    g_cursor_drawn = 0;
-}
-
-static void cursor_draw(int64_t cx, int64_t cy) {
-    if (!g_fb_ptr) return;
-    int64_t sc = g_layout.scale;
-    int64_t cw = 12 * sc;
-    int64_t ch = 18 * sc;
-    uint32_t col_border = pack_rgb(0x020617);
-    uint32_t col_fill = pack_rgb(0xFFFFFF);
-
-    g_cursor_saved_x = cx;
-    g_cursor_saved_y = cy;
-    for (int64_t dy = 0; dy < ch; dy++) {
-        int64_t py = cy + dy;
-        for (int64_t dx = 0; dx < cw; dx++) {
-            int64_t px = cx + dx;
-            uint32_t saved = 0;
-            if (px >= 0 && px < (int64_t)g_fb_w && py >= 0 && py < (int64_t)g_fb_h) {
-                saved = g_fb_ptr[(size_t)py * g_fb_stride + (size_t)px];
-            }
-            g_cursor_bg[dy * cw + dx] = saved;
-            uint8_t k = fermix_fb_cursor_pixel(dx / sc, dy / sc);
-            if (k != 0 && px >= 0 && px < (int64_t)g_fb_w && py >= 0 && py < (int64_t)g_fb_h) {
-                g_fb_ptr[(size_t)py * g_fb_stride + (size_t)px] = (k == 1) ? col_border : col_fill;
-            }
-        }
-    }
-    g_cursor_drawn = 1;
-}
-
-static char g_input_line[48];
-static size_t g_input_len = 0;
-
-static void render_dashboard(void) {
-    if (!g_fb_ptr) return;
-    cursor_restore();
-
-    int64_t sc = g_layout.scale;
-    int64_t pad = 10 * sc;
-
-    /* 1. Background + Top Bar */
-    fb_fill_rect(0, 0, g_layout.width, g_layout.height, 0x0F172A);
-    fb_fill_rect(0, 0, g_layout.width, g_layout.topbar_h, 0x0B1120);
-    fb_fill_rect(0, g_layout.topbar_h - 2 * sc, g_layout.width, 2 * sc, 0x38BDF8);
-
-    fb_draw_str(12 * sc, 6 * sc, "FERMIX-OS // Pure-Capability Microkernel (x86_64 UEFI)",
-                0x38BDF8, sc);
-
-    /* Top bar second row: CPU brand + resolution + RAM-ONLY SAFE MODE badge */
-    fb_draw_str(12 * sc, 24 * sc, g_cpu_brand, 0x94A3B8, sc);
-
-    int64_t badge_w = 160 * sc;
-    int64_t badge_x = g_layout.width - badge_w - 12 * sc;
-    fb_fill_rect(badge_x, 8 * sc, badge_w, 24 * sc, 0x14532D);
-    fb_draw_border(badge_x, 8 * sc, badge_w, 24 * sc, sc, 0x22C55E);
-    fb_draw_str(badge_x + 8 * sc, 12 * sc, "RAM-ONLY SAFE MODE", 0x4ADE80, sc);
-
-    /* Resolution text next to badge */
-    int64_t res_x = badge_x - 110 * sc;
-    fb_draw_u64(res_x, 12 * sc, g_fb_w, 0xCBD5E1, sc);
-    fb_draw_str(res_x + 36 * sc, 12 * sc, "x", 0x94A3B8, sc);
-    fb_draw_u64(res_x + 46 * sc, 12 * sc, g_fb_h, 0xCBD5E1, sc);
-
-    /* 2. Left Panel: 4P + 4LPE Hybrid SMP Topology & Capability Status */
-    fb_fill_rect(g_layout.left_x, g_layout.left_y, g_layout.left_w, g_layout.left_h, 0x1E293B);
-    fb_draw_border(g_layout.left_x, g_layout.left_y, g_layout.left_w, g_layout.left_h, sc, 0x334155);
-
-    int64_t lx = g_layout.left_x + pad;
-    int64_t ly = g_layout.left_y + pad;
-    fb_draw_str(lx, ly, "4P + 4LPE HYBRID SMP TOPOLOGY", 0x38BDF8, sc);
-    ly += 20 * sc;
-
-    fb_draw_str(lx, ly, g_is_x2apic ? "APIC: x2APIC MSR | CPUs: " : "APIC: xAPIC MMIO | CPUs: ",
-                0xCBD5E1, sc);
-    fb_draw_u64(lx + 200 * sc, ly, (uint64_t)g_hybrid.online_cpus, 0x22C55E, sc);
-    fb_draw_str(lx + 220 * sc, ly, "/", 0x94A3B8, sc);
-    fb_draw_u64(lx + 230 * sc, ly, (uint64_t)g_hybrid.discovered_cpus, 0xF1F5F9, sc);
-    ly += 18 * sc;
-
-    fb_draw_str(lx, ly, "P-Core:", 0x22C55E, sc);
-    fb_draw_u64(lx + 60 * sc, ly, (uint64_t)g_hybrid.p_core_count, 0xF1F5F9, sc);
-    fb_draw_str(lx + 90 * sc, ly, "LPE:", 0xF59E0B, sc);
-    fb_draw_u64(lx + 126 * sc, ly, (uint64_t)g_hybrid.lpe_core_count, 0xF1F5F9, sc);
-    fb_draw_str(lx + 156 * sc, ly, "SYM:", 0x38BDF8, sc);
-    fb_draw_u64(lx + 192 * sc, ly, (uint64_t)g_hybrid.sym_core_count, 0xF1F5F9, sc);
-    ly += 22 * sc;
-
-    /* Per-CPU live topology rows */
-    int64_t max_rows = (g_layout.left_h - 170 * sc) / (20 * sc);
-    if (max_rows > MAX_UEFI_CPUS) max_rows = MAX_UEFI_CPUS;
-    for (int64_t i = 0; i < max_rows; i++) {
-        if (g_hybrid.cpu_online[i] == 0) continue;
-        uint32_t ct = g_hybrid.cpu_core_type[i];
-        const char *tag = "[SYM] ";
-        uint32_t col = 0x38BDF8;
-        if (ct == 0x40U) { tag = "[P-C] "; col = 0x22C55E; }
-        else if (ct == 0x20U) { tag = "[LPE] "; col = 0xF59E0B; }
-
-        fb_draw_str(lx, ly, "CPU", 0x94A3B8, sc);
-        fb_draw_u64(lx + 26 * sc, ly, (uint64_t)i, 0xF1F5F9, sc);
-        fb_draw_str(lx + 46 * sc, ly, "ID:", 0x94A3B8, sc);
-        fb_draw_u64(lx + 72 * sc, ly, (uint64_t)g_hybrid.cpu_lapic_id[i], 0xCBD5E1, sc);
-        fb_draw_str(lx + 104 * sc, ly, tag, col, sc);
-
-        /* Live tick bar */
-        int64_t bar_x = lx + 158 * sc;
-        int64_t bar_w = 88 * sc;
-        fb_fill_rect(bar_x, ly + 3 * sc, bar_w, 10 * sc, 0x0F172A);
-        uint64_t t = g_hybrid.cpu_ticks[i];
-        int64_t fill_w = (int64_t)(((t % 32ULL) + 1ULL) * (uint64_t)bar_w / 32ULL);
-        fb_fill_rect(bar_x, ly + 3 * sc, fill_w, 10 * sc, col);
-
-        fb_draw_str(bar_x + bar_w + 8 * sc, ly, "T:", 0x94A3B8, sc);
-        fb_draw_u64(bar_x + bar_w + 26 * sc, ly, g_hybrid.cpu_tasks_run[i], 0xF1F5F9, sc);
-        ly += 20 * sc;
-    }
-
-    /* Cluster counters & Pure-Fermix Security Badges at bottom of left panel */
-    int64_t lbot = g_layout.left_y + g_layout.left_h - 86 * sc;
-    fb_fill_rect(lx, lbot, g_layout.left_w - 2 * pad, sc, 0x334155);
-    lbot += 8 * sc;
-    fb_draw_str(lx, lbot, "P-Queue UI:", 0x22C55E, sc);
-    fb_draw_u64(lx + 96 * sc, lbot, g_hybrid.p_tasks_completed, 0xF1F5F9, sc);
-    fb_draw_str(lx + 148 * sc, lbot, "LPE BG:", 0xF59E0B, sc);
-    fb_draw_u64(lx + 212 * sc, lbot, g_hybrid.lpe_tasks_completed, 0xF1F5F9, sc);
-    lbot += 20 * sc;
-
-    fb_draw_str(lx, lbot, "CAPS: ", 0x38BDF8, sc);
-    fb_draw_u64(lx + 48 * sc, lbot, (uint64_t)fermix_cap_active_count(&g_caps), 0x22C55E, sc);
-    fb_draw_str(lx + 72 * sc, lbot, "active | ZERO uid/root | FMXFS001 RAM", 0x94A3B8, sc);
-    lbot += 22 * sc;
-
-    fb_fill_rect(lx, lbot, 118 * sc, 20 * sc, 0x1E3A8A);
-    fb_draw_str(lx + 6 * sc, lbot + 2 * sc, "PURE-FERMIX", 0x93C5FD, sc);
-    fb_fill_rect(lx + 126 * sc, lbot, 126 * sc, 20 * sc, 0x14532D);
-    fb_draw_str(lx + 132 * sc, lbot + 2 * sc, "ZERO DISK IO", 0x86EFAC, sc);
-
-    /* 3. Right Panel: xHCI Status + Interactive Capability Shell + 5 Buttons */
-    fb_fill_rect(g_layout.right_x, g_layout.right_y, g_layout.right_w, g_layout.right_h, 0x1E293B);
-    fb_draw_border(g_layout.right_x, g_layout.right_y, g_layout.right_w, g_layout.right_h, sc, 0x334155);
-
-    int64_t rx = g_layout.right_x + pad;
-    int64_t ry = g_layout.right_y + pad;
-    fb_draw_str(rx, ry, "xHCI / USB HID STATUS", 0x38BDF8, sc);
-    ry += 20 * sc;
-
-    if (g_xhci_info.found) {
-        fb_draw_str(rx, ry, "PCI ", 0x94A3B8, sc);
-        fb_draw_u64(rx + 32 * sc, ry, g_xhci_info.pci_bus, 0xF1F5F9, sc);
-        fb_draw_str(rx + 48 * sc, ry, ":", 0x94A3B8, sc);
-        fb_draw_u64(rx + 56 * sc, ry, g_xhci_info.pci_dev, 0xF1F5F9, sc);
-        fb_draw_str(rx + 74 * sc, ry, ".", 0x94A3B8, sc);
-        fb_draw_u64(rx + 82 * sc, ry, g_xhci_info.pci_func, 0xF1F5F9, sc);
-        fb_draw_str(rx + 98 * sc, ry, " VID:", 0x94A3B8, sc);
-        fb_draw_hex16(rx + 138 * sc, ry, g_xhci_info.vendor_id, 0xF1F5F9, sc);
-        fb_draw_str(rx + 178 * sc, ry, "Ports:", 0x94A3B8, sc);
-        fb_draw_u64(rx + 228 * sc, ry, g_xhci_info.active_ports, 0x22C55E, sc);
-    } else {
-        fb_draw_str(rx, ry, "xHCI: not detected (PS/2 fallback active)", 0xF59E0B, sc);
-    }
-    ry += 18 * sc;
-
-    fb_draw_str(rx, ry, "Mouse:", 0x94A3B8, sc);
-    fb_draw_str(rx + 54 * sc, ry, g_xhci_info.mouse_bound ? "HID-OK" : "WAIT",
-                g_xhci_info.mouse_bound ? 0x22C55E : 0xF59E0B, sc);
-    fb_draw_str(rx + 110 * sc, ry, "XY:", 0x94A3B8, sc);
-    fb_draw_u64(rx + 136 * sc, ry, (uint64_t)g_hid.cursor_x, 0xF1F5F9, sc);
-    fb_draw_str(rx + 174 * sc, ry, ",", 0x94A3B8, sc);
-    fb_draw_u64(rx + 184 * sc, ry, (uint64_t)g_hid.cursor_y, 0xF1F5F9, sc);
-
-    fb_draw_str(rx + 228 * sc, ry, (g_hid.buttons & 1U) ? "[L]" : " L ",
-                (g_hid.buttons & 1U) ? 0x22C55E : 0x64748B, sc);
-    fb_draw_str(rx + 254 * sc, ry, (g_hid.buttons & 4U) ? "[M]" : " M ",
-                (g_hid.buttons & 4U) ? 0x22C55E : 0x64748B, sc);
-    fb_draw_str(rx + 280 * sc, ry, (g_hid.buttons & 2U) ? "[R]" : " R ",
-                (g_hid.buttons & 2U) ? 0x22C55E : 0x64748B, sc);
-    ry += 22 * sc;
-
-    /* Interactive Capability Shell Terminal Box */
-    fb_draw_str(rx, ry, "INTERACTIVE CAPABILITY SHELL (@docs @tmp)", 0x38BDF8, sc);
-    ry += 18 * sc;
-
-    int64_t term_h = g_layout.btn_y[0] - ry - 10 * sc;
-    int64_t term_w = g_layout.right_w - 2 * pad;
-    if (term_h > 40 * sc) {
-        fb_fill_rect(rx, ry, term_w, term_h, 0x0B1120);
-        fb_draw_border(rx, ry, term_w, term_h, sc, 0x334155);
-        int64_t ty = ry + 6 * sc;
-        int64_t max_lines = (term_h - 28 * sc) / (16 * sc);
-        if (max_lines > 12) max_lines = 12;
-        int64_t start_line = (g_console.line_count > max_lines) ? (g_console.line_count - max_lines) : 0;
-        for (int64_t li = start_line; li < g_console.line_count; li++) {
-            char lbuf[65];
-            int64_t llen = g_console.line_len[li];
-            if (llen > 64) llen = 64;
-            for (int64_t c = 0; c < llen; c++) {
-                lbuf[c] = (char)g_console.chars[li * 64 + c];
-            }
-            lbuf[llen] = '\0';
-            uint32_t lcol = (llen > 0 && lbuf[0] == '$') ? 0x38BDF8 : 0xE2E8F0;
-            fb_draw_str(rx + 6 * sc, ty, lbuf, lcol, sc);
-            ty += 16 * sc;
-        }
-        /* Live input prompt at bottom of terminal box */
-        int64_t py = ry + term_h - 20 * sc;
-        fb_draw_str(rx + 6 * sc, py, "fermix> ", 0x22C55E, sc);
-        g_input_line[g_input_len] = '\0';
-        fb_draw_str(rx + 70 * sc, py, g_input_line, 0xF8FAFC, sc);
-        fb_draw_str(rx + 70 * sc + (int64_t)g_input_len * 8 * sc, py, "_", 0x38BDF8, sc);
-    }
-
-    /* 5 Clickable On-Screen Buttons */
-    static const char *BTN_LABELS[5] = {
-        "[ls @docs]",
-        "[cat @docs/hello.txt]",
-        "[caps]",
-        "[4P+4LPE Stress]",
-        "[Reboot]",
-    };
-    for (int i = 0; i < 5; i++) {
-        int hovered = (g_hid.hovered_btn == i);
-        uint32_t bg = (i == 4) ? (hovered ? 0xDC2626 : 0x991B1B)
-                               : (hovered ? 0x3B82F6 : 0x1D4ED8);
-        uint32_t br = (i == 4) ? 0xF87171 : 0x60A5FA;
-        fb_fill_rect(g_layout.btn_x[i], g_layout.btn_y[i], g_layout.btn_w[i], g_layout.btn_h[i], bg);
-        fb_draw_border(g_layout.btn_x[i], g_layout.btn_y[i], g_layout.btn_w[i], g_layout.btn_h[i], sc, br);
-        size_t llen = cstr_len(BTN_LABELS[i]);
-        int64_t tx = g_layout.btn_x[i] + (g_layout.btn_w[i] - (int64_t)llen * 8 * sc) / 2;
-        if (tx < g_layout.btn_x[i] + 4 * sc) tx = g_layout.btn_x[i] + 4 * sc;
-        int64_t ty = g_layout.btn_y[i] + (g_layout.btn_h[i] - 16 * sc) / 2;
-        fb_draw_str(tx, ty, BTN_LABELS[i], 0xFFFFFF, sc);
-    }
-
-    cursor_draw(g_hid.cursor_x, g_hid.cursor_y);
-}
-
 static void handle_button_click(int64_t btn) {
-    if (btn == 0) {
-        exec_shell_command("ls @docs");
-    } else if (btn == 1) {
-        exec_shell_command("cat @docs/hello.txt");
-    } else if (btn == 2) {
-        exec_shell_command("caps");
-    } else if (btn == 3) {
-        exec_shell_command("stress");
-    } else if (btn == 4) {
-        console_log_line("Rebooting via UEFI RuntimeServices(EfiResetCold)...");
-        render_dashboard();
-        uefi_delay_us(300000);
-        if (g_rt_services && g_rt_services->ResetSystem) {
-            g_rt_services->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
-        }
-        /* Fallback keyboard controller pulse if ResetSystem returns */
-        uefi_outb(0x64, 0xFE);
-        for (;;) __asm__ volatile("cli; hlt");
-    }
-    render_dashboard();
+    if (btn == 0) exec_shell_command("ls @docs");
+    else if (btn == 1) exec_shell_command("cat @docs/hello.txt");
+    else if (btn == 2) exec_shell_command("caps");
+    else if (btn == 3) exec_shell_command("stress");
+    else if (btn == 4) trigger_reboot();
+    render_terminal_body(1);
 }
 
 static void handle_ascii_key(uint8_t ch) {
@@ -1128,13 +1606,15 @@ static void handle_ascii_key(uint8_t ch) {
             g_input_len = 0;
             g_input_line[0] = '\0';
         }
-        render_dashboard();
+        render_terminal_body(1);
     } else if (ch == 8) {
-        if (g_input_len > 0) g_input_len--;
-        render_dashboard();
+        if (g_input_len > 0) {
+            g_input_len--;
+            render_terminal_input_line(1);
+        }
     } else if (ch >= 32 && ch <= 126 && g_input_len < sizeof(g_input_line) - 2) {
         g_input_line[g_input_len++] = (char)ch;
-        render_dashboard();
+        render_terminal_input_line(1);
     }
 }
 
@@ -1148,10 +1628,12 @@ static void on_xhci_mouse_report(const uint8_t *rep, uint32_t len) {
     if (clicked >= 0) {
         handle_button_click(clicked);
     } else if (g_hid.hovered_btn != prev_hover) {
-        render_dashboard();
+        render_top_panel(1);
     } else {
+        /* Ultra-fast dirty-rect cursor update: only old + new cursor boxes flush via rep movsq! */
         cursor_restore();
         cursor_draw(g_hid.cursor_x, g_hid.cursor_y);
+        fb_present();
     }
 }
 
@@ -1161,12 +1643,11 @@ static void on_xhci_kbd_report(const uint8_t *rep, uint32_t len) {
     if (ch != 0) handle_ascii_key(ch);
 }
 
-/* Safe PS/2 i8042 keyboard fallback (only polled if port 0x64 != 0xFF) */
 static void poll_ps2_fallback(void) {
     uint8_t st = uefi_inb(0x64);
     if (st == 0xFF || (st & 0x21U) != 0x01U) return;
     uint8_t sc = uefi_inb(0x60);
-    if (sc & 0x80U) return; /* Key release */
+    if (sc & 0x80U) return;
     static const char MAP[58] = {
         0, 27, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 8, '\t',
         'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n', 0,
@@ -1199,11 +1680,23 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         (void)bs->SetWatchdogTimer(0, 0, 0, NULL);
     }
 
+    /* Read UEFI RTC wall clock once before ExitBootServices for top status bar */
+    if (g_rt_services && g_rt_services->GetTime) {
+        EFI_TIME tm;
+        uefi_memzero(&tm, sizeof(tm));
+        if (g_rt_services->GetTime(&tm, NULL) == EFI_SUCCESS && tm.Hour < 24 && tm.Minute < 60 &&
+            tm.Second < 60) {
+            g_rtc_base_sec = (uint32_t)tm.Hour * 3600U + (uint32_t)tm.Minute * 60U + (uint32_t)tm.Second;
+            g_rtc_valid = 1;
+        }
+    }
+
     /* 1. Locate UEFI GOP Framebuffer before ExitBootServices */
     EFI_GUID gop_guid = {0x9042a9deU, 0x23dcU, 0x4a38U, {0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a}};
     EFI_GRAPHICS_OUTPUT_PROTOCOL *gop = NULL;
+    uint64_t gop_phys = 0;
+    uint64_t gop_bytes = 0;
     if (bs->LocateProtocol(&gop_guid, NULL, (void **)&gop) == EFI_SUCCESS && gop && gop->Mode) {
-        /* Prefer a crisp 1280x800 or native 32-bit BGRX/RGBX mode */
         if (gop->Mode->Info->PixelFormat != PixelBlueGreenRedReserved8BitPerColor &&
             gop->Mode->Info->PixelFormat != PixelRedGreenBlueReserved8BitPerColor) {
             for (uint32_t m = 0; m < gop->Mode->MaxMode; m++) {
@@ -1218,14 +1711,19 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
                 }
             }
         }
-        g_fb_ptr = (uint32_t *)(uintptr_t)gop->Mode->FrameBufferBase;
+        gop_phys = gop->Mode->FrameBufferBase;
+        g_fb_vram = (uint32_t *)(uintptr_t)gop_phys;
         g_fb_w = gop->Mode->Info->HorizontalResolution;
         g_fb_h = gop->Mode->Info->VerticalResolution;
         g_fb_stride = gop->Mode->Info->PixelsPerScanLine;
         g_fb_fmt = (gop->Mode->Info->PixelFormat == PixelRedGreenBlueReserved8BitPerColor) ? 0U : 1U;
+        gop_bytes = (uint64_t)g_fb_stride * (uint64_t)g_fb_h * 4ULL;
+        if (gop->Mode->FrameBufferSize > gop_bytes) {
+            gop_bytes = gop->Mode->FrameBufferSize;
+        }
     }
 
-    /* 2. Locate ACPI 2.0 RSDP (fallback ACPI 1.0) from ConfigurationTable */
+    /* 2. Locate ACPI 2.0 RSDP (fallback ACPI 1.0) */
     EFI_GUID acpi20_guid = {0x8868e871U, 0xe4f1U, 0x11d3U, {0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81}};
     EFI_GUID acpi10_guid = {0xeb9d2d30U, 0x2d88U, 0x11d3U, {0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d}};
     void *rsdp = NULL;
@@ -1244,19 +1742,40 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         }
     }
 
-    /* 3. Allocate low-memory (< 1 MiB) AP trampoline page & < 4 GiB DMA pool (1 MiB) */
+    /* 3. Allocate AP trampoline (< 1 MiB), xHCI DMA pool (2 MiB < 4 GiB),
+     *    Page-Table Split Pool (256 KiB < 4 GiB), and WB RAM GOP Backbuffer!
+     */
     EFI_PHYSICAL_ADDRESS tramp_phys = 0x90000ULL;
     if (bs->AllocatePages(AllocateMaxAddress, EfiLoaderCode, 1, &tramp_phys) != EFI_SUCCESS) {
         tramp_phys = 0;
     }
+
     EFI_PHYSICAL_ADDRESS dma_phys = 0xFFFFFFFFULL;
-    if (bs->AllocatePages(AllocateMaxAddress, EfiLoaderData, 256, &dma_phys) == EFI_SUCCESS) {
+    if (bs->AllocatePages(AllocateMaxAddress, EfiLoaderData, 512, &dma_phys) == EFI_SUCCESS) {
         g_dma_base = (uintptr_t)dma_phys;
-        g_dma_size = 256U * 4096U;
+        g_dma_size = 512U * 4096U;
         g_dma_off = 0;
     }
 
-    /* 4. ExitBootServices with retry loop */
+    EFI_PHYSICAL_ADDRESS pt_phys = 0xFFFFFFFFULL;
+    if (bs->AllocatePages(AllocateMaxAddress, EfiLoaderData, 64, &pt_phys) == EFI_SUCCESS) {
+        g_pt_pool_base = (uintptr_t)pt_phys;
+        g_pt_pool_pages = 64U;
+        g_pt_pool_used = 0;
+    }
+
+    if (g_fb_vram && g_fb_stride > 0 && g_fb_h > 0) {
+        uint64_t bb_bytes = (uint64_t)g_fb_stride * (uint64_t)g_fb_h * 4ULL;
+        uint64_t bb_pages = (bb_bytes + 4095ULL) / 4096ULL;
+        EFI_PHYSICAL_ADDRESS bb_phys = 0;
+        if (bs->AllocatePages(AllocateAnyPages, EfiLoaderData, bb_pages, &bb_phys) == EFI_SUCCESS) {
+            g_backbuf = (uint32_t *)(uintptr_t)bb_phys;
+            uefi_memzero(g_backbuf, (size_t)bb_bytes);
+        }
+    }
+    g_render_buf = g_backbuf ? g_backbuf : g_fb_vram;
+
+    /* 4. ExitBootServices & compute total usable RAM from UEFI memory map */
     for (int attempt = 0; attempt < 8; attempt++) {
         uint64_t mmap_sz = sizeof(g_mmap_buf);
         uint64_t map_key = 0;
@@ -1264,6 +1783,17 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         uint32_t desc_ver = 0;
         if (bs->GetMemoryMap(&mmap_sz, (EFI_MEMORY_DESCRIPTOR *)g_mmap_buf, &map_key,
                              &desc_sz, &desc_ver) == EFI_SUCCESS) {
+            if (desc_sz >= sizeof(EFI_MEMORY_DESCRIPTOR)) {
+                uint64_t pages = 0;
+                for (uint64_t off = 0; off + desc_sz <= mmap_sz; off += desc_sz) {
+                    const EFI_MEMORY_DESCRIPTOR *md =
+                        (const EFI_MEMORY_DESCRIPTOR *)(g_mmap_buf + off);
+                    if (md->Type <= 7U) {
+                        pages += md->NumberOfPages;
+                    }
+                }
+                g_ram_total_mb = (pages * 4ULL) / 1024ULL;
+            }
             if (bs->ExitBootServices(ImageHandle, map_key) == EFI_SUCCESS) {
                 break;
             }
@@ -1272,19 +1802,22 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
 
     /* === Bare-Metal Post-ExitBootServices Execution === */
     __asm__ volatile("cli");
-    /* Mask legacy 8259 PIC */
     uefi_outb(0x21, 0xFF);
     uefi_outb(0xA1, 0xFF);
 
     com1_init();
     calibrate_tsc_via_pit();
+    g_boot_tsc = rdtsc_now();
     detect_cpu_and_hypervisor();
+
+    /* Enable PAT Write-Combining on GOP VRAM BEFORE launching APs (SDM cross-core PAT rule) */
+    enable_gop_pat_wc(gop_phys, gop_bytes);
 
     uefi_serial_puts("[fermix-uefi] x86_64 UEFI live mode active | cpu=");
     uefi_serial_puts(g_cpu_brand);
     uefi_serial_puts(g_is_qemu ? " | env=QEMU\n" : " | env=REAL_HW\n");
 
-    /* Detect xAPIC vs x2APIC (IA32_APIC_BASE bit 10) */
+    /* Detect xAPIC vs x2APIC */
     uint64_t apic_base_msr = rdmsr(0x1BU);
     g_is_x2apic = ((apic_base_msr & (1ULL << 10)) != 0) ? 1 : 0;
     if (!g_is_x2apic) {
@@ -1294,7 +1827,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     uint32_t bsp_lapic_id = lapic_read_id();
     uint32_t bsp_core_type = read_local_core_type();
 
-    /* Parse ACPI MADT & bring up APs into pure-Fermix HybridSchedState */
+    /* Parse ACPI MADT & bring up APs */
     parse_acpi_madt(rsdp, bsp_lapic_id);
     (void)fermix_hybrid_init(&g_hybrid, bsp_lapic_id, bsp_core_type);
     (void)fermix_hybrid_set_discovered(&g_hybrid, g_madt_cpu_count);
@@ -1308,7 +1841,11 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     uefi_serial_puts(g_fb_fmt ? "BGRX" : "RGBX");
     uefi_serial_puts(" scale=");
     uefi_serial_put_dec((uint64_t)fermix_fb_calc_scale(g_fb_w, g_fb_h));
-    uefi_serial_puts("x\n");
+    uefi_serial_puts("x wc=");
+    uefi_serial_puts(g_pat_wc_active ? "PAT" : "UC");
+    uefi_serial_puts(" bb=");
+    uefi_serial_put_dec(g_backbuf ? 1ULL : 0ULL);
+    uefi_serial_puts("\n");
 
     uefi_serial_puts("[fermix-uefi] ACPI MADT ok | madt=");
     uefi_serial_put_dec((uint64_t)g_madt_ok);
@@ -1328,7 +1865,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     uefi_serial_put_dec((uint64_t)g_hybrid.sym_core_count);
     uefi_serial_puts("\n");
 
-    /* Initialize xHCI USB 3.x & Composite HID Mouse/Keyboard */
+    /* Initialize xHCI USB 3.x, Hub & Composite HID Mouse/Keyboard */
     (void)xhci_init(&g_xhci_info);
     uefi_serial_puts("[fermix-uefi] XHCI ok | found=");
     uefi_serial_put_dec((uint64_t)g_xhci_info.found);
@@ -1338,12 +1875,19 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     uefi_serial_put_dec((uint64_t)g_xhci_info.mouse_bound);
     uefi_serial_puts(" kbd=");
     uefi_serial_put_dec((uint64_t)g_xhci_info.kbd_bound);
+    uefi_serial_puts(" hubs=");
+    uefi_serial_put_dec((uint64_t)g_xhci_info.hubs_found);
     uefi_serial_puts(" ctx_sz=");
     uefi_serial_put_dec((uint64_t)g_xhci_info.context_size);
     uefi_serial_puts("\n");
 
-    /* Initialize pure-Fermix GOP layout, HID state, console log, and RAM-only VFS+Shell */
+    /* Initialize pure-Fermix layout, Mini-Xfce surface contracts, dirty-rect, HID & VFS/Shell */
     (void)fermix_fb_compute_layout(&g_layout, g_fb_w, g_fb_h, g_fb_fmt);
+    fermix_fb_dirty_reset(&g_dirty);
+    (void)fermix_fb_surface_init(&g_surf_panel, 1, 0, 0, g_layout.width, g_layout.topbar_h, 10);
+    (void)fermix_fb_surface_init(&g_surf_term, 2, g_layout.term_x, g_layout.term_y,
+                                 g_layout.term_w, g_layout.term_h, 1);
+
     (void)fermix_hid_init(&g_hid, g_fb_w, g_fb_h);
     for (int i = 0; i < 5; i++) {
         (void)fermix_hid_register_button(&g_hid, i, g_layout.btn_x[i], g_layout.btn_y[i],
@@ -1352,10 +1896,15 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     fermix_fb_log_init(&g_console);
     init_ram_only_vfs_and_shell();
 
-    console_log_line("Fermix OS UEFI Live booted (100% RAM-only, zero disk writes).");
-    console_log_line("Click buttons below or type commands (ls @docs, caps, stress).");
+    /* Crisp bilingual welcome banner in pure-black terminal */
+    console_log_kind(
+        "Fermix OS UEFI Live \xe2\x80\x94 \xe7\xba\xaf\xe8\x83\xbd\xe5\x8a\x9b\xe5\xbe\xae\xe5\x86\x85\xe6\xa0\xb8\xe7\xbb\x88\xe7\xab\xaf (\xe7\xba\xaf\xe5\x86\x85\xe5\xad\x98\xe8\xbf\x90\xe8\xa1\x8c / \xe6\x97\xa0\xe7\xa3\x81\xe7\x9b\x98\xe5\x86\x99\xe5\x85\xa5)",
+        2U);
+    print_sysinfo();
+    print_usb_diagnostics();
+    console_log_line(
+        "\xe7\x82\xb9\xe5\x87\xbb\xe9\xa1\xb6\xe9\x83\xa8\xe5\xbf\xab\xe6\x8d\xb7\xe6\xa0\x8f\xe6\x88\x96\xe7\x9b\xb4\xe6\x8e\xa5\xe8\xbe\x93\xe5\x85\xa5\xe5\x91\xbd\xe4\xbb\xa4 (help | ls @docs | caps | stress | usb | reboot)");
 
-    /* Sync initial AP tick counts into HybridSchedState */
     (void)fermix_hybrid_record_tick(&g_hybrid, 0, 1);
     for (int s = 1; s < MAX_UEFI_CPUS; s++) {
         if (g_ap_online[s]) {
@@ -1363,16 +1912,16 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         }
     }
 
-    render_dashboard();
+    /* Render initial full frame in WB RAM Backbuffer and flush once via PAT/WC rep movsq */
+    render_full_screen();
 
     if (g_is_qemu) {
-        /* Automated QEMU OVMF CI Verification */
         int64_t st_hybrid = fermix_hybrid_self_test();
         int64_t st_hid = fermix_hid_self_test();
         int64_t st_fb = fermix_fb_self_test();
         uint64_t stress_csum = fermix_hybrid_sched_stress(&g_hybrid);
 
-        /* Exercise virtual mouse click on buttons 0, 1, 2, 3 through pure-Fermix hid.fmx */
+        /* Exercise virtual mouse click on top-bar action buttons 0..3 */
         int64_t vclicks = 0;
         for (int b = 0; b < 4; b++) {
             int64_t tx = g_layout.btn_x[b] + g_layout.btn_w[b] / 2;
@@ -1389,14 +1938,17 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             (void)fermix_hid_decode_mouse(&g_hid, 0U, 0, 0, 0, 4);
         }
 
-        /* Refresh AP live ticks and re-render cleanly for screenshot capture */
         (void)fermix_hybrid_record_tick(&g_hybrid, 0, 16);
         for (int s = 1; s < MAX_UEFI_CPUS; s++) {
             if (g_ap_online[s]) {
                 (void)fermix_hybrid_record_tick(&g_hybrid, s, g_ap_live_ticks[s] + 1ULL);
             }
         }
-        render_dashboard();
+        /* Place cursor cleanly in terminal area before screenshot capture */
+        g_hid.cursor_x = g_layout.width / 2;
+        g_hid.cursor_y = g_layout.height / 2;
+        g_hid.hovered_btn = -1;
+        render_full_screen();
 
         uefi_serial_puts("[fermix-uefi] HYBRID_SCHED ok | self_test=");
         uefi_serial_put_dec((uint64_t)(st_hybrid == 0 ? 1 : 0));
@@ -1424,33 +1976,34 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
 
         uefi_serial_puts("[fermix-uefi] UI_READY | screenshot_window_ms=2000\n");
 
-        /* Pause briefly while polling xHCI so QEMU monitor can capture screendump */
         for (int i = 0; i < 200; i++) {
             xhci_poll_hid(on_xhci_mouse_report, on_xhci_kbd_report);
             uefi_delay_us(10000);
         }
 
         uefi_serial_puts("[fermix-uefi] BOOT PASS\n");
-        /* Exit QEMU cleanly via isa-debug-exit (exit code 33) */
         uefi_outl(0xF4, 0x10U);
         uefi_delay_us(100000);
     }
 
-    /* Real Hardware Interactive 60fps-style Event Loop (never touches disk) */
-    uint64_t frame = 0;
+    /* Real Hardware Interactive Event Loop:
+     * - Mouse & keyboard polled every 2ms (zero fullscreen redraws on mouse movement!)
+     * - Only the 30px top status bar refreshes once per ~1 second for clock/telemetry.
+     */
+    uint64_t tick = 0;
     for (;;) {
         xhci_poll_hid(on_xhci_mouse_report, on_xhci_kbd_report);
         poll_ps2_fallback();
-        frame++;
-        if ((frame & 0x3FU) == 0) {
-            (void)fermix_hybrid_record_tick(&g_hybrid, 0, frame >> 6);
+        tick++;
+        if ((tick % 500ULL) == 0) {
+            (void)fermix_hybrid_record_tick(&g_hybrid, 0, tick / 500ULL);
             for (int s = 1; s < MAX_UEFI_CPUS; s++) {
                 if (g_ap_online[s]) {
                     (void)fermix_hybrid_record_tick(&g_hybrid, s, g_ap_live_ticks[s]);
                 }
             }
-            render_dashboard();
+            render_top_panel(1);
         }
-        uefi_delay_us(4000);
+        uefi_delay_us(2000);
     }
 }

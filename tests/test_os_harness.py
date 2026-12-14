@@ -123,8 +123,8 @@ class FermixOsHarnessTests(unittest.TestCase):
                 "jobs:\n"
                 "  t:\n"
                 "    steps:\n"
-                f"      - uses: actions/checkout@{sha1}\n"
-                f"      - uses: astral-sh/setup-uv@{sha256}\n",
+                f"      - uses: actions/checkout@{sha1} # v7\n"
+                f"      - uses: astral-sh/setup-uv@{sha256} # v10.4.2\n",
                 encoding="utf-8",
             )
             self.assertEqual(gov.check_actions_sha_pinning(root), [])
@@ -206,6 +206,29 @@ class FermixOsHarnessTests(unittest.TestCase):
             self.assertEqual((w, h), (4, 2))
             self.assertEqual(distinct, 4)
             self.assertTrue(png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+
+
+    def test_governance_rejects_node20_actions(self) -> None:
+        v4_sha = "ea165f8d65b6e75b540449e92b4886f43607fa02"
+        v7_sha = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            wf = root / ".github" / "workflows"
+            wf.mkdir(parents=True)
+            (wf / "ci.yml").write_text(
+                "permissions:\n  contents: read\njobs:\n  j:\n    steps:\n"
+                f"      - uses: actions/upload-artifact@{v4_sha} # v4\n",
+                encoding="utf-8",
+            )
+            errs = gov.check_actions_sha_pinning(root)
+            self.assertTrue(any("Node.js 20" in e for e in errs), errs)
+
+            (wf / "ci.yml").write_text(
+                "permissions:\n  contents: read\njobs:\n  j:\n    steps:\n"
+                f"      - uses: actions/upload-artifact@{v7_sha} # v7.0.2\n",
+                encoding="utf-8",
+            )
+            self.assertEqual(gov.check_actions_sha_pinning(root), [])
 
 if __name__ == "__main__":
     unittest.main()

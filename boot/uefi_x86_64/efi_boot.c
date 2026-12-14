@@ -8,7 +8,8 @@
  * `cap.fmx`, `shell.fmx`) implement scheduling, HID decoding, dirty-rect & layout
  * contracts (Mini-Xfce #20 foundation), capability security, and VFS/Shell logic.
  */
-#include "aa_font.h"
+#include "uefi_fs.h"
+#include "fmxpkg.h"
 #include "uefi_types.h"
 #include "xhci.h"
 
@@ -737,6 +738,303 @@ static void sb_put_hex32(StrBuf *sb, uint32_t v) {
  * ========================================================================= */
 static uint8_t g_ram_disk[32 * 512];
 static VfsState g_vfs;
+static VfsAssetsMount g_assets_mnt;
+static FermixBootInfo g_boot_info;
+
+/* Runtime zero-copy font atlas pointers bound from FMXPKG `@assets` (EfiLoaderData). */
+static const AaGlyph *g_aa_glyphs = NULL;
+static uint32_t g_aa_glyph_count = 0U;
+static const uint8_t *g_aa_pixels = NULL;
+static uint32_t g_aa_pixel_bytes = 0U;
+static uint32_t g_zh16_glyph_count = 0U;
+
+/* Tiny emergency 8x8 ASCII font (95 * 8 = 760 bytes <= 2 KiB, rendered 8x16 on fallback).
+ * Used ONLY when external `\fermix\assets\core.fmxpkg` is missing or fails CRC-32. */
+static const uint8_t FERMIX_EMERGENCY_ASCII_FONT[95][8] = {
+    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
+    {0x18,0x3C,0x3C,0x18,0x18,0x00,0x18,0x00},
+    {0x6C,0x6C,0x24,0x00,0x00,0x00,0x00,0x00},
+    {0x6C,0x6C,0xFE,0x6C,0xFE,0x6C,0x6C,0x00},
+    {0x18,0x7E,0xC0,0x7C,0x06,0xFC,0x18,0x00},
+    {0x00,0xC6,0xCC,0x18,0x30,0x66,0xC6,0x00},
+    {0x38,0x6C,0x38,0x76,0xDC,0xCC,0x76,0x00},
+    {0x18,0x18,0x30,0x00,0x00,0x00,0x00,0x00},
+    {0x0C,0x18,0x30,0x30,0x30,0x18,0x0C,0x00},
+    {0x30,0x18,0x0C,0x0C,0x0C,0x18,0x30,0x00},
+    {0x00,0x66,0x3C,0xFF,0x3C,0x66,0x00,0x00},
+    {0x00,0x18,0x18,0x7E,0x18,0x18,0x00,0x00},
+    {0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x30},
+    {0x00,0x00,0x00,0x7E,0x00,0x00,0x00,0x00},
+    {0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x00},
+    {0x06,0x0C,0x18,0x30,0x60,0xC0,0x80,0x00},
+    {0x7C,0xC6,0xCE,0xDE,0xF6,0xE6,0x7C,0x00},
+    {0x18,0x38,0x18,0x18,0x18,0x18,0x7E,0x00},
+    {0x7C,0xC6,0x06,0x1C,0x30,0x66,0xFE,0x00},
+    {0x7C,0xC6,0x06,0x3C,0x06,0xC6,0x7C,0x00},
+    {0x1C,0x3C,0x6C,0xCC,0xFE,0x0C,0x1E,0x00},
+    {0xFE,0xC0,0xFC,0x06,0x06,0xC6,0x7C,0x00},
+    {0x38,0x60,0xC0,0xFC,0xC6,0xC6,0x7C,0x00},
+    {0xFE,0xC6,0x0C,0x18,0x30,0x30,0x30,0x00},
+    {0x7C,0xC6,0xC6,0x7C,0xC6,0xC6,0x7C,0x00},
+    {0x7C,0xC6,0xC6,0x7E,0x06,0x0C,0x78,0x00},
+    {0x00,0x18,0x18,0x00,0x00,0x18,0x18,0x00},
+    {0x00,0x18,0x18,0x00,0x00,0x18,0x18,0x30},
+    {0x0C,0x18,0x30,0x60,0x30,0x18,0x0C,0x00},
+    {0x00,0x00,0x7E,0x00,0x00,0x7E,0x00,0x00},
+    {0x60,0x30,0x18,0x0C,0x18,0x30,0x60,0x00},
+    {0x7C,0xC6,0x0C,0x18,0x18,0x00,0x18,0x00},
+    {0x7C,0xC6,0xDE,0xDE,0xDE,0xC0,0x78,0x00},
+    {0x38,0x6C,0xC6,0xFE,0xC6,0xC6,0xC6,0x00},
+    {0xFC,0x66,0x66,0x7C,0x66,0x66,0xFC,0x00},
+    {0x3C,0x66,0xC0,0xC0,0xC0,0x66,0x3C,0x00},
+    {0xF8,0x6C,0x66,0x66,0x66,0x6C,0xF8,0x00},
+    {0xFE,0x62,0x68,0x78,0x68,0x62,0xFE,0x00},
+    {0xFE,0x62,0x68,0x78,0x68,0x60,0xF0,0x00},
+    {0x3C,0x66,0xC0,0xC0,0xCE,0x66,0x3E,0x00},
+    {0xC6,0xC6,0xC6,0xFE,0xC6,0xC6,0xC6,0x00},
+    {0x3C,0x18,0x18,0x18,0x18,0x18,0x3C,0x00},
+    {0x1E,0x0C,0x0C,0x0C,0xCC,0xCC,0x78,0x00},
+    {0xE6,0x66,0x6C,0x78,0x6C,0x66,0xE6,0x00},
+    {0xF0,0x60,0x60,0x60,0x62,0x66,0xFE,0x00},
+    {0xC6,0xEE,0xFE,0xFE,0xD6,0xC6,0xC6,0x00},
+    {0xC6,0xE6,0xF6,0xDE,0xCE,0xC6,0xC6,0x00},
+    {0x7C,0xC6,0xC6,0xC6,0xC6,0xC6,0x7C,0x00},
+    {0xFC,0x66,0x66,0x7C,0x60,0x60,0xF0,0x00},
+    {0x7C,0xC6,0xC6,0xC6,0xD6,0xDE,0x7C,0x06},
+    {0xFC,0x66,0x66,0x7C,0x6C,0x66,0xE6,0x00},
+    {0x7C,0xC6,0x60,0x38,0x0C,0xC6,0x7C,0x00},
+    {0x7E,0x7E,0x5A,0x18,0x18,0x18,0x3C,0x00},
+    {0xC6,0xC6,0xC6,0xC6,0xC6,0xC6,0x7C,0x00},
+    {0xC6,0xC6,0xC6,0xC6,0x6C,0x38,0x10,0x00},
+    {0xC6,0xC6,0xC6,0xD6,0xFE,0xEE,0xC6,0x00},
+    {0xC6,0x6C,0x38,0x38,0x6C,0xC6,0xC6,0x00},
+    {0x66,0x66,0x66,0x3C,0x18,0x18,0x3C,0x00},
+    {0xFE,0xC6,0x8C,0x18,0x32,0x66,0xFE,0x00},
+    {0x3C,0x30,0x30,0x30,0x30,0x30,0x3C,0x00},
+    {0xC0,0x60,0x30,0x18,0x0C,0x06,0x02,0x00},
+    {0x3C,0x0C,0x0C,0x0C,0x0C,0x0C,0x3C,0x00},
+    {0x10,0x38,0x6C,0xC6,0x00,0x00,0x00,0x00},
+    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xFF},
+    {0x30,0x18,0x0C,0x00,0x00,0x00,0x00,0x00},
+    {0x00,0x00,0x78,0x0C,0x7C,0xCC,0x76,0x00},
+    {0xE0,0x60,0x7C,0x66,0x66,0x66,0xDC,0x00},
+    {0x00,0x00,0x7C,0xC6,0xC0,0xC6,0x7C,0x00},
+    {0x1C,0x0C,0x7C,0xCC,0xCC,0xCC,0x76,0x00},
+    {0x00,0x00,0x7C,0xC6,0xFE,0xC0,0x7C,0x00},
+    {0x38,0x6C,0x60,0xF8,0x60,0x60,0xF0,0x00},
+    {0x00,0x00,0x76,0xCC,0xCC,0x7C,0x0C,0xF8},
+    {0xE0,0x60,0x6C,0x76,0x66,0x66,0xE6,0x00},
+    {0x18,0x00,0x38,0x18,0x18,0x18,0x3C,0x00},
+    {0x06,0x00,0x0E,0x06,0x06,0x66,0x66,0x3C},
+    {0xE0,0x60,0x66,0x6C,0x78,0x6C,0xE6,0x00},
+    {0x38,0x18,0x18,0x18,0x18,0x18,0x3C,0x00},
+    {0x00,0x00,0xCC,0xFE,0xFE,0xD6,0xC6,0x00},
+    {0x00,0x00,0xDC,0x66,0x66,0x66,0x66,0x00},
+    {0x00,0x00,0x7C,0xC6,0xC6,0xC6,0x7C,0x00},
+    {0x00,0x00,0xDC,0x66,0x66,0x7C,0x60,0xF0},
+    {0x00,0x00,0x76,0xCC,0xCC,0x7C,0x0C,0x1E},
+    {0x00,0x00,0xDC,0x76,0x60,0x60,0xF0,0x00},
+    {0x00,0x00,0x7C,0xC0,0x7C,0x06,0xFC,0x00},
+    {0x30,0x30,0x7C,0x30,0x30,0x34,0x18,0x00},
+    {0x00,0x00,0xCC,0xCC,0xCC,0xCC,0x76,0x00},
+    {0x00,0x00,0xC6,0xC6,0x6C,0x38,0x10,0x00},
+    {0x00,0x00,0xC6,0xD6,0xFE,0xFE,0x6C,0x00},
+    {0x00,0x00,0xC6,0x6C,0x38,0x6C,0xC6,0x00},
+    {0x00,0x00,0xC6,0xC6,0xC6,0x7E,0x06,0xFC},
+    {0x00,0x00,0xFE,0x8C,0x18,0x32,0xFE,0x00},
+    {0x0E,0x18,0x18,0x70,0x18,0x18,0x0E,0x00},
+    {0x18,0x18,0x18,0x00,0x18,0x18,0x18,0x00},
+    {0x70,0x18,0x18,0x0E,0x18,0x18,0x70,0x00},
+    {0x76,0xDC,0x00,0x00,0x00,0x00,0x00,0x00},
+};
+
+static inline uint32_t uefi_read_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static inline const AaGlyph *fermix_aa_lookup(uint32_t cp) {
+    if (!g_aa_glyphs || g_aa_glyph_count == 0U) return NULL;
+    if (cp >= 0x20U && cp <= 0x7EU && (cp - 0x20U) < g_aa_glyph_count &&
+        g_aa_glyphs[cp - 0x20U].codepoint == cp) {
+        return &g_aa_glyphs[cp - 0x20U];
+    }
+    size_t lo = 0U;
+    size_t hi = (size_t)g_aa_glyph_count;
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1);
+        uint32_t cur = g_aa_glyphs[mid].codepoint;
+        if (cur == cp) return &g_aa_glyphs[mid];
+        if (cur < cp) lo = mid + 1U;
+        else hi = mid;
+    }
+    return NULL;
+}
+
+static void uefi_load_fmxpkg_before_ebs(EFI_HANDLE ImageHandle, EFI_BOOT_SERVICES *bs,
+                                        FermixBootInfo *bi) {
+    uefi_memzero(bi, sizeof(*bi));
+    EFI_GUID loaded_img_guid = {
+        0x5B1B31A1U, 0x9562U, 0x11d2U, {0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
+    EFI_GUID sfs_guid = {
+        0x964E5B22U, 0x6459U, 0x11D2U, {0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
+    EFI_GUID file_info_guid = {
+        0x09576E92U, 0x6D3FU, 0x11D2U, {0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B}};
+
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs = NULL;
+    EFI_LOADED_IMAGE_PROTOCOL *loaded = NULL;
+    if (bs->HandleProtocol(ImageHandle, &loaded_img_guid, (void **)&loaded) == EFI_SUCCESS &&
+        loaded && loaded->DeviceHandle) {
+        (void)bs->HandleProtocol(loaded->DeviceHandle, &sfs_guid, (void **)&sfs);
+    }
+    if (!sfs) {
+        (void)bs->LocateProtocol(&sfs_guid, NULL, (void **)&sfs);
+    }
+    if (!sfs) {
+        bi->assets_err = 1U;
+        return;
+    }
+
+    EFI_FILE_PROTOCOL *root = NULL;
+    if (sfs->OpenVolume(sfs, &root) != EFI_SUCCESS || !root) {
+        bi->assets_err = 2U;
+        return;
+    }
+
+    static CHAR16 k_pkg_path[] = u"\\fermix\\assets\\core.fmxpkg";
+    EFI_FILE_PROTOCOL *file = NULL;
+    if (root->Open(root, &file, k_pkg_path, EFI_FILE_MODE_READ, 0ULL) != EFI_SUCCESS || !file) {
+        (void)root->Close(root);
+        bi->assets_err = 3U;
+        return;
+    }
+
+    uint8_t info_buf[256];
+    uint64_t info_sz = sizeof(info_buf);
+    uefi_memzero(info_buf, sizeof(info_buf));
+    if (file->GetInfo(file, &file_info_guid, &info_sz, info_buf) != EFI_SUCCESS) {
+        (void)file->Close(file);
+        (void)root->Close(root);
+        bi->assets_err = 4U;
+        return;
+    }
+
+    const EFI_FILE_INFO *finfo = (const EFI_FILE_INFO *)info_buf;
+    uint64_t fsz = finfo->FileSize;
+    if (fsz < 32ULL || fsz > (16ULL * 1024ULL * 1024ULL)) {
+        (void)file->Close(file);
+        (void)root->Close(root);
+        bi->assets_err = 5U;
+        return;
+    }
+
+    uint64_t pages = (fsz + 4095ULL) / 4096ULL;
+    EFI_PHYSICAL_ADDRESS pkg_phys = 0;
+    if (bs->AllocatePages(AllocateAnyPages, EfiLoaderData, pages, &pkg_phys) != EFI_SUCCESS ||
+        pkg_phys == 0ULL) {
+        (void)file->Close(file);
+        (void)root->Close(root);
+        bi->assets_err = 6U;
+        return;
+    }
+
+    uint8_t *dst = (uint8_t *)(uintptr_t)pkg_phys;
+    uint64_t total_read = 0ULL;
+    for (uint32_t iter = 0; iter < 4096U && total_read < fsz; iter++) {
+        uint64_t chunk = fsz - total_read;
+        if (file->Read(file, &chunk, dst + total_read) != EFI_SUCCESS || chunk == 0ULL) {
+            break;
+        }
+        total_read += chunk;
+    }
+    (void)file->Close(file);
+    (void)root->Close(root);
+
+    if (total_read != fsz) {
+        (void)bs->FreePages(pkg_phys, pages);
+        bi->assets_err = 7U;
+        return;
+    }
+
+    FmxPkgHeader hdr = fmxpkg_validate_header(dst, (size_t)fsz);
+    if (hdr.err != FmxPkgError_Ok) {
+        (void)bs->FreePages(pkg_phys, pages);
+        bi->assets_err = 100U + (uint32_t)hdr.err;
+        return;
+    }
+
+    bi->assets_phys_addr = (uint64_t)pkg_phys;
+    bi->assets_size = (uint64_t)hdr.total_size;
+    bi->assets_pages = pages;
+    bi->assets_crc32 = hdr.crc32;
+    bi->assets_entry_count = hdr.entry_count;
+    bi->assets_mem_type = (uint32_t)EfiLoaderData;
+    bi->assets_valid = 1U;
+    bi->assets_err = 0U;
+}
+
+static void init_uefi_fmxpkg_assets(void) {
+    fermix_vfs_assets_init(&g_assets_mnt);
+    g_aa_glyphs = NULL;
+    g_aa_glyph_count = 0U;
+    g_aa_pixels = NULL;
+    g_aa_pixel_bytes = 0U;
+    g_zh16_glyph_count = 0U;
+
+    if (!g_boot_info.assets_valid || g_boot_info.assets_phys_addr == 0ULL ||
+        g_boot_info.assets_size < 32ULL) {
+        return;
+    }
+
+    const uint8_t *pkg_ptr = (const uint8_t *)(uintptr_t)g_boot_info.assets_phys_addr;
+    size_t pkg_len = (size_t)g_boot_info.assets_size;
+
+    const uint32_t ASSETS_DIR_ID = 3U;
+    const uint32_t RIGHT_READ = 1U;
+    if (fermix_vfs_assets_mount(&g_assets_mnt, ASSETS_DIR_ID, g_boot_info.assets_phys_addr,
+                                (uint32_t)g_boot_info.assets_size, g_boot_info.assets_entry_count,
+                                g_boot_info.assets_crc32, pkg_ptr, pkg_len) != 0) {
+        g_boot_info.assets_valid = 0U;
+        g_boot_info.assets_err = 201U;
+        return;
+    }
+
+    static const uint8_t k_path_aa[] = "fonts/aa_noto_cjk15.bin";
+    if (fermix_vfs_assets_authorize(&g_assets_mnt, ASSETS_DIR_ID, RIGHT_READ, RIGHT_READ,
+                                    k_path_aa, sizeof(k_path_aa) - 1U) == 0) {
+        FmxPkgSliceBounds aa_b =
+            fmxpkg_read_slice_bounds(pkg_ptr, pkg_len, k_path_aa, sizeof(k_path_aa) - 1U);
+        if (aa_b.err == FmxPkgError_Ok && aa_b.valid == 1 && aa_b.len >= 24U) {
+            const uint8_t *aa = pkg_ptr + aa_b.offset;
+            if (aa[0] == 'F' && aa[1] == 'M' && aa[2] == 'X' && aa[3] == 'A' &&
+                aa[4] == 'A' && aa[5] == 'F' && aa[6] == 'T' && aa[7] == 0) {
+                uint32_t gcnt = uefi_read_le32(aa + 8);
+                uint32_t pbytes = uefi_read_le32(aa + 12);
+                uint64_t need = 24ULL + (uint64_t)gcnt * (uint64_t)sizeof(AaGlyph) + (uint64_t)pbytes;
+                if (gcnt > 0U && need <= (uint64_t)aa_b.len) {
+                    g_aa_glyphs = (const AaGlyph *)(aa + 24U);
+                    g_aa_glyph_count = gcnt;
+                    g_aa_pixels = aa + 24U + (size_t)gcnt * sizeof(AaGlyph);
+                    g_aa_pixel_bytes = pbytes;
+                }
+            }
+        }
+    }
+
+    static const uint8_t k_path_zh[] = "fonts/zh16.bin";
+    if (fermix_vfs_assets_authorize(&g_assets_mnt, ASSETS_DIR_ID, RIGHT_READ, RIGHT_READ,
+                                    k_path_zh, sizeof(k_path_zh) - 1U) == 0) {
+        FmxPkgSliceBounds zh_b =
+            fmxpkg_read_slice_bounds(pkg_ptr, pkg_len, k_path_zh, sizeof(k_path_zh) - 1U);
+        if (zh_b.err == FmxPkgError_Ok && zh_b.valid == 1 && zh_b.len >= 16U) {
+            const uint8_t *zh = pkg_ptr + zh_b.offset;
+            if (zh[0] == 'F' && zh[1] == 'M' && zh[2] == 'X' && zh[3] == 'Z' &&
+                zh[4] == 'H' && zh[5] == '1' && zh[6] == '6' && zh[7] == 0) {
+                g_zh16_glyph_count = uefi_read_le32(zh + 8);
+            }
+        }
+    }
+}
 static CapTable g_caps;
 static ShellState g_shell;
 static FbConsoleLog g_console;
@@ -1093,10 +1391,25 @@ static void fb_fill_rounded_rect(int64_t x, int64_t y, int64_t w, int64_t h, int
  * - 2x (2880x1800 HiDPI): integer 2x bilinear upsampling of 4-bit alpha
  * ========================================================================= */
 static inline uint32_t aa_glyph_sample4(const AaGlyph *g, int64_t gx, int64_t gy) {
-    if (gx < 0 || gy < 0 || gx >= (int64_t)g->w || gy >= (int64_t)g->h) return 0U;
+    if (!g_aa_pixels || gx < 0 || gy < 0 || gx >= (int64_t)g->w || gy >= (int64_t)g->h) return 0U;
     uint32_t idx = (uint32_t)(gy * (int64_t)g->w + gx);
-    uint8_t packed = FERMIX_AA_PIXELS[g->data_off + (idx >> 1)];
+    uint32_t byte_off = g->data_off + (idx >> 1);
+    if (byte_off >= g_aa_pixel_bytes) return 0U;
+    uint8_t packed = g_aa_pixels[byte_off];
     return (idx & 1U) ? (uint32_t)(packed & 0x0FU) : (uint32_t)(packed >> 4);
+}
+
+static void fb_draw_emergency_ascii(int64_t x, int64_t y, uint32_t cp, uint32_t fg_rgb, int64_t sc) {
+    if (!g_render_buf) return;
+    uint32_t ch = (cp >= 0x20U && cp <= 0x7EU) ? (cp - 0x20U) : ((uint32_t)'?' - 0x20U);
+    const uint8_t *rows = FERMIX_EMERGENCY_ASCII_FONT[ch];
+    for (int64_t r = 0; r < 8; r++) {
+        uint8_t bits = rows[r];
+        for (int64_t c = 0; c < 8; c++) {
+            if ((bits & (0x80U >> c)) == 0U) continue;
+            fb_fill_rect(x + c * sc, y + (r * 2 + 1) * sc, sc, 2 * sc, fg_rgb);
+        }
+    }
 }
 
 static void fb_draw_aa_glyph(int64_t x, int64_t y, const AaGlyph *g, uint32_t fg_rgb, int64_t sc) {
@@ -1232,6 +1545,7 @@ static int64_t fb_draw_utf8(int64_t x, int64_t y, const char *s, uint32_t fg_rgb
                 fb_draw_aa_glyph(cx, y, q, fg_rgb, sc);
                 cx += (int64_t)q->advance * sc;
             } else {
+                fb_draw_emergency_ascii(cx, y, cp, fg_rgb, sc);
                 cx += 8 * sc;
             }
         }
@@ -3100,6 +3414,9 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     }
     g_render_buf = g_backbuf ? g_backbuf : g_fb_vram;
 
+    /* 3.5 Load external `\fermix\assets\core.fmxpkg` into EfiLoaderData BEFORE ExitBootServices */
+    uefi_load_fmxpkg_before_ebs(ImageHandle, bs, &g_boot_info);
+
     /* 4. ExitBootServices & compute total usable RAM */
     for (int attempt = 0; attempt < 8; attempt++) {
         uint64_t mmap_sz = sizeof(g_mmap_buf);
@@ -3140,6 +3457,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     (void)fermix_fb_compute_layout(&g_layout, g_fb_w, g_fb_h, g_fb_fmt);
     fb_reset_clip();
     fermix_fb_dirty_reset(&g_dirty);
+    init_uefi_fmxpkg_assets();
     draw_boot_splash(15, "Initializing UEFI GOP & PAT-WC...");
 
     uefi_serial_puts("[fermix-uefi] x86_64 UEFI live mode active | cpu=");
@@ -3175,6 +3493,26 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     uefi_serial_puts(" bb=");
     uefi_serial_put_dec(g_backbuf ? 1ULL : 0ULL);
     uefi_serial_puts("\n");
+
+    if (g_boot_info.assets_valid && g_aa_glyphs != NULL) {
+        uefi_serial_puts("[fermix-uefi] FMXPKG @assets ok | phys=");
+        uefi_serial_put_hex(g_boot_info.assets_phys_addr);
+        uefi_serial_puts(" size=");
+        uefi_serial_put_dec(g_boot_info.assets_size);
+        uefi_serial_puts(" entries=");
+        uefi_serial_put_dec(g_boot_info.assets_entry_count);
+        uefi_serial_puts(" crc32=");
+        uefi_serial_put_hex(g_boot_info.assets_crc32);
+        uefi_serial_puts(" aa_glyphs=");
+        uefi_serial_put_dec(g_aa_glyph_count);
+        uefi_serial_puts(" zh16_glyphs=");
+        uefi_serial_put_dec(g_zh16_glyph_count);
+        uefi_serial_puts(" mem=EfiLoaderData PASS\n");
+    } else {
+        uefi_serial_puts("[fermix-uefi] FMXPKG @assets fallback | err=");
+        uefi_serial_put_dec(g_boot_info.assets_err);
+        uefi_serial_puts(" font=ascii8x16_emergency\n");
+    }
 
     uefi_serial_puts("[fermix-uefi] ACPI MADT ok | madt=");
     uefi_serial_put_dec((uint64_t)g_madt_ok);

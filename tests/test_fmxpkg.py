@@ -1,4 +1,4 @@
-"""Unit tests for arch-independent FMXPKG v1 asset container packer, verifier, and kernel module."""
+"""Unit tests for FMXPKG v1 packer, canonical assets/, unified handoff, and P3 CI governance."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import build_and_boot_qemu as qemu_build  # noqa: E402
+import build_uefi_iso as uefi_build  # noqa: E402
 import pack_fmxpkg as fmxpkg  # noqa: E402
 import verify_governance as gov  # noqa: E402
 
@@ -20,8 +21,10 @@ import verify_governance as gov  # noqa: E402
 class FmxPkgTests(unittest.TestCase):
     def test_kernel_module_registered_and_pure_fermix(self) -> None:
         self.assertIn("fmxpkg", qemu_build.KERNEL_MODULES)
+        self.assertIn("fmxpkg", uefi_build.UEFI_KERNEL_MODULES)
         self.assertTrue((ROOT / "kernel" / "src" / "fmxpkg.fmx").is_file())
         self.assertEqual(gov.check_kernel_fmx_hygiene(ROOT), [])
+        self.assertEqual(gov.check_boot_asset_governance(ROOT), [])
         self.assertEqual(gov.check_doc_ssot_invariants(ROOT), [])
 
     def test_deterministic_pack_8byte_alignment_and_sorted_toc(self) -> None:
@@ -69,41 +72,34 @@ class FmxPkgTests(unittest.TestCase):
             )
         )
 
-        # 1. Truncated header
         with self.assertRaisesRegex(ValueError, "Truncated FMXPKG header"):
             fmxpkg.verify_package_bytes(bytes(blob[:16]))
 
-        # 2. Truncated package
         with self.assertRaisesRegex(ValueError, "Truncated FMXPKG package"):
             fmxpkg.verify_package_bytes(bytes(blob[:-1]))
 
-        # 3. Bad magic
         bad_magic = bytearray(blob)
         bad_magic[6] = ord("2")
         with self.assertRaisesRegex(ValueError, "Invalid FMXPKG magic"):
             fmxpkg.verify_package_bytes(bytes(bad_magic))
 
-        # 4. Unsupported version
         bad_ver = bytearray(blob)
         struct.pack_into("<H", bad_ver, 8, 2)
         with self.assertRaisesRegex(ValueError, "Unsupported FMXPKG version"):
             fmxpkg.verify_package_bytes(bytes(bad_ver))
 
-        # 5. Payload bit-flip caught by whole-package IEEE CRC-32
         bad_crc = bytearray(blob)
         bad_crc[-5] ^= 0x01
         with self.assertRaisesRegex(ValueError, "CRC-32 mismatch"):
             fmxpkg.verify_package_bytes(bytes(bad_crc))
 
-        # 6. Unaligned entry data_offset rejected even with recomputed package CRC-32
         bad_align = bytearray(blob)
-        struct.pack_into("<I", bad_align, 32 + 64, 164)  # 164 % 8 != 0
+        struct.pack_into("<I", bad_align, 32 + 64, 164)
         new_crc = zlib.crc32(bad_align[32:], zlib.crc32(bad_align[:28])) & 0xFFFFFFFF
         struct.pack_into("<I", bad_align, 28, new_crc)
         with self.assertRaisesRegex(ValueError, "8-byte aligned"):
             fmxpkg.verify_package_bytes(bytes(bad_align))
 
-        # 7. Unsorted TOC rejected even with valid CRC-32
         unsorted = bytearray(blob)
         e0 = bytes(unsorted[32:96])
         e1 = bytes(unsorted[96:160])
@@ -130,80 +126,113 @@ class FmxPkgTests(unittest.TestCase):
             with self.assertRaises(ValueError, msg=f"expected rejection for {bad_path!r}"):
                 fmxpkg.normalize_asset_path(bad_path)
 
-    def test_extracts_real_font_zh16_header_and_packs_fmxpkg(self) -> None:
-        zh16_hdr = ROOT / "boot" / "uefi_x86_64" / "font_zh16.h"
-        self.assertTrue(zh16_hdr.is_file())
+    def test_canonical_assets_and_core_fmxpkg_round_trip(self) -> None:
+        zh16_bin = ROOT / "assets" / "fonts" / "zh16.bin"
+        aa_bin = ROOT / "assets" / "fonts" / "aa_noto_cjk15.bin"
+        self.assertTrue(zh16_bin.is_file())
+        self.assertTrue(aa_bin.is_file())
 
-        extracted = fmxpkg.extract_c_font_header(zh16_hdr)
-        self.assertTrue(extracted.startswith(fmxpkg.FMXFONT_ZH16_MAGIC))
-        _, glyph_count, stride = struct.unpack_from("<8sII", extracted, 0)
-        self.assertEqual(stride, 36)
-        self.assertGreaterEqual(glyph_count, 250)
-        self.assertEqual(len(extracted), 16 + glyph_count * 36)
+        zh_raw = zh16_bin.read_bytes()
+        self.assertTrue(zh_raw.startswith(fmxpkg.FMXFONT_ZH16_MAGIC))
+        _, zh_cnt, zh_stride = struct.unpack_from("<8sII", zh_raw, 0)
+        self.assertEqual(zh_stride, 36)
+        self.assertGreaterEqual(zh_cnt, 250)
+        self.assertEqual(len(zh_raw), 16 + zh_cnt * 36)
 
-        # Verify first glyph matches U+00B7 from font_zh16.h
-        cp0, *rows0 = struct.unpack_from("<I16H", extracted, 16)
-        self.assertEqual(cp0, 0x00B7)
-        self.assertEqual(rows0[7], 0x0180)
+        aa_raw = aa_bin.read_bytes()
+        self.assertTrue(aa_raw.startswith(fmxpkg.FMXFONT_AA_MAGIC))
+        _, aa_cnt, aa_px, aa_sz, aa_lh, aa_bl, _ = fmxpkg.FMXFONT_AA_HEADER_STRUCT.unpack_from(
+            aa_raw, 0
+        )
+        self.assertGreaterEqual(aa_cnt, 400)
+        self.assertEqual((aa_sz, aa_lh, aa_bl), (15, 18, 14))
+        self.assertEqual(len(aa_raw), 24 + aa_cnt * 16 + aa_px)
 
-        # Pack into FMXPKG and verify CLI --extract-c-font + --verify round-trip
         with tempfile.TemporaryDirectory() as td:
-            out_pkg = Path(td) / "assets.fmxpkg"
-            rc_pack = fmxpkg.main(
-                [
-                    "--extract-c-font",
-                    f"fonts/zh16.bin={zh16_hdr}",
-                    "--output",
-                    str(out_pkg),
-                ]
-            )
-            self.assertEqual(rc_pack, 0)
-            rc_verify = fmxpkg.main(["--verify", str(out_pkg)])
-            self.assertEqual(rc_verify, 0)
+            out_pkg = Path(td) / "core.fmxpkg"
+            blob = fmxpkg.build_core_fmxpkg(out_pkg)
+            entries = fmxpkg.verify_package_bytes(blob)
             self.assertEqual(
-                fmxpkg.read_entry_bytes(out_pkg.read_bytes(), "fonts/zh16.bin"), extracted
+                [e.path for e in entries],
+                ["fonts/aa_noto_cjk15.bin", "fonts/zh16.bin"],
             )
+            self.assertEqual(fmxpkg.read_entry_bytes(blob, "fonts/zh16.bin"), zh_raw)
+            self.assertEqual(fmxpkg.read_entry_bytes(blob, "fonts/aa_noto_cjk15.bin"), aa_raw)
+            self.assertEqual(fmxpkg.main(["--verify", str(out_pkg)]), 0)
 
-    def test_extracts_synthetic_aa_font_header_and_directory_pack(self) -> None:
+    def test_extracts_synthetic_zh16_and_7field_aa_headers(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             td_path = Path(td)
+            zh_hdr = td_path / "font_zh16.h"
+            zh_hdr.write_text(
+                "static const ZhGlyph16 F[1] = {\n"
+                "    {0x00B7U, {0,0,0,0,0,0,0,0x0180U,0x0180U,0,0,0,0,0,0,0}},\n"
+                "};\n",
+                encoding="utf-8",
+            )
+            zh_bin = fmxpkg.extract_c_font_header(zh_hdr)
+            self.assertTrue(zh_bin.startswith(fmxpkg.FMXFONT_ZH16_MAGIC))
+            cp0, *rows0 = struct.unpack_from("<I16H", zh_bin, 16)
+            self.assertEqual((cp0, rows0[7]), (0x00B7, 0x0180))
+
             aa_hdr = td_path / "aa_font.h"
             aa_hdr.write_text(
-                "/* Synthetic 4-bit AA font header matching future PR #26 format */\n"
-                "static const AaGlyph AA_GLYPHS[] = {\n"
-                "    {0x4E2DU, 16, 16, 16, 0, 0},\n"
-                "    {0x0041U, 8, 16, 8, 0, 4},\n"
+                "#define FERMIX_AA_FONT_SIZE 15\n"
+                "#define FERMIX_AA_FONT_HEIGHT 18\n"
+                "#define FERMIX_AA_FONT_BASELINE 14\n"
+                "static const AaGlyph FERMIX_AA_GLYPHS[2] = {\n"
+                "    {0x4E2DU, 2U, 14U, 14U, 1, 2, 15U},\n"
+                "    {0x0041U, 0U, 8U, 12U, 0, 2, 9U},\n"
                 "};\n"
-                "static const uint8_t AA_BITMAPS[] = { 0x0F, 0xF0, 0xAA, 0x55, 0x12, 0x34 };\n",
+                "static const uint8_t FERMIX_AA_PIXELS[6] = "
+                "{ 0x0FU, 0xF0U, 0xAAU, 0x55U, 0x12U, 0x34U };\n",
                 encoding="utf-8",
             )
             aa_bin = fmxpkg.extract_c_font_header(aa_hdr)
             self.assertTrue(aa_bin.startswith(fmxpkg.FMXFONT_AA_MAGIC))
-            _, count, blob_len = struct.unpack_from("<8sII", aa_bin, 0)
-            self.assertEqual((count, blob_len), (2, 6))
-            # Sorted by codepoint: 0x0041 comes before 0x4E2D
-            cp_first = struct.unpack_from("<I", aa_bin, 16)[0]
-            cp_second = struct.unpack_from("<I", aa_bin, 32)[0]
+            _, count, blob_len, fsz, flh, fbl, _ = fmxpkg.FMXFONT_AA_HEADER_STRUCT.unpack_from(
+                aa_bin, 0
+            )
+            self.assertEqual((count, blob_len, fsz, flh, fbl), (2, 6, 15, 18, 14))
+            cp_first = struct.unpack_from("<I", aa_bin, 24)[0]
+            cp_second = struct.unpack_from("<I", aa_bin, 40)[0]
             self.assertEqual((cp_first, cp_second), (0x0041, 0x4E2D))
 
-            # Directory packing test
-            asset_dir = td_path / "assets"
-            (asset_dir / "encodings").mkdir(parents=True)
-            (asset_dir / "encodings" / "utf8.tbl").write_bytes(b"UTF8TBL")
-            out_pkg = td_path / "bundle.fmxpkg"
-            rc = fmxpkg.main(
-                [
-                    "--input",
-                    str(asset_dir),
-                    "--extract-c-font",
-                    f"fonts/aa.bin={aa_hdr}",
-                    "--output",
-                    str(out_pkg),
-                ]
+    def test_p3_boot_asset_governance_gate(self) -> None:
+        # Real repo has no boot/ font headers and passes cleanly
+        self.assertFalse((ROOT / "boot" / "uefi_x86_64" / "font_zh16.h").exists())
+        self.assertFalse((ROOT / "boot" / "uefi_x86_64" / "aa_font.h").exists())
+        self.assertEqual(gov.check_boot_asset_governance(ROOT), [])
+
+        with tempfile.TemporaryDirectory() as td:
+            fake = Path(td)
+            boot_sub = fake / "boot" / "uefi_x86_64"
+            boot_sub.mkdir(parents=True)
+
+            # 1. Tiny emergency ASCII table (<= 2 KiB) is permitted
+            (boot_sub / "ok.c").write_text(
+                "static const uint8_t FERMIX_EMERGENCY_ASCII_FONT[95][8] = { "
+                + ", ".join("0x00" for _ in range(760))
+                + " };\n",
+                encoding="utf-8",
             )
-            self.assertEqual(rc, 0)
-            entries = fmxpkg.verify_package_bytes(out_pkg.read_bytes())
-            self.assertEqual([e.path for e in entries], ["encodings/utf8.tbl", "fonts/aa.bin"])
+            self.assertEqual(gov.check_boot_asset_governance(fake), [])
+
+            # 2. > 8 KiB header under boot/ is rejected
+            (boot_sub / "oversized.h").write_text("/* " + ("a" * 8200) + " */\n", encoding="utf-8")
+            errs_hdr = gov.check_boot_asset_governance(fake)
+            self.assertTrue(any("8192-byte" in e for e in errs_hdr), errs_hdr)
+            (boot_sub / "oversized.h").unlink()
+
+            # 3. Large (> 4 KiB) static byte array embedded in boot/*.c is rejected
+            (boot_sub / "sneaky.c").write_text(
+                "static const uint8_t SNEAKY_TABLE[5000] = { "
+                + ", ".join("0x55" for _ in range(5000))
+                + " };\n",
+                encoding="utf-8",
+            )
+            errs_arr = gov.check_boot_asset_governance(fake)
+            self.assertTrue(any("SNEAKY_TABLE" in e for e in errs_arr), errs_arr)
 
 
 if __name__ == "__main__":

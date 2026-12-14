@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import struct
 import sys
 import tempfile
 import unittest
@@ -185,8 +186,9 @@ class FermixOsHarnessTests(unittest.TestCase):
         for rel in (
             "boot/uefi_x86_64/uefi_trap.h",
             "boot/uefi_x86_64/uefi_types.h",
-            "boot/uefi_x86_64/aa_font.h",
-            "boot/uefi_x86_64/font_zh16.h",
+            "boot/uefi_x86_64/uefi_fs.h",
+            "assets/fonts/aa_noto_cjk15.bin",
+            "assets/fonts/zh16.bin",
             "boot/uefi_x86_64/uefi_ap_tramp.S",
             "boot/uefi_x86_64/xhci.h",
             "boot/uefi_x86_64/xhci.c",
@@ -201,12 +203,11 @@ class FermixOsHarnessTests(unittest.TestCase):
             any("WM_COMP ok" in m for m in uefi_build.EXPECTED_UEFI_SERIAL_MARKERS)
         )
 
-        # Verify aa_font.h is sorted and covers 100% of CJK strings in efi_boot.c
-        font_text = (ROOT / "boot" / "uefi_x86_64" / "aa_font.h").read_text(encoding="utf-8")
-        codepoints = [
-            int(m, 16)
-            for m in re.findall(r"^\s+\{0x([0-9A-F]+)U,\s*\d+U,", font_text, flags=re.MULTILINE)
-        ]
+        # Verify canonical assets/fonts/aa_noto_cjk15.bin is sorted and covers 100% of CJK UI
+        aa_raw = (ROOT / "assets" / "fonts" / "aa_noto_cjk15.bin").read_bytes()
+        self.assertTrue(aa_raw.startswith(b"FMXAAFT\x00"))
+        aa_count = struct.unpack_from("<I", aa_raw, 8)[0]
+        codepoints = [struct.unpack_from("<I", aa_raw, 24 + i * 16)[0] for i in range(aa_count)]
         self.assertGreaterEqual(len(codepoints), 200)
         self.assertEqual(codepoints, sorted(set(codepoints)))
         defined_set = set(codepoints)

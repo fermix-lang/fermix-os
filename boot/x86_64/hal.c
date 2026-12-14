@@ -122,6 +122,17 @@ typedef struct __attribute__((packed)) {
     uint32_t type;
 } MultibootMmapEntry;
 
+typedef struct __attribute__((packed)) {
+    uint32_t mod_start;
+    uint32_t mod_end;
+    uint32_t string;
+    uint32_t reserved;
+} MultibootModule;
+
+static uint64_t g_mb_assets_phys = 0;
+static uint64_t g_mb_assets_size = 0;
+static VfsAssetsMount g_assets_mnt;
+
 enum {
     K5_MAX_THREADS = 8,
     K5_NUM_WORKERS = 3,
@@ -672,6 +683,25 @@ static void init_k2_pmm_from_multiboot(uint32_t mb_magic, uint32_t mb_info_addr)
     fermix_pmm_reserve_region(&g_pmm, kstart, kend - kstart);
     fermix_pmm_reserve_region(&g_pmm, (int64_t)mb_info_addr, (int64_t)sizeof(MultibootInfo));
     fermix_pmm_reserve_region(&g_pmm, (int64_t)mbi->mmap_addr, (int64_t)mbi->mmap_length);
+
+    /* Issue #27 P2: reserve Multiboot module table and payload slices before PMM allocations. */
+    g_mb_assets_phys = 0;
+    g_mb_assets_size = 0;
+    if ((mbi->flags & (1U << 3)) != 0U && mbi->mods_count > 0U && mbi->mods_addr != 0U) {
+        uint64_t mod_table_bytes = (uint64_t)mbi->mods_count * (uint64_t)sizeof(MultibootModule);
+        fermix_pmm_reserve_region(&g_pmm, (int64_t)mbi->mods_addr, (int64_t)mod_table_bytes);
+        const MultibootModule *mods = (const MultibootModule *)(uintptr_t)mbi->mods_addr;
+        for (uint32_t i = 0; i < mbi->mods_count; i++) {
+            if (mods[i].mod_end > mods[i].mod_start) {
+                uint64_t msz = (uint64_t)(mods[i].mod_end - mods[i].mod_start);
+                fermix_pmm_reserve_region(&g_pmm, (int64_t)mods[i].mod_start, (int64_t)msz);
+                if (g_mb_assets_size == 0ULL) {
+                    g_mb_assets_phys = (uint64_t)mods[i].mod_start;
+                    g_mb_assets_size = msz;
+                }
+            }
+        }
+    }
 
     int64_t rc = fermix_pmm_self_test(&g_pmm, kend);
     if (rc != 0) {
@@ -3030,6 +3060,91 @@ static void init_and_verify_k13_virtio_net(void) {
     fermix_os_serial_write(" PASS\n");
 }
 
+static uint32_t hal_read_le32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+           ((uint32_t)p[3] << 24);
+}
+
+static void init_and_verify_p2_fmxpkg_assets(void) {
+    fermix_vfs_assets_init(&g_assets_mnt);
+    if (g_mb_assets_phys == 0ULL || g_mb_assets_size < 32ULL) {
+        fermix_os_panic("P2 FMXPKG Multiboot module missing");
+    }
+
+    const uint8_t *pkg_ptr = (const uint8_t *)(uintptr_t)g_mb_assets_phys;
+    size_t pkg_len = (size_t)g_mb_assets_size;
+
+    FmxPkgHeader hdr = fmxpkg_validate_header(pkg_ptr, pkg_len);
+    if (hdr.err != FmxPkgError_Ok) {
+        fermix_os_serial_write("[fermix-os] P2 FMXPKG validate failed err=");
+        serial_write_i64((int64_t)hdr.err);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("P2 FMXPKG header/CRC32 validation failed");
+    }
+
+    const uint32_t ASSETS_DIR_ID = 3U;
+    const uint32_t RIGHT_READ = 1U;
+    const uint32_t RIGHT_WRITE = 2U;
+    if (fermix_vfs_assets_mount(&g_assets_mnt, ASSETS_DIR_ID, g_mb_assets_phys, hdr.total_size,
+                                hdr.entry_count, hdr.crc32, pkg_ptr, pkg_len) != 0) {
+        fermix_os_panic("P2 VFS @assets mount failed");
+    }
+
+    static const uint8_t k_path_aa[] = "fonts/aa_noto_cjk15.bin";
+    static const uint8_t k_path_zh[] = "fonts/zh16.bin";
+    static const uint8_t k_path_bad[] = "../escape.bin";
+
+    int64_t ro_deny = fermix_vfs_assets_authorize(
+        &g_assets_mnt, ASSETS_DIR_ID, RIGHT_READ | RIGHT_WRITE, RIGHT_WRITE,
+        k_path_aa, sizeof(k_path_aa) - 1U);
+    int64_t esc_deny = fermix_vfs_assets_authorize(
+        &g_assets_mnt, ASSETS_DIR_ID, RIGHT_READ, RIGHT_READ,
+        k_path_bad, sizeof(k_path_bad) - 1U);
+    int64_t aa_auth = fermix_vfs_assets_authorize(
+        &g_assets_mnt, ASSETS_DIR_ID, RIGHT_READ, RIGHT_READ,
+        k_path_aa, sizeof(k_path_aa) - 1U);
+    int64_t zh_auth = fermix_vfs_assets_authorize(
+        &g_assets_mnt, ASSETS_DIR_ID, RIGHT_READ, RIGHT_READ,
+        k_path_zh, sizeof(k_path_zh) - 1U);
+    if (ro_deny >= 0 || esc_deny >= 0 || aa_auth != 0 || zh_auth != 0) {
+        fermix_os_panic("P2 VFS @assets capability/confinement check failed");
+    }
+
+    VfsTextBuf list_out;
+    int64_t listed = fermix_vfs_assets_list_dir(
+        &g_assets_mnt, ASSETS_DIR_ID, RIGHT_READ, pkg_ptr, pkg_len, &list_out);
+    if (listed != (int64_t)hdr.entry_count || list_out.len <= 0) {
+        fermix_os_panic("P2 VFS @assets list_dir failed");
+    }
+
+    FmxPkgSliceBounds aa_b =
+        fmxpkg_read_slice_bounds(pkg_ptr, pkg_len, k_path_aa, sizeof(k_path_aa) - 1U);
+    FmxPkgSliceBounds zh_b =
+        fmxpkg_read_slice_bounds(pkg_ptr, pkg_len, k_path_zh, sizeof(k_path_zh) - 1U);
+    if (aa_b.err != FmxPkgError_Ok || aa_b.valid != 1 || aa_b.len < 24U ||
+        zh_b.err != FmxPkgError_Ok || zh_b.valid != 1 || zh_b.len < 16U) {
+        fermix_os_panic("P2 FMXPKG font slice lookup failed");
+    }
+
+    const uint8_t *aa_ptr = pkg_ptr + aa_b.offset;
+    const uint8_t *zh_ptr = pkg_ptr + zh_b.offset;
+    uint32_t aa_glyphs = hal_read_le32(aa_ptr + 8);
+    uint32_t zh_glyphs = hal_read_le32(zh_ptr + 8);
+    if (aa_ptr[0] != 'F' || aa_ptr[1] != 'M' || aa_ptr[2] != 'X' || aa_ptr[3] != 'A' ||
+        zh_ptr[0] != 'F' || zh_ptr[1] != 'M' || zh_ptr[2] != 'X' || zh_ptr[3] != 'Z' ||
+        aa_glyphs < 200U || zh_glyphs < 200U) {
+        fermix_os_panic("P2 FMXPKG font binary magic/count invalid");
+    }
+
+    fermix_os_serial_write("[fermix-os] P2 FMXPKG @assets ok | source=multiboot entries=");
+    serial_write_i64((int64_t)hdr.entry_count);
+    fermix_os_serial_write(" aa_glyphs=");
+    serial_write_i64((int64_t)aa_glyphs);
+    fermix_os_serial_write(" zh16_glyphs=");
+    serial_write_i64((int64_t)zh_glyphs);
+    fermix_os_serial_write(" ro_cap=1 PASS\n");
+}
+
 void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
     serial_init();
     fermix_os_serial_write("[fermix-os] x86_64 long mode active\n");
@@ -3107,6 +3222,9 @@ void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
         fermix_os_panic("D2 TERMINAL self-test failed");
     }
     fermix_os_serial_write("[fermix-os] D2 TERMINAL ok | viewports=2 utf8_bs=1 scrollback=64 cap_cmds=5 no_root=1 PASS\n");
+
+    /* Issue #27 · P2: Unified Multiboot (ptr, len) slice -> fmxpkg.fmx + vfs.fmx `@assets` */
+    init_and_verify_p2_fmxpkg_assets();
 
     /* M0 baseline pure-Fermix entry point verification */
     int64_t total_frames = fermix_os_total_frames();

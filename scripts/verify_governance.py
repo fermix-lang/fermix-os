@@ -69,6 +69,18 @@ STALE_M0_HEADER_RE = re.compile(
     r"(?m)^##\s+(?:Current Milestone\s*·\s*M0\b|当前里程碑\s*·\s*M0\b)"
 )
 
+BOOT_HEADER_MAX_BYTES = 8192
+BOOT_STATIC_ARRAY_MAX_BYTES = 4096
+BOOT_EMERGENCY_FONT_MAX_BYTES = 2048
+_C_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_C_LINE_COMMENT_RE = re.compile(r"//[^\n]*")
+_BOOT_STATIC_ARRAY_DECL_RE = re.compile(
+    r"\bstatic\s+(?:const\s+)?([A-Za-z_][A-Za-z0-9_\s\*]*?)\s+"
+    r"([A-Za-z_][A-Za-z0-9_]*)\s*((?:\[[^\]]*\])+)\s*=\s*\{"
+)
+_C_NUM_LITERAL_RE = re.compile(r"\b0[xX][0-9A-Fa-f]+[UuLl]*\b|\b\d+[UuLl]*\b")
+_C_DIM_INT_RE = re.compile(r"\[\s*(\d+)[Uu]?\s*\]")
+
 
 def check_required_and_forbidden_files(root: Path = ROOT) -> list[str]:
     errors: list[str] = []
@@ -105,6 +117,92 @@ def check_kernel_fmx_hygiene(root: Path = ROOT) -> list[str]:
             for label, pattern in FORBIDDEN_KERNEL_PATTERNS:
                 if pattern.search(line):
                     errors.append(f"{rel}:{lineno}: safe kernel source must not contain `{label}`")
+    return errors
+
+
+def _c_elem_size(type_str: str) -> int:
+    norm = " ".join(type_str.split())
+    if any(tok in norm for tok in ("uint64_t", "int64_t", "uintptr_t", "size_t")):
+        return 8
+    if any(tok in norm for tok in ("uint32_t", "int32_t")):
+        return 4
+    if any(tok in norm for tok in ("uint16_t", "int16_t", "CHAR16")):
+        return 2
+    if any(tok in norm for tok in ("uint8_t", "int8_t", "char")):
+        return 1
+    return 2
+
+
+def _extract_brace_body(text: str, open_brace_idx: int) -> str:
+    depth = 0
+    for idx in range(open_brace_idx, len(text)):
+        ch = text[idx]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_brace_idx + 1 : idx]
+    return text[open_brace_idx + 1 :]
+
+
+def check_boot_asset_governance(root: Path = ROOT) -> list[str]:
+    """P3 CI gate: reject >8 KiB headers and embedded font/bitmap static arrays in boot/."""
+    errors: list[str] = []
+    boot_dir = root / "boot"
+    if not boot_dir.is_dir():
+        return ["Missing boot/ directory."]
+
+    for hdr in sorted(boot_dir.rglob("*.h")):
+        rel = hdr.relative_to(root).as_posix()
+        size = hdr.stat().st_size
+        if "font" in hdr.name.lower():
+            errors.append(
+                f"{rel}: font headers are forbidden under boot/ (pack into external FMXPKG assets/)"
+            )
+        if size > BOOT_HEADER_MAX_BYTES:
+            errors.append(
+                f"{rel}: header size {size} bytes exceeds {BOOT_HEADER_MAX_BYTES}-byte (8 KiB) "
+                "boot/ governance limit"
+            )
+
+    for src in sorted(p for p in boot_dir.rglob("*") if p.is_file() and p.suffix in (".c", ".h")):
+        rel = src.relative_to(root).as_posix()
+        raw = src.read_text(encoding="utf-8")
+        cleaned = _C_LINE_COMMENT_RE.sub(" ", _C_BLOCK_COMMENT_RE.sub(" ", raw))
+        for match in _BOOT_STATIC_ARRAY_DECL_RE.finditer(cleaned):
+            type_str = match.group(1).strip()
+            name = match.group(2)
+            dims_str = match.group(3)
+            open_idx = match.end() - 1
+            body = _extract_brace_body(cleaned, open_idx)
+
+            elem_sz = _c_elem_size(type_str)
+            num_count = len(_C_NUM_LITERAL_RE.findall(body))
+            est_bytes = num_count * elem_sz
+
+            dims = [int(d) for d in _C_DIM_INT_RE.findall(dims_str)]
+            dim_bytes = 0
+            if dims:
+                prod = 1
+                for d in dims:
+                    prod *= d
+                dim_bytes = prod * elem_sz
+
+            total_bytes = max(est_bytes, dim_bytes)
+            is_emergency_ascii = "emergency" in name.lower() and "ascii" in name.lower()
+            limit = (
+                BOOT_EMERGENCY_FONT_MAX_BYTES
+                if is_emergency_ascii
+                else BOOT_STATIC_ARRAY_MAX_BYTES
+            )
+            if total_bytes > limit:
+                errors.append(
+                    f"{rel}: static array `{name}` (~{total_bytes} bytes) exceeds "
+                    f"{limit}-byte boot/ static-data governance limit "
+                    "(move fonts/tables into assets/ and load via FMXPKG)"
+                )
+
     return errors
 
 
@@ -154,7 +252,6 @@ def check_actions_sha_pinning(root: Path = ROOT) -> list[str]:
                         f"require >= v{min_major} (Node.js 24+)"
                     )
     return errors
-
 
 
 def check_doc_ssot_invariants(root: Path = ROOT) -> list[str]:
@@ -255,6 +352,7 @@ def main() -> int:
     all_errors.extend(check_required_and_forbidden_files())
     all_errors.extend(check_toolchain_contract())
     all_errors.extend(check_kernel_fmx_hygiene())
+    all_errors.extend(check_boot_asset_governance())
     all_errors.extend(check_actions_sha_pinning())
     all_errors.extend(check_doc_ssot_invariants())
     if "--check-pr" in sys.argv[1:]:
@@ -274,7 +372,7 @@ def main() -> int:
 
     print(
         "Governance check PASSED: dual licenses, bilingual docs, pinned TOOLCHAIN.toml, "
-        "pure-Fermix kernel hygiene, and SHA-pinned Actions."
+        "pure-Fermix kernel hygiene, boot/ asset governance, and SHA-pinned Actions."
     )
     return 0
 

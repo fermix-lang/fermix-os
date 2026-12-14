@@ -233,6 +233,80 @@ class FermixOsHarnessTests(unittest.TestCase):
             self.assertTrue(png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
 
 
+    def test_k13_virtio_net_peer_arp_and_dns_reply(self) -> None:
+        self.assertIn("virtio_net", qemu_build.KERNEL_MODULES)
+        self.assertIn("net_dns", qemu_build.KERNEL_MODULES)
+
+        # 1. Craft an ARP Request from guest 10.0.2.15 asking for 10.0.2.2
+        arp_req = (
+            b"\xff\xff\xff\xff\xff\xff"
+            + qemu_build.K13_GUEST_MAC
+            + b"\x08\x06"
+            + b"\x00\x01\x08\x00\x06\x04\x00\x01"
+            + qemu_build.K13_GUEST_MAC
+            + qemu_build.K13_GUEST_IP
+            + b"\x00" * 6
+            + qemu_build.K13_GW_IP
+        ).ljust(60, b"\x00")
+        res = qemu_build.build_k13_peer_reply(arp_req)
+        self.assertIsNotNone(res)
+        assert res is not None
+        kind, arp_reply = res
+        self.assertEqual(kind, "arp")
+        self.assertEqual(len(arp_reply), 60)
+        self.assertEqual(arp_reply[0:6], qemu_build.K13_GUEST_MAC)
+        self.assertEqual(arp_reply[6:12], qemu_build.K13_GW_MAC)
+        self.assertEqual(arp_reply[20:22], b"\x00\x02")
+
+        # 2. Craft an IPv4 + UDP + DNS query for fermix.os and verify RFC 791/768 reply
+        import struct
+
+        dns_q = (
+            struct.pack("!HHHHHH", 0x464D, 0x0100, 1, 0, 0, 0)
+            + b"\x06fermix\x02os\x00"
+            + struct.pack("!HH", 1, 1)
+        )
+        udp_len = 8 + len(dns_q)
+        udp0 = struct.pack("!HHHH", 53000, 53, udp_len, 0) + dns_q
+        udp_csum = qemu_build._udp_checksum(qemu_build.K13_GUEST_IP, qemu_build.K13_GW_IP, udp0)
+        udp_seg = struct.pack("!HHHH", 53000, 53, udp_len, udp_csum) + dns_q
+        ip0 = struct.pack(
+            "!BBHHHBBH4s4s",
+            0x45,
+            0,
+            20 + len(udp_seg),
+            0x464D,
+            0x4000,
+            64,
+            17,
+            0,
+            qemu_build.K13_GUEST_IP,
+            qemu_build.K13_GW_IP,
+        )
+        ip_csum = qemu_build._ones_comp_checksum(ip0)
+        ip_hdr = struct.pack(
+            "!BBHHHBBH4s4s",
+            0x45,
+            0,
+            20 + len(udp_seg),
+            0x464D,
+            0x4000,
+            64,
+            17,
+            ip_csum,
+            qemu_build.K13_GUEST_IP,
+            qemu_build.K13_GW_IP,
+        )
+        eth_udp = qemu_build.K13_GW_MAC + qemu_build.K13_GUEST_MAC + b"\x08\x00" + ip_hdr + udp_seg
+        res2 = qemu_build.build_k13_peer_reply(eth_udp)
+        self.assertIsNotNone(res2)
+        assert res2 is not None
+        kind2, dns_reply = res2
+        self.assertEqual(kind2, "dns")
+        # Verify IPv4 header checksum == 0 and A-record tail ends with 10.0.2.42
+        self.assertEqual(qemu_build._ones_comp_checksum(dns_reply[14:34]), 0)
+        self.assertTrue(dns_reply.endswith(qemu_build.K13_RESOLVED_IP))
+
     def test_governance_rejects_node20_actions(self) -> None:
         v4_sha = "ea165f8d65b6e75b540449e92b4886f43607fa02"
         v7_sha = "cf430e030ddbb5b0abf93d22962f4752f3646cd9"

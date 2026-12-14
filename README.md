@@ -18,7 +18,7 @@ Following the classic GNU architectural split, `fermix-lang` separates the compi
 | **OS Kernel (This Repo)** | **`fermix-lang/fermix-os`** | OS Kernel | Bare-metal `x86_64` kernel booted & regression-tested under QEMU |
 | **Formal Proofs** | [`fermix-lang/fermix-formal`](https://github.com/fermix-lang/fermix-formal) | Metatheory | Lean 4 memory-safety & MVS soundness proofs |
 
-## Current Milestone · M1–M3 (K1–K9) & Pure Capability / IsolationDomain Complete
+## Current Milestone · M1–M4 (K1–K13) Complete & UEFI Live ISO
 
 - **Zero-Rust toolchain integration**: Bootstraps the Stage-1 `fermix1` compiler directly from the auditable ISO C23 seed pinned by a 40-char (SHA-1) or 64-char (SHA-256) commit SHA in [`TOOLCHAIN.toml`](TOOLCHAIN.toml).
 - **Real `x86_64` long-mode boot & IDT (`M0` / `K1`)**: Minimal Multiboot1 trampoline (`boot/x86_64/multiboot.S`, `isr.S`, `hal.c`, `linker.ld`) enters 64-bit Long Mode, sets up GDT/TSS + IDT exception handlers (`#DE`/`#UD`/`#DF`/`#GP`/`#PF`), initializes COM1 serial (`0x3F8`), and hands control to pure-Fermix kernel subsystems.
@@ -44,6 +44,8 @@ Following the classic GNU architectural split, `fermix-lang` separates the compi
 | [`kernel/src/vfs.fmx`](kernel/src/vfs.fmx) | M4 · K11 | Capability-only VFS (`open_at(dir_cap, rel_path)` with zero global `/`) and persistent block filesystem (`FMXFS001`) over VirtIO-blk (`VIRTIO_BLK_T_IN`/`OUT`) enforcing `DirCap` confinement and monotonic rights |
 | [`kernel/src/shell.fmx`](kernel/src/shell.fmx) | M4 · K11 | Capability-orchestrator serial Shell (named capability table, zero global `cwd`/`sudo`, `ls`/`cat`/`write`/`caps`/`upgrade`, `:ro` attenuation, and one-shot driver hot-upgrade consumption) |
 | [`kernel/src/smp.fmx`](kernel/src/smp.fmx) | M4 · K12 | Pure-Fermix SMP state (`SmpState`), per-CPU LAPIC/APIC-timer accounting, cross-core scheduled task dispatch/completion, and cross-core O(1) `CapTable` generational revocation verification (`-smp 2`) |
+| [`kernel/src/virtio_net.fmx`](kernel/src/virtio_net.fmx) | M4 · K13 | Pure-Fermix VirtIO 1.0 modern network driver (`virtio-net-pci`, `1af4:1041`, `@bitfield`, typed `@mmio`, bounded RX/TX virtqueues) + minimal Ethernet / ARP / IPv4 / UDP stack with RFC 791/768 checksums |
+| [`kernel/src/net_dns.fmx`](kernel/src/net_dns.fmx) | M4 · K13 | Zero-alloc RFC 1035 DNS packet parser integrated from `fermix-wheels` (`fmx_dns`, `@bf_get`, `loop(max = 128)`, `@checked_add`, `@no_recursion`) resolving A-records over live VirtIO-net UDP frames |
 | [`kernel/src/hybrid_sched.fmx`](kernel/src/hybrid_sched.fmx) | UEFI Live | Pure-Fermix 4P + 4LPE hybrid cluster scheduler (`CORE_TYPE_P`/`CORE_TYPE_LPE`/`CORE_TYPE_SYM`, separated P-cluster UI vs LPE-cluster background runqueues, symmetric QEMU fallback, deterministic `fermix_hybrid_sched_stress`) |
 | [`kernel/src/hid.fmx`](kernel/src/hid.fmx) | UEFI Live | Pure-Fermix USB HID Boot-Protocol mouse (3/4/5-byte) & keyboard (8-byte) decoder, cursor clamping, and clickable UI button hit-testing |
 | [`kernel/src/fb.fmx`](kernel/src/fb.fmx) | UEFI Live | Pure-Fermix UEFI GOP dirty-rect compositor primitives (`FbDirtyRect`, `FbSurfaceDesc` for Mini-Xfce `#20`), minimal 30px top status bar + fullscreen high-contrast UTF-8 terminal layout (paired with PAT/WC RAM backbuffer, 64-bit `rep movsq` flush, and 16x16 CJK bitmap font subset) |

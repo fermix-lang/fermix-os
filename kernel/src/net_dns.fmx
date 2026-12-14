@@ -1,0 +1,330 @@
+module fermix_os_net_dns;
+
+// Fermix OS (K13) — Pure-Fermix Zero-Alloc RFC 1035 DNS Packet Parser
+// integrated from `fermix-lang/fermix-wheels` (`wheels/fmx_dns/fmx_dns.fmx`).
+// Zero raw(FFI), zero extern "C", zero libc, zero heap allocation.
+// - @bf_get.[u16] / @bf_get.[u8] bitfield extraction for header flags & compression tags
+// - loop(max = 128) provably terminating QNAME + compression-pointer decoding
+// - @checked_add.[u32] zero-overflow bounds checking + @no_recursion static stack budget
+
+pub enum DnsError {
+    Ok,
+    TruncatedHeader,
+    TruncatedName,
+    LabelTooLong,
+    CompressionLoop,
+    InvalidPointer,
+    NameTooLong,
+    TruncatedQuestion,
+    TruncatedRr,
+}
+
+pub frozen struct DnsHeader {
+    id: u16,
+    flags: u16,
+    qr: u8,
+    opcode: u8,
+    rcode: u8,
+    qdcount: u16,
+    ancount: u16,
+    nscount: u16,
+    arcount: u16,
+    err: DnsError,
+}
+
+pub frozen struct DnsNameResult {
+    next_offset: u32,
+    wire_len: u32,
+    label_count: u16,
+    jumps: u8,
+    err: DnsError,
+}
+
+pub frozen struct DnsQuestion {
+    qtype: u16,
+    qclass: u16,
+    next_offset: u32,
+    err: DnsError,
+}
+
+pub frozen struct DnsRrView {
+    rtype: u16,
+    rclass: u16,
+    ttl: u32,
+    rdata_offset: u32,
+    rdata_len: u16,
+    next_offset: u32,
+    err: DnsError,
+}
+
+@no_recursion
+fn read_be16(pkt: [u8], pos: u32) -> u16
+where requires(pos + 2 <= pkt.len)
+{
+    let hi: u16 = (pkt[pos] as u16) << 8;
+    let lo: u16 = pkt[pos + 1] as u16;
+    return hi | lo;
+}
+
+@no_recursion
+fn read_be32(pkt: [u8], pos: u32) -> u32
+where requires(pos + 4 <= pkt.len)
+{
+    let b0: u32 = (pkt[pos] as u32) << 24;
+    let b1: u32 = (pkt[pos + 1] as u32) << 16;
+    let b2: u32 = (pkt[pos + 2] as u32) << 8;
+    let b3: u32 = pkt[pos + 3] as u32;
+    return b0 | b1 | b2 | b3;
+}
+
+@no_recursion
+export "C" fn dns_parse_header(pkt: [u8]) -> DnsHeader {
+    var h: DnsHeader = @zeroed();
+    if pkt.len < 12 {
+        h.err = DnsError.TruncatedHeader;
+        return h;
+    }
+
+    let flags: u16 = read_be16(pkt, 2);
+    h.id = read_be16(pkt, 0);
+    h.flags = flags;
+    h.qr = @bf_get.[u16](flags, 15, 1) as u8;
+    h.opcode = @bf_get.[u16](flags, 11, 4) as u8;
+    h.rcode = @bf_get.[u16](flags, 0, 4) as u8;
+    h.qdcount = read_be16(pkt, 4);
+    h.ancount = read_be16(pkt, 6);
+    h.nscount = read_be16(pkt, 8);
+    h.arcount = read_be16(pkt, 10);
+    h.err = DnsError.Ok;
+    return h;
+}
+
+@no_recursion
+export "C" fn dns_skip_name(pkt: [u8], start_offset: u32) -> DnsNameResult {
+    var res: DnsNameResult = @zeroed();
+    let total_len: u32 = pkt.len as u32;
+    if start_offset >= total_len {
+        res.err = DnsError.TruncatedName;
+        return res;
+    }
+
+    var pos: u32 = start_offset;
+    var jumped: u8 = 0;
+    var jumps: u8 = 0;
+    var next_offset: u32 = start_offset;
+    var wire_len: u32 = 0;
+    var label_count: u16 = 0;
+
+    loop(max = 128) {
+        if pos >= total_len {
+            res.err = DnsError.TruncatedName;
+            return res;
+        }
+
+        let len_byte: u8 = pkt[pos];
+        if len_byte == 0 {
+            if jumped == 0 {
+                next_offset = pos + 1;
+            }
+            res.next_offset = next_offset;
+            res.wire_len = wire_len + 1;
+            res.label_count = label_count;
+            res.jumps = jumps;
+            res.err = DnsError.Ok;
+            return res;
+        }
+
+        let tag: u8 = @bf_get.[u8](len_byte, 6, 2);
+        if tag == 3 {
+            var ptr_end: u32 = 0;
+            if !@checked_add.[u32](pos, 2, inout ptr_end) {
+                res.err = DnsError.TruncatedName;
+                return res;
+            }
+            if ptr_end > total_len {
+                res.err = DnsError.TruncatedName;
+                return res;
+            }
+
+            let lo: u8 = pkt[pos + 1];
+            let target: u32 = ((@bf_get.[u8](len_byte, 0, 6) as u32) << 8) | (lo as u32);
+            if target >= total_len {
+                res.err = DnsError.InvalidPointer;
+                return res;
+            }
+            if target == pos {
+                res.err = DnsError.CompressionLoop;
+                return res;
+            }
+
+            if jumped == 0 {
+                next_offset = ptr_end;
+                jumped = 1;
+            }
+
+            jumps = jumps + 1;
+            if jumps > 16 {
+                res.err = DnsError.CompressionLoop;
+                return res;
+            }
+
+            pos = target;
+        } else {
+            if tag != 0 {
+                res.err = DnsError.InvalidPointer;
+                return res;
+            }
+
+            let label_len: u32 = len_byte as u32;
+            if label_len > 63 {
+                res.err = DnsError.LabelTooLong;
+                return res;
+            }
+
+            var label_end: u32 = 0;
+            if !@checked_add.[u32](pos + 1, label_len, inout label_end) {
+                res.err = DnsError.TruncatedName;
+                return res;
+            }
+            if label_end > total_len {
+                res.err = DnsError.TruncatedName;
+                return res;
+            }
+
+            var new_wire: u32 = 0;
+            if !@checked_add.[u32](wire_len, label_len + 1, inout new_wire) {
+                res.err = DnsError.NameTooLong;
+                return res;
+            }
+            if new_wire > 254 {
+                res.err = DnsError.NameTooLong;
+                return res;
+            }
+
+            wire_len = new_wire;
+            label_count = label_count + 1;
+            pos = label_end;
+        }
+    }
+
+    res.err = DnsError.CompressionLoop;
+    return res;
+}
+
+@no_recursion
+export "C" fn dns_parse_question(pkt: [u8], offset: u32) -> DnsQuestion {
+    var q: DnsQuestion = @zeroed();
+    let name: DnsNameResult = dns_skip_name(pkt, offset);
+    match name.err {
+        DnsError.Ok => {},
+        DnsError.TruncatedHeader => { q.err = DnsError.TruncatedHeader; return q; },
+        DnsError.TruncatedName => { q.err = DnsError.TruncatedName; return q; },
+        DnsError.LabelTooLong => { q.err = DnsError.LabelTooLong; return q; },
+        DnsError.CompressionLoop => { q.err = DnsError.CompressionLoop; return q; },
+        DnsError.InvalidPointer => { q.err = DnsError.InvalidPointer; return q; },
+        DnsError.NameTooLong => { q.err = DnsError.NameTooLong; return q; },
+        DnsError.TruncatedQuestion => { q.err = DnsError.TruncatedQuestion; return q; },
+        DnsError.TruncatedRr => { q.err = DnsError.TruncatedRr; return q; },
+    }
+
+    var q_end: u32 = 0;
+    if !@checked_add.[u32](name.next_offset, 4, inout q_end) {
+        q.err = DnsError.TruncatedQuestion;
+        return q;
+    }
+    if q_end > (pkt.len as u32) {
+        q.err = DnsError.TruncatedQuestion;
+        return q;
+    }
+
+    q.qtype = read_be16(pkt, name.next_offset);
+    q.qclass = read_be16(pkt, name.next_offset + 2);
+    q.next_offset = q_end;
+    q.err = DnsError.Ok;
+    return q;
+}
+
+@no_recursion
+export "C" fn dns_parse_rr(pkt: [u8], offset: u32) -> DnsRrView {
+    var rr: DnsRrView = @zeroed();
+    let name: DnsNameResult = dns_skip_name(pkt, offset);
+    match name.err {
+        DnsError.Ok => {},
+        DnsError.TruncatedHeader => { rr.err = DnsError.TruncatedHeader; return rr; },
+        DnsError.TruncatedName => { rr.err = DnsError.TruncatedName; return rr; },
+        DnsError.LabelTooLong => { rr.err = DnsError.LabelTooLong; return rr; },
+        DnsError.CompressionLoop => { rr.err = DnsError.CompressionLoop; return rr; },
+        DnsError.InvalidPointer => { rr.err = DnsError.InvalidPointer; return rr; },
+        DnsError.NameTooLong => { rr.err = DnsError.NameTooLong; return rr; },
+        DnsError.TruncatedQuestion => { rr.err = DnsError.TruncatedQuestion; return rr; },
+        DnsError.TruncatedRr => { rr.err = DnsError.TruncatedRr; return rr; },
+    }
+
+    let total_len: u32 = pkt.len as u32;
+    var fixed_end: u32 = 0;
+    if !@checked_add.[u32](name.next_offset, 10, inout fixed_end) {
+        rr.err = DnsError.TruncatedRr;
+        return rr;
+    }
+    if fixed_end > total_len {
+        rr.err = DnsError.TruncatedRr;
+        return rr;
+    }
+
+    let rtype: u16 = read_be16(pkt, name.next_offset);
+    let rclass: u16 = read_be16(pkt, name.next_offset + 2);
+    let ttl: u32 = read_be32(pkt, name.next_offset + 4);
+    let rdlength: u16 = read_be16(pkt, name.next_offset + 8);
+
+    var rr_end: u32 = 0;
+    if !@checked_add.[u32](fixed_end, rdlength as u32, inout rr_end) {
+        rr.err = DnsError.TruncatedRr;
+        return rr;
+    }
+    if rr_end > total_len {
+        rr.err = DnsError.TruncatedRr;
+        return rr;
+    }
+
+    rr.rtype = rtype;
+    rr.rclass = rclass;
+    rr.ttl = ttl;
+    rr.rdata_offset = fixed_end;
+    rr.rdata_len = rdlength;
+    rr.next_offset = rr_end;
+    rr.err = DnsError.Ok;
+    return rr;
+}
+
+@no_recursion
+export "C" fn fermix_dns_resolve_a_record(pkt: [u8], expected_id: u16, inout out_ip: u32) -> i64 {
+    let hdr: DnsHeader = dns_parse_header(pkt);
+    match hdr.err {
+        DnsError.Ok => {},
+        _ => { return -1; },
+    }
+    if hdr.id != expected_id || hdr.qr != 1 || hdr.rcode != 0 || hdr.qdcount < 1 || hdr.ancount < 1 {
+        return -2;
+    }
+    let q: DnsQuestion = dns_parse_question(pkt, 12);
+    match q.err {
+        DnsError.Ok => {},
+        _ => { return -3; },
+    }
+    if q.qtype != 1 || q.qclass != 1 {
+        return -4;
+    }
+    let rr: DnsRrView = dns_parse_rr(pkt, q.next_offset);
+    match rr.err {
+        DnsError.Ok => {},
+        _ => { return -5; },
+    }
+    if rr.rtype != 1 || rr.rclass != 1 || rr.rdata_len != 4 {
+        return -6;
+    }
+    if rr.rdata_offset + 4 > (pkt.len as u32) {
+        return -7;
+    }
+    out_ip = read_be32(pkt, rr.rdata_offset);
+    return 0;
+}

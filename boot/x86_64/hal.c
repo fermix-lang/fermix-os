@@ -13,6 +13,7 @@
 
 #include "heap.h"
 #include "kmain.h"
+#include "net_dns.h"
 #include "pmm.h"
 #include "proc.h"
 #include "sched.h"
@@ -24,6 +25,7 @@
 #include "smp.h"
 #include "vfs.h"
 #include "virtio.h"
+#include "virtio_net.h"
 #include "vmm.h"
 
 /* Linker-exported page-aligned kernel section symbols. */
@@ -145,6 +147,15 @@ static size_t g_virtio_common_va = 0;
 static size_t g_virtio_notify_va = 0;
 static uint32_t g_virtio_notify_off_mul = 0;
 static bool g_virtio_ready = false;
+
+/* K13 pure-Fermix VirtIO 1.0 modern network device (`1af4:1041`) + DNS state. */
+static uint8_t g_virtio_net_rx_vq[4096] __attribute__((aligned(4096)));
+static uint8_t g_virtio_net_tx_vq[4096] __attribute__((aligned(4096)));
+static uint8_t g_virtio_net_rx_dma[4096] __attribute__((aligned(4096)));
+static uint8_t g_virtio_net_tx_dma[4096] __attribute__((aligned(4096)));
+static VirtioNetState g_virtio_net __attribute__((aligned(64)));
+static NetFrameBuf g_k13_tx_frame __attribute__((aligned(64)));
+static NetFrameBuf g_k13_rx_frame __attribute__((aligned(64)));
 
 /* K11 pure-Fermix VFS + capability-orchestrator Shell state. */
 static VfsState g_vfs __attribute__((aligned(64)));
@@ -2806,6 +2817,216 @@ static void init_and_verify_k12_smp(void) {
     fermix_os_serial_write(" xcore_cap_revoke=1 PASS\n");
 }
 
+static void serial_write_hex8(uint8_t val) {
+    static const char digits[] = "0123456789abcdef";
+    serial_putc(digits[(val >> 4) & 0xFU]);
+    serial_putc(digits[val & 0xFU]);
+}
+
+/* M4 · K13: Pure-Fermix VirtIO 1.0 modern network driver (`virtio_net.fmx`, PCI
+ * 1af4:1041) + minimal Ethernet/ARP/IPv4/UDP stack dogfooding `fermix-wheels`
+ * zero-alloc RFC 1035 DNS parser (`net_dns.fmx`).
+ */
+static void init_and_verify_k13_virtio_net(void) {
+    int64_t self_rc = fermix_virtio_net_self_test();
+    if (self_rc != 0) {
+        fermix_os_serial_write("[fermix-os] K13 VIRTIO-NET self-test failed rc=");
+        serial_write_i64(self_rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("K13 VIRTIO-NET self-test failed");
+    }
+
+    bool found = false;
+    uint8_t ndev = 0;
+    for (uint8_t dev = 0; dev < 32U; dev++) {
+        uint16_t vendor = pci_read16(0U, dev, 0U, 0x00U);
+        uint16_t device = pci_read16(0U, dev, 0U, 0x02U);
+        if (vendor == 0x1AF4U && device == 0x1041U) {
+            found = true;
+            ndev = dev;
+            break;
+        }
+    }
+    if (!found) {
+        fermix_os_panic("K13 VIRTIO-NET modern virtio-net-pci (1af4:1041) not found on PCI bus 0");
+    }
+
+    uint16_t pci_cmd = pci_read16(0U, ndev, 0U, 0x04U);
+    pci_write16(0U, ndev, 0U, 0x04U, (uint16_t)(pci_cmd | 0x0006U));
+
+    uint8_t common_bar = 0xFFU;
+    uint32_t common_off = 0U;
+    uint8_t notify_bar = 0xFFU;
+    uint32_t notify_off = 0U;
+    uint32_t notify_off_mul = 0U;
+    uint8_t device_bar = 0xFFU;
+    uint32_t device_off = 0U;
+
+    uint8_t cap = pci_read8(0U, ndev, 0U, 0x34U);
+    for (uint32_t step = 0; step < 64U && cap >= 0x40U; step++) {
+        uint8_t cap_vndr = pci_read8(0U, ndev, 0U, cap);
+        uint8_t cap_next = pci_read8(0U, ndev, 0U, (uint8_t)(cap + 1U));
+        if (cap_vndr == 0x09U) {
+            uint8_t cfg_type = pci_read8(0U, ndev, 0U, (uint8_t)(cap + 3U));
+            uint8_t bar = pci_read8(0U, ndev, 0U, (uint8_t)(cap + 4U));
+            uint32_t off = pci_read32(0U, ndev, 0U, (uint8_t)(cap + 8U));
+            if (cfg_type == 1U && common_bar == 0xFFU) {
+                common_bar = bar;
+                common_off = off;
+            } else if (cfg_type == 2U && notify_bar == 0xFFU) {
+                notify_bar = bar;
+                notify_off = off;
+                notify_off_mul = pci_read32(0U, ndev, 0U, (uint8_t)(cap + 16U));
+            } else if (cfg_type == 4U && device_bar == 0xFFU) {
+                device_bar = bar;
+                device_off = off;
+            }
+        }
+        cap = cap_next;
+    }
+
+    if (common_bar == 0xFFU || notify_bar == 0xFFU || device_bar == 0xFFU ||
+        common_bar != notify_bar || common_bar != device_bar) {
+        fermix_os_panic("K13 VIRTIO-NET PCI capabilities incomplete or split across BARs");
+    }
+
+    uint64_t bar_pa = pci_read_bar_phys(0U, ndev, 0U, common_bar);
+    if (bar_pa == 0ULL || (bar_pa & 0xFFFULL) != 0ULL) {
+        fermix_os_panic("K13 VIRTIO-NET invalid MMIO BAR physical address");
+    }
+
+    uint32_t max_off = common_off;
+    if (notify_off > max_off) {
+        max_off = notify_off;
+    }
+    if (device_off > max_off) {
+        max_off = device_off;
+    }
+    uint32_t mmio_pages = (max_off / 4096U) + 1U;
+    if (mmio_pages > 8U) {
+        fermix_os_panic("K13 VIRTIO-NET MMIO span exceeds 8-page window");
+    }
+
+    /* Map VirtIO-net PCI MMIO BAR into K3 VMM dynamic window [0x00430000, 0x00438000). */
+    const int64_t net_mmio_va = 0x00430000LL;
+    for (uint32_t p = 0; p < mmio_pages; p++) {
+        int64_t va = net_mmio_va + (int64_t)p * 4096LL;
+        int64_t pa = (int64_t)(bar_pa + (uint64_t)p * 4096ULL);
+        if (fermix_vmm_map_4k(&g_vmm, va, pa, 3) != 0) {
+            fermix_os_panic("K13 VIRTIO-NET VMM MMIO map failed");
+        }
+        invlpg_addr((uint64_t)va);
+    }
+
+    memset(g_virtio_net_rx_vq, 0, sizeof(g_virtio_net_rx_vq));
+    memset(g_virtio_net_tx_vq, 0, sizeof(g_virtio_net_tx_vq));
+    memset(g_virtio_net_rx_dma, 0, sizeof(g_virtio_net_rx_dma));
+    memset(g_virtio_net_tx_dma, 0, sizeof(g_virtio_net_tx_dma));
+    memset(&g_virtio_net, 0, sizeof(g_virtio_net));
+
+    const uint32_t local_ip = 0x0A00020FU; /* 10.0.2.15 */
+    const uint32_t gw_ip = 0x0A000202U;    /* 10.0.2.2 */
+    int64_t init_rc = fermix_virtio_net_init(
+        &g_virtio_net,
+        (size_t)(net_mmio_va + (int64_t)common_off),
+        (size_t)(net_mmio_va + (int64_t)notify_off),
+        notify_off_mul,
+        (size_t)(net_mmio_va + (int64_t)device_off),
+        (size_t)(uintptr_t)g_virtio_net_rx_vq,
+        (size_t)(uintptr_t)g_virtio_net_tx_vq,
+        (size_t)(uintptr_t)g_virtio_net_rx_dma,
+        (size_t)(uintptr_t)g_virtio_net_tx_dma,
+        local_ip,
+        gw_ip
+    );
+    if (init_rc != 0) {
+        fermix_os_serial_write("[fermix-os] K13 VIRTIO-NET init failed rc=");
+        serial_write_i64(init_rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("K13 VIRTIO-NET init failed");
+    }
+
+    /* 1. ARP Request -> Wait for real ARP Reply over VirtIO-net RX ring. */
+    memset(&g_k13_tx_frame, 0, sizeof(g_k13_tx_frame));
+    memset(&g_k13_rx_frame, 0, sizeof(g_k13_rx_frame));
+    if (fermix_net_build_arp_request(&g_virtio_net, &g_k13_tx_frame, gw_ip) != 60) {
+        fermix_os_panic("K13 ARP request build failed");
+    }
+    int64_t arp_tx_rc = fermix_virtio_net_tx(&g_virtio_net, &g_k13_tx_frame);
+    if (arp_tx_rc != 0) {
+        fermix_os_panic("K13 ARP request TX failed");
+    }
+    bool got_arp = false;
+    for (uint32_t tries = 0; tries < 8U; tries++) {
+        int64_t rx_len = fermix_virtio_net_rx_poll(&g_virtio_net, &g_k13_rx_frame);
+        if (rx_len > 0 && fermix_net_handle_arp_reply(&g_virtio_net, &g_k13_rx_frame) == 0) {
+            got_arp = true;
+            break;
+        }
+    }
+    if (!got_arp || g_virtio_net.arp_resolved != 1U) {
+        fermix_os_panic("K13 ARP reply RX/parse failed");
+    }
+
+    /* 2. Ethernet + IPv4 + UDP + RFC 1035 DNS Query ("fermix.os") -> RX & parse via net_dns.fmx. */
+    const uint16_t dns_txid = 0x464DU;
+    const uint16_t src_port = 53000U;
+    memset(&g_k13_tx_frame, 0, sizeof(g_k13_tx_frame));
+    if (fermix_net_build_udp_dns_query(&g_virtio_net, &g_k13_tx_frame, dns_txid, src_port, 53U) != 69) {
+        fermix_os_panic("K13 UDP/DNS query build failed");
+    }
+    if (fermix_virtio_net_tx(&g_virtio_net, &g_k13_tx_frame) != 0) {
+        fermix_os_panic("K13 UDP/DNS query TX failed");
+    }
+
+    uint32_t pay_off = 0U;
+    uint32_t pay_len = 0U;
+    bool got_udp = false;
+    for (uint32_t tries = 0; tries < 8U; tries++) {
+        memset(&g_k13_rx_frame, 0, sizeof(g_k13_rx_frame));
+        int64_t rx_len = fermix_virtio_net_rx_poll(&g_virtio_net, &g_k13_rx_frame);
+        if (rx_len > 0 &&
+            fermix_net_extract_udp_payload(&g_k13_rx_frame, src_port, &pay_off, &pay_len) == 0) {
+            got_udp = true;
+            break;
+        }
+    }
+    if (!got_udp || pay_len < 12U || (size_t)pay_off + (size_t)pay_len > sizeof(g_k13_rx_frame.data)) {
+        fermix_os_panic("K13 UDP/DNS reply RX/checksum verification failed");
+    }
+
+    uint32_t resolved_ip = 0U;
+    int64_t dns_rc = fermix_dns_resolve_a_record(
+        g_k13_rx_frame.data + pay_off,
+        (size_t)pay_len,
+        dns_txid,
+        &resolved_ip
+    );
+    if (dns_rc != 0 || resolved_ip != 0x0A00022AU) {
+        fermix_os_serial_write("[fermix-os] K13 DNS parse failed rc=");
+        serial_write_i64(dns_rc);
+        fermix_os_serial_write(" ip=");
+        serial_write_hex64((uint64_t)resolved_ip);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("K13 RFC 1035 DNS resolution verification failed");
+    }
+
+    fermix_os_serial_write("[fermix-os] K13 VIRTIO-NET ok | pci=1af4:1041 mac=");
+    for (size_t m = 0; m < 6U; m++) {
+        if (m > 0U) {
+            serial_putc(':');
+        }
+        serial_write_hex8(g_virtio_net.mac[m]);
+    }
+    fermix_os_serial_write(" arp=1 udp_csum=1 dns_a=");
+    serial_write_hex64((uint64_t)resolved_ip);
+    fermix_os_serial_write(" tx=");
+    serial_write_i64((int64_t)g_virtio_net.tx_packets);
+    fermix_os_serial_write(" rx=");
+    serial_write_i64((int64_t)g_virtio_net.rx_packets);
+    fermix_os_serial_write(" PASS\n");
+}
+
 void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
     serial_init();
     fermix_os_serial_write("[fermix-os] x86_64 long mode active\n");
@@ -2851,6 +3072,9 @@ void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
     /* M4 · K12: ACPI/MADT + Local APIC / IOAPIC / APIC Timer + INIT-SIPI-SIPI True SMP */
     init_and_verify_k12_smp();
 
+    /* M4 · K13: Pure-Fermix VirtIO-net + Ethernet/ARP/IPv4/UDP + fermix-wheels DNS */
+    init_and_verify_k13_virtio_net();
+
     /* M0 baseline pure-Fermix entry point verification */
     int64_t total_frames = fermix_os_total_frames();
     int64_t result = fermix_kmain();
@@ -2859,6 +3083,7 @@ void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
         fermix_os_serial_write("[fermix-os] M1 ok | K1=IDT K2=PMM K3=VMM K4=HEAP PASS\n");
         fermix_os_serial_write("[fermix-os] M2 ok | K5=SCHED K6=SPSC+VIRTIO K7=FREESTANDING PASS\n");
         fermix_os_serial_write("[fermix-os] M3 ok | K8=RING3+SYSCALL+ELF64 K9=FMX1_HOT_UPGRADE CAP=PURE_CAP+DOMAINS PASS\n");
+        fermix_os_serial_write("[fermix-os] M4 ok | K10=PROC K11=VFS+SHELL K12=SMP K13=VIRTIO-NET+DNS PASS\n");
         fermix_os_serial_write("[fermix-os] boot ok | fermix_kmain=");
         serial_write_hex64((uint64_t)result);
         fermix_os_serial_write(" | frames=");

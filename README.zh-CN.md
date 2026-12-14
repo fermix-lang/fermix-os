@@ -18,7 +18,7 @@
 | **操作系统内核（本仓）** | **`fermix-lang/fermix-os`** | 独立 OS 内核 | 裸机 `x86_64` 内核，由 QEMU 自动化引导与回归压测 |
 | **形式化证明** | [`fermix-lang/fermix-formal`](https://github.com/fermix-lang/fermix-formal) | 形式化元理论 | Lean 4 内存安全与 MVS 健全性证明 |
 
-## 当前里程碑 · M1–M3（K1–K9）与纯能力 / 可插拔隔离域已完成
+## 当前里程碑 · M1–M4（K1–K13）全链路闭环与 UEFI Live ISO
 
 - **零 Rust 工具链契约**：仅通过 [`TOOLCHAIN.toml`](TOOLCHAIN.toml) 锁定 `fermix-lang/fermix` 的 40 位（SHA-1）或 64 位（SHA-256）Commit SHA，直接拉取纯文本 ISO C23 引导种子构建 `fermix1`。
 - **真实 `x86_64` 长模式引导与中断异常（`M0` / `K1`）**：最小 Multiboot1 启动跳板（`boot/x86_64/multiboot.S`、`isr.S`、`hal.c`、`linker.ld`）切入 64 位长模式、配置 GDT/TSS 与 IDT 异常向量（`#DE`/`#UD`/`#DF`/`#GP`/`#PF`）、初始化 COM1（`0x3F8`）串口，随后转入纯 Fermix 内核子系统。
@@ -44,6 +44,8 @@
 | [`kernel/src/vfs.fmx`](kernel/src/vfs.fmx) | M4 · K11 | 纯能力 VFS（仅 `open_at(dir_cap, rel_path)`、零全局 `/`）与基于 VirtIO-blk（`VIRTIO_BLK_T_IN`/`OUT`）的持久化块文件系统（`FMXFS001`），强制 `DirCap` 路径防逃逸与单调权限校验 |
 | [`kernel/src/shell.fmx`](kernel/src/shell.fmx) | M4 · K11 | 能力编排串口 Shell（具名能力绑定表、无全局 `cwd`、无 `sudo`，支持 `ls`/`cat`/`write`/`caps`/`upgrade`、`:ro` 权限衰减与一次性驱动热升级即焚） |
 | [`kernel/src/smp.fmx`](kernel/src/smp.fmx) | M4 · K12 | 纯 Fermix 多核状态（`SmpState`）、每核 LAPIC/APIC 定时器记账、跨核任务调度/完成统计与跨核 O(1) `CapTable` 代际吊销验证（QEMU `-smp 2`） |
+| [`kernel/src/virtio_net.fmx`](kernel/src/virtio_net.fmx) | M4 · K13 | 纯 Fermix VirtIO 1.0 现代网卡驱动（`virtio-net-pci`，`1af4:1041`，`@bitfield`、类型化 `@mmio`、有界 RX/TX 队列）与最小 Ethernet / ARP / IPv4 / UDP 协议栈（含 RFC 791/768 校验和） |
+| [`kernel/src/net_dns.fmx`](kernel/src/net_dns.fmx) | M4 · K13 | 狗粮集成自 `fermix-wheels`（`fmx_dns`）的零分配 RFC 1035 DNS 协议解析器（`@bf_get`、`loop(max = 128)`、`@checked_add`、`@no_recursion`），在真实 VirtIO-net UDP 收包链路完成 A 记录解析 |
 | [`kernel/src/hybrid_sched.fmx`](kernel/src/hybrid_sched.fmx) | UEFI Live | 纯 Fermix 4P + 4LPE 大小核集群调度器（`CORE_TYPE_P`/`CORE_TYPE_LPE`/`CORE_TYPE_SYM`、P 核 UI/HID 与 LPE 核后台分队列防跨岛抖动、QEMU 对称多核平滑回退与确定性压测） |
 | [`kernel/src/hid.fmx`](kernel/src/hid.fmx) | UEFI Live | 纯 Fermix USB HID Boot-Protocol 鼠标（3/4/5 字节）与键盘（8 字节）解码器、光标边界钳制与可点击 UI 按钮命中检测 |
 | [`kernel/src/fb.fmx`](kernel/src/fb.fmx) | UEFI Live | 纯 Fermix UEFI GOP 脏矩形合成与 Mini-Xfce（`#20`）接口底座（`FbDirtyRect` / `FbSurfaceDesc`）、30px 极简顶部状态栏 + 全屏纯黑高对比度 UTF-8 交互终端排版（配合 PAT/WC RAM 双缓冲、`rep movsq` 局部提交与 16×16 常用汉字点阵子集） |

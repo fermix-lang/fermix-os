@@ -5,9 +5,11 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import socket
 import struct
 import subprocess
 import sys
+import threading
 from pathlib import Path
 
 from bootstrap_compiler import ROOT, bootstrap_fermix1
@@ -26,6 +28,8 @@ KERNEL_MODULES: tuple[str, ...] = (
     "vfs",
     "shell",
     "smp",
+    "net_dns",
+    "virtio_net",
     "hybrid_sched",
     "hid",
     "fb",
@@ -54,8 +58,11 @@ EXPECTED_SERIAL_LINES: tuple[str, ...] = (
     "cap_confinement=1 ro_attenuate=1 oneshot_upgrade=1 PASS",
     "[fermix-os] K12 SMP ok | acpi_madt=1 pic_disabled=1 cpus=2 bsp_lapic=0 ap_lapic=1 apic_ticks=",
     "xcore_sched=8 xcore_cap_revoke=1 PASS",
+    "[fermix-os] K13 VIRTIO-NET ok | pci=1af4:1041 mac=52:54:00:12:34:56 "
+    "arp=1 udp_csum=1 dns_a=0xa00022a tx=2 rx=2 PASS",
     "[fermix-os] M2 ok | K5=SCHED K6=SPSC+VIRTIO K7=FREESTANDING PASS",
     "[fermix-os] M3 ok | K8=RING3+SYSCALL+ELF64 K9=FMX1_HOT_UPGRADE CAP=PURE_CAP+DOMAINS PASS",
+    "[fermix-os] M4 ok | K10=PROC K11=VFS+SHELL K12=SMP K13=VIRTIO-NET+DNS PASS",
     "[fermix-os] boot ok | fermix_kmain=0x464d5830 | frames=256 PASS",
 )
 EXPECTED_QEMU_EXIT_CODE = 33  # isa-debug-exit: ((0x10 << 1) | 1)
@@ -295,6 +302,181 @@ def build_kernel(fermix_dir: Path | None, requested_cc: str | None) -> Path:
     return elf_mb
 
 
+K13_GUEST_MAC = bytes((0x52, 0x54, 0x00, 0x12, 0x34, 0x56))
+K13_GW_MAC = bytes((0x52, 0x54, 0x00, 0xAA, 0xBB, 0xCC))
+K13_GUEST_IP = bytes((10, 0, 2, 15))
+K13_GW_IP = bytes((10, 0, 2, 2))
+K13_RESOLVED_IP = bytes((10, 0, 2, 42))
+
+
+def _ones_comp_checksum(data: bytes) -> int:
+    total = 0
+    for i in range(0, len(data) - 1, 2):
+        total += (data[i] << 8) | data[i + 1]
+    if len(data) & 1:
+        total += data[-1] << 8
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def _udp_checksum(src_ip: bytes, dst_ip: bytes, udp_segment: bytes) -> int:
+    pseudo = src_ip + dst_ip + struct.pack("!BBH", 0, 17, len(udp_segment))
+    csum = _ones_comp_checksum(pseudo + udp_segment)
+    return 0xFFFF if csum == 0 else csum
+
+
+def build_k13_peer_reply(frame: bytes) -> tuple[str, bytes] | None:
+    """Process one raw Ethernet frame from QEMU VirtIO-net and craft an ARP or DNS reply."""
+    if len(frame) < 14:
+        return None
+    ethertype = struct.unpack_from("!H", frame, 12)[0]
+    src_mac = frame[6:12]
+
+    if ethertype == 0x0806 and len(frame) >= 42:
+        htype, ptype, hlen, plen, oper = struct.unpack_from("!HHBBH", frame, 14)
+        tpa = frame[38:42]
+        spa = frame[28:32]
+        if (
+            htype == 1
+            and ptype == 0x0800
+            and hlen == 6
+            and plen == 4
+            and oper == 1
+            and tpa == K13_GW_IP
+        ):
+            arp = struct.pack("!HHBBH", 1, 0x0800, 6, 4, 2) + K13_GW_MAC + K13_GW_IP + src_mac + spa
+            reply = src_mac + K13_GW_MAC + struct.pack("!H", 0x0806) + arp
+            return ("arp", reply.ljust(60, b"\x00"))
+        return None
+
+    if ethertype == 0x0800 and len(frame) >= 42:
+        ver_ihl = frame[14]
+        if (ver_ihl >> 4) != 4:
+            return None
+        ihl = (ver_ihl & 0x0F) * 4
+        if ihl < 20 or len(frame) < 14 + ihl + 8:
+            return None
+        if _ones_comp_checksum(frame[14 : 14 + ihl]) != 0:
+            return None
+        proto = frame[14 + 9]
+        if proto != 17:
+            return None
+        src_ip = frame[14 + 12 : 14 + 16]
+        dst_ip = frame[14 + 16 : 14 + 20]
+        udp_off = 14 + ihl
+        src_port, dst_port, udp_len, udp_csum = struct.unpack_from("!HHHH", frame, udp_off)
+        if dst_port != 53 or udp_len < 20 or udp_off + udp_len > len(frame):
+            return None
+        udp_seg = frame[udp_off : udp_off + udp_len]
+        if udp_csum != 0:
+            pseudo = src_ip + dst_ip + struct.pack("!BBH", 0, 17, udp_len)
+            if _ones_comp_checksum(pseudo + udp_seg) != 0:
+                return None
+
+        dns_req = udp_seg[8:]
+        if len(dns_req) < 27:
+            return None
+        txid = struct.unpack_from("!H", dns_req, 0)[0]
+        qname_expected = b"\x06fermix\x02os\x00"
+        if dns_req[12 : 12 + len(qname_expected)] != qname_expected:
+            return None
+
+        # Craft RFC 1035 DNS Response with compression pointer 0xC0 0x0C -> 10.0.2.42
+        dns_resp = (
+            struct.pack("!HHHHHH", txid, 0x8180, 1, 1, 0, 0)
+            + qname_expected
+            + struct.pack("!HH", 1, 1)
+            + b"\xC0\x0C"
+            + struct.pack("!HHIH", 1, 1, 60, 4)
+            + K13_RESOLVED_IP
+        )
+        resp_udp_len = 8 + len(dns_resp)
+        udp_hdr0 = struct.pack("!HHHH", 53, src_port, resp_udp_len, 0)
+        resp_udp_csum = _udp_checksum(K13_GW_IP, src_ip, udp_hdr0 + dns_resp)
+        udp_pkt = struct.pack("!HHHH", 53, src_port, resp_udp_len, resp_udp_csum) + dns_resp
+
+        ip_total_len = 20 + len(udp_pkt)
+        ip_hdr0 = struct.pack(
+            "!BBHHHBBH4s4s",
+            0x45,
+            0,
+            ip_total_len,
+            txid,
+            0x4000,
+            64,
+            17,
+            0,
+            K13_GW_IP,
+            src_ip,
+        )
+        ip_csum = _ones_comp_checksum(ip_hdr0)
+        ip_hdr = struct.pack(
+            "!BBHHHBBH4s4s",
+            0x45,
+            0,
+            ip_total_len,
+            txid,
+            0x4000,
+            64,
+            17,
+            ip_csum,
+            K13_GW_IP,
+            src_ip,
+        )
+        eth_hdr = src_mac + K13_GW_MAC + struct.pack("!H", 0x0800)
+        return ("dns", eth_hdr + ip_hdr + udp_pkt)
+
+    return None
+
+
+class VirtioNetUdpPeer:
+    """Deterministic zero-dep local UDP peer emulating ARP gateway + DNS responder for QEMU."""
+
+    def __init__(self) -> None:
+        self.peer_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.peer_sock.bind(("127.0.0.1", 0))
+        self.peer_sock.settimeout(0.1)
+        self.peer_port: int = int(self.peer_sock.getsockname()[1])
+
+        # Reserve an unused ephemeral local port for QEMU's socket backend.
+        probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        probe.bind(("127.0.0.1", 0))
+        self.qemu_port: int = int(probe.getsockname()[1])
+        probe.close()
+
+        self.arp_replies = 0
+        self.dns_replies = 0
+        self._stop = threading.Event()
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+
+    def start(self) -> None:
+        self._thread.start()
+
+    def _serve(self) -> None:
+        while not self._stop.is_set():
+            try:
+                data, addr = self.peer_sock.recvfrom(2048)
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            res = build_k13_peer_reply(data)
+            if res is None:
+                continue
+            kind, reply = res
+            self.peer_sock.sendto(reply, addr)
+            if kind == "arp":
+                self.arp_replies += 1
+            elif kind == "dns":
+                self.dns_replies += 1
+
+    def stop(self) -> None:
+        self._stop.set()
+        self.peer_sock.close()
+        self._thread.join(timeout=2.0)
+
+
 def boot_in_qemu(kernel_elf: Path) -> None:
     qemu_bin = shutil.which("qemu-system-x86_64")
     if not qemu_bin:
@@ -302,6 +484,9 @@ def boot_in_qemu(kernel_elf: Path) -> None:
 
     virtio_img = kernel_elf.parent / "virtio_blk.img"
     virtio_img.write_bytes(build_virtio_disk_image())
+
+    net_peer = VirtioNetUdpPeer()
+    net_peer.start()
 
     qemu_log = kernel_elf.parent / "qemu.log"
     cmd = [
@@ -327,6 +512,10 @@ def boot_in_qemu(kernel_elf: Path) -> None:
         f"file={virtio_img},format=raw,if=none,id=fmxblk0",
         "-device",
         "virtio-blk-pci,drive=fmxblk0,disable-legacy=on,disable-modern=off",
+        "-netdev",
+        f"socket,id=fmxnet0,udp=127.0.0.1:{net_peer.peer_port},localaddr=127.0.0.1:{net_peer.qemu_port}",
+        "-device",
+        "virtio-net-pci,netdev=fmxnet0,disable-legacy=on,disable-modern=off,mac=52:54:00:12:34:56",
         "-device",
         "isa-debug-exit,iobase=0xf4,iosize=0x04",
     ]
@@ -345,6 +534,8 @@ def boot_in_qemu(kernel_elf: Path) -> None:
         raise RuntimeError(
             f"QEMU timed out after 15s.\nSTDOUT:\n{out_str}\nSTDERR:\n{err_str}"
         ) from exc
+    finally:
+        net_peer.stop()
     output = f"{proc.stdout}\n{proc.stderr}"
     print(output.strip())
 
@@ -363,7 +554,16 @@ def boot_in_qemu(kernel_elf: Path) -> None:
     for expected in EXPECTED_SERIAL_LINES:
         if expected not in output:
             raise RuntimeError(f"Missing expected serial boot line: {expected!r}")
+    if net_peer.arp_replies < 1 or net_peer.dns_replies < 1:
+        raise RuntimeError(
+            f"K13 VirtIO-net peer expected real ARP+DNS traffic, got "
+            f"arp_replies={net_peer.arp_replies} dns_replies={net_peer.dns_replies}"
+        )
     verify_persisted_disk_image(virtio_img)
+    print(
+        f"[fermix-os] K13 VIRTIO-NET PEER VERIFIED: arp_replies={net_peer.arp_replies} "
+        f"dns_replies={net_peer.dns_replies}"
+    )
     print("[fermix-os] QEMU BARE-METAL BOOT VERIFICATION PASSED")
 
 

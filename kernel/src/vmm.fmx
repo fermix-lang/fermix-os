@@ -23,6 +23,7 @@ const PERM_USER_RX: i64 = 5;
 const PERM_USER_RO_NX: i64 = 6;
 const PERM_USER_RW_NX: i64 = 7;
 const PERM_USER_RWX_FORBIDDEN: i64 = 8;
+const PERM_MMIO_UC_NX: i64 = 9;
 
 pub resilient struct VmmPageTables {
     entries: [u64; 4096],
@@ -40,6 +41,14 @@ fn pte_writable() -> u64 {
 
 fn pte_user() -> u64 {
     return 4;
+}
+
+fn pte_pwt() -> u64 {
+    return 8;
+}
+
+fn pte_pcd() -> u64 {
+    return 16;
 }
 
 fn pte_ps_2m() -> u64 {
@@ -76,6 +85,9 @@ fn pte_flags_for_perm(perm_mode: i64) -> u64 {
     }
     if perm_mode == PERM_USER_RW_NX {
         return pte_present() | pte_user() | pte_writable() | pte_nx();
+    }
+    if perm_mode == PERM_MMIO_UC_NX {
+        return pte_present() | pte_writable() | pte_pwt() | pte_pcd() | pte_nx();
     }
     return 0;
 }
@@ -205,7 +217,7 @@ export "C" fn fermix_vmm_map_4k(inout vmm: VmmPageTables, virt: i64, phys: i64, 
         return -1;
     }
     var allow_user: i64 = 0;
-    if perm_mode >= PERM_USER_RX {
+    if perm_mode >= PERM_USER_RX && perm_mode <= PERM_USER_RW_NX {
         allow_user = 1;
     }
 

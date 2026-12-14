@@ -36,6 +36,8 @@ class FermixOsHarnessTests(unittest.TestCase):
         self.assertIn("proc", qemu_build.KERNEL_MODULES)
         self.assertIn("vfs", qemu_build.KERNEL_MODULES)
         self.assertIn("shell", qemu_build.KERNEL_MODULES)
+        self.assertIn("smp", qemu_build.KERNEL_MODULES)
+        self.assertTrue((ROOT / "boot" / "x86_64" / "ap_trampoline.S").is_file())
         self.assertFalse((ROOT / "boot" / "freestanding_shim").exists())
         for mod in qemu_build.KERNEL_MODULES:
             self.assertTrue((ROOT / "kernel" / "src" / f"{mod}.fmx").is_file())

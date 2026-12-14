@@ -7,6 +7,7 @@
 
 .extern x86_64_exception_handler
 .extern x86_64_irq0_handler
+.extern x86_64_apic_timer_handler
 .extern x86_64_syscall_dispatch
 .extern kthread_on_exit
 .extern g_ring3_kernel_rsp
@@ -150,6 +151,52 @@ irq0_stub:
     popq %r13
     popq %r14
     popq %r15
+    iretq
+
+/* IDT vector 48 (0x30): Local APIC Periodic Timer IRQ. */
+.global apic_timer_stub
+apic_timer_stub:
+    pushq %r15
+    pushq %r14
+    pushq %r13
+    pushq %r12
+    pushq %r11
+    pushq %r10
+    pushq %r9
+    pushq %r8
+    pushq %rbp
+    pushq %rdi
+    pushq %rsi
+    pushq %rdx
+    pushq %rcx
+    pushq %rbx
+    pushq %rax
+
+    movq %rsp, %rbx
+    andq $-16, %rsp
+    call x86_64_apic_timer_handler
+    movq %rbx, %rsp
+
+    popq %rax
+    popq %rbx
+    popq %rcx
+    popq %rdx
+    popq %rsi
+    popq %rdi
+    popq %rbp
+    popq %r8
+    popq %r9
+    popq %r10
+    popq %r11
+    popq %r12
+    popq %r13
+    popq %r14
+    popq %r15
+    iretq
+
+/* IDT vector 255 (0xFF): Local APIC Spurious Interrupt (no EOI). */
+.global apic_spurious_stub
+apic_spurious_stub:
     iretq
 
 /* void fmx_context_switch(uint64_t *old_rsp, uint64_t new_rsp)

@@ -43,6 +43,7 @@
 | [`kernel/src/proc.fmx`](kernel/src/proc.fmx) | M4 · K10 | 每进程独立 `CR3`/PML4 多进程生命周期（`spawn` / `exit` / `wait`）、零环境继承 `CapTable`、单调衰减显式授权与能力门控跨进程 IPC |
 | [`kernel/src/vfs.fmx`](kernel/src/vfs.fmx) | M4 · K11 | 纯能力 VFS（仅 `open_at(dir_cap, rel_path)`、零全局 `/`）与基于 VirtIO-blk（`VIRTIO_BLK_T_IN`/`OUT`）的持久化块文件系统（`FMXFS001`），强制 `DirCap` 路径防逃逸与单调权限校验 |
 | [`kernel/src/shell.fmx`](kernel/src/shell.fmx) | M4 · K11 | 能力编排串口 Shell（具名能力绑定表、无全局 `cwd`、无 `sudo`，支持 `ls`/`cat`/`write`/`caps`/`upgrade`、`:ro` 权限衰减与一次性驱动热升级即焚） |
+| [`kernel/src/smp.fmx`](kernel/src/smp.fmx) | M4 · K12 | 纯 Fermix 多核状态（`SmpState`）、每核 LAPIC/APIC 定时器记账、跨核任务调度/完成统计与跨核 O(1) `CapTable` 代际吊销验证（QEMU `-smp 2`） |
 
 ## 快速开始（Linux / WSL，需 GCC 与 QEMU）
 

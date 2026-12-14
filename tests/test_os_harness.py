@@ -185,12 +185,14 @@ class FermixOsHarnessTests(unittest.TestCase):
         for rel in (
             "boot/uefi_x86_64/uefi_trap.h",
             "boot/uefi_x86_64/uefi_types.h",
+            "boot/uefi_x86_64/aa_font.h",
             "boot/uefi_x86_64/font_zh16.h",
             "boot/uefi_x86_64/uefi_ap_tramp.S",
             "boot/uefi_x86_64/xhci.h",
             "boot/uefi_x86_64/xhci.c",
             "boot/uefi_x86_64/efi_boot.c",
             "scripts/build_uefi_iso.py",
+            "scripts/gen_aa_font.py",
         ):
             self.assertTrue((ROOT / rel).is_file(), f"Missing UEFI file: {rel}")
         for mod in ("hybrid_sched", "hid", "fb", "wm_comp", "cap", "vfs", "shell"):
@@ -199,11 +201,11 @@ class FermixOsHarnessTests(unittest.TestCase):
             any("WM_COMP ok" in m for m in uefi_build.EXPECTED_UEFI_SERIAL_MARKERS)
         )
 
-        # Verify font_zh16.h is sorted and covers 100% of CJK strings in efi_boot.c
-        font_text = (ROOT / "boot" / "uefi_x86_64" / "font_zh16.h").read_text(encoding="utf-8")
+        # Verify aa_font.h is sorted and covers 100% of CJK strings in efi_boot.c
+        font_text = (ROOT / "boot" / "uefi_x86_64" / "aa_font.h").read_text(encoding="utf-8")
         codepoints = [
             int(m, 16)
-            for m in re.findall(r"^\s+\{0x([0-9A-F]+)U,\s*\{", font_text, flags=re.MULTILINE)
+            for m in re.findall(r"^\s+\{0x([0-9A-F]+)U,\s*\d+U,", font_text, flags=re.MULTILINE)
         ]
         self.assertGreaterEqual(len(codepoints), 200)
         self.assertEqual(codepoints, sorted(set(codepoints)))

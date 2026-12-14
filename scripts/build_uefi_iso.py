@@ -35,7 +35,7 @@ EXPECTED_UEFI_SERIAL_MARKERS: tuple[str, ...] = (
     "[fermix-uefi] XHCI ok | found=1 ports=2 mouse=1 kbd=1",
     "[fermix-uefi] HYBRID_SCHED ok | self_test=1",
     "[fermix-uefi] HID+FB ok | hid_st=1 fb_st=1 vclicks=4",
-    "[fermix-uefi] WM_COMP ok | windows=2 z_focus=1 drag=1 dirty_rects=",
+    "[fermix-uefi] WM_COMP ok | windows=3 z_focus=1 drag=1 dirty_rects=",
     "[fermix-uefi] VFS+SHELL ok | ram_only=1",
     "[fermix-uefi] UI_READY",
     "[fermix-uefi] BOOT PASS",

@@ -27,6 +27,7 @@ class FermixOsHarnessTests(unittest.TestCase):
         self.assertEqual(gov.check_toolchain_contract(ROOT), [])
         self.assertEqual(gov.check_kernel_fmx_hygiene(ROOT), [])
         self.assertEqual(gov.check_actions_sha_pinning(ROOT), [])
+        self.assertEqual(gov.check_doc_ssot_invariants(ROOT), [])
 
     def test_kernel_modules_present_and_hygienic(self) -> None:
         self.assertIn("sched", qemu_build.KERNEL_MODULES)
@@ -116,6 +117,40 @@ class FermixOsHarnessTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(gov.check_actions_sha_pinning(root), [])
+
+
+    def test_doc_ssot_invariants_catches_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "kernel" / "src").mkdir(parents=True)
+            (root / "boot" / "freestanding_shim").mkdir(parents=True)
+            (root / "kernel" / "src" / "kmain.fmx").write_text("module k;\n", encoding="utf-8")
+            (root / "boot" / "freestanding_shim" / "foo.h").write_text(
+                "/* undocumented shim */\n", encoding="utf-8"
+            )
+            (root / "TOOLCHAIN.toml").write_text(
+                "# pin 40-char commit SHA\n", encoding="utf-8"
+            )
+            (root / "README.md").write_text(
+                "## Current Milestone · M0 Bare-Metal Boot\n[broken](missing.md)\n",
+                encoding="utf-8",
+            )
+            (root / "README.zh-CN.md").write_text(
+                "## 当前里程碑 · M0 裸机引导\n",
+                encoding="utf-8",
+            )
+            (root / "AGENTS.md").write_text("锁定 40 位 SHA\n", encoding="utf-8")
+
+            errors = gov.check_doc_ssot_invariants(root)
+            self.assertTrue(any("kernel/src/kmain.fmx" in e and "README.md" in e for e in errors))
+            self.assertTrue(
+                any("kernel/src/kmain.fmx" in e and "README.zh-CN.md" in e for e in errors)
+            )
+            self.assertTrue(any("fermix#32" in e for e in errors))
+            self.assertTrue(any("TOOLCHAIN.toml" in e for e in errors))
+            self.assertTrue(any("AGENTS.md" in e for e in errors))
+            self.assertTrue(any("broken local markdown link" in e for e in errors))
+            self.assertTrue(any("stale M0" in e for e in errors))
 
 
 if __name__ == "__main__":

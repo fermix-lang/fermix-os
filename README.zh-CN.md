@@ -18,13 +18,24 @@
 | **操作系统内核（本仓）** | **`fermix-lang/fermix-os`** | 独立 OS 内核 | 裸机 `x86_64` 内核，由 QEMU 自动化引导与回归压测 |
 | **形式化证明** | [`fermix-lang/fermix-formal`](https://github.com/fermix-lang/fermix-formal) | 形式化元理论 | Lean 4 内存安全与 MVS 健全性证明 |
 
-## 当前里程碑 · M0 裸机引导与纯 Fermix 物理帧分配器
+## 当前里程碑 · M1（K1–K4）已完成，M2（K5 调度器 + K6 SPSC）推进中
 
-- **零 Rust 工具链契约**：仅通过 [`TOOLCHAIN.toml`](TOOLCHAIN.toml) 锁定 `fermix-lang/fermix` 的 40 位 Commit SHA，直接拉取纯文本 ISO C23 引导种子构建 `fermix1`。
-- **真实 `x86_64` 长模式引导**：最小 Multiboot1 启动跳板（`boot/x86_64/multiboot.S` + `linker.ld`）建立 2 MiB 恒等映射页表（`PML4` → `PDPT` → `PD`）、切入 64 位长模式、初始化 COM1（`0x3F8`）串口，随后转入纯 Fermix 入口 `fermix_kmain()`。
-- **纯 Fermix 内核逻辑（`kernel/src/kmain.fmx`）**：100% 安全 Fermix（零 `raw(FFI)`、零 `extern "C"`、零 `libc`），实现带默认越界守卫的 256 帧（1 MiB）物理页帧位图分配器（`FrameAllocator`），覆盖分配、释放、二次释放拦截、耗尽与回收全链路。
-- **显式追踪 Phase 2 编译器缺口**：在 [`fermix-lang/fermix#32`](https://github.com/fermix-lang/fermix/issues/32)（`--freestanding`、可插拔 `fermix_trap`、MMIO `volatile`、裸机 `raw(Asm)`）落地前，仅保留最小可审计的 `boot/freestanding_shim/` 头文件桥接至裸机 `fermix_os_panic()`，待编译器特性到位后立刻删除，绝不静默绕过。
-- **QEMU 自动化 CI 门禁**：每次推送与 PR 均自动构建 `fermix-os.elf` 并在 `qemu-system-x86_64` 中无头启动，断言 COM1 串口输出与 ISA debug-exit 退出码（`33`）。
+- **零 Rust 工具链契约**：仅通过 [`TOOLCHAIN.toml`](TOOLCHAIN.toml) 锁定 `fermix-lang/fermix` 的 40 位（SHA-1）或 64 位（SHA-256）Commit SHA，直接拉取纯文本 ISO C23 引导种子构建 `fermix1`。
+- **真实 `x86_64` 长模式引导与中断异常（`M0` / `K1`）**：最小 Multiboot1 启动跳板（`boot/x86_64/multiboot.S`、`isr.S`、`hal.c`、`linker.ld`）切入 64 位长模式、配置 GDT/TSS 与 IDT 异常向量（`#DE`/`#UD`/`#DF`/`#GP`/`#PF`）、初始化 COM1（`0x3F8`）串口，随后转入纯 Fermix 内核子系统。
+- **纯 Fermix 内核子系统（`M1` `K2–K4` 与 `M2` `K5–K6`）**：100% 安全 Fermix（零 `raw(FFI)`、零 `extern "C"`、零 `libc`），已落地真实物理页帧分配器（`K2`）、4 级 W^X 页表管理器（`K3`）、Slab + 合并块内核堆（`K4`）、PIT 定时器与轮转内核线程调度器（`K5`），以及复用 `fermix-wheels` 的无锁 SPSC 环形缓冲（`K6` 部分）。
+- **显式追踪 Phase 2 编译器缺口**：在 [`fermix-lang/fermix#32`](https://github.com/fermix-lang/fermix/issues/32)（`--freestanding`、可插拔 `fermix_trap`、MMIO `volatile`、裸机 `raw(Asm)`）落地前，`boot/freestanding_shim/` 下每个过渡头文件均显式标注 `fermix#32`，待编译器特性到位后立刻删除，绝不静默绕过。
+- **QEMU 自动化 CI 门禁**：每次推送与 PR 均自动构建 `fermix-os.elf` 并在 `qemu-system-x86_64` 中无头启动，断言 M0–M2 全链路 COM1 串口输出与 ISA debug-exit 退出码（`33`）。
+
+### 纯 Fermix 内核模块清单（`kernel/src/*.fmx`）
+
+| 模块 | 里程碑 | 职责 |
+| --- | --- | --- |
+| [`kernel/src/kmain.fmx`](kernel/src/kmain.fmx) | M0 | 裸机内核入口（`fermix_kmain`）与引导期物理帧分配自检 |
+| [`kernel/src/pmm.fmx`](kernel/src/pmm.fmx) | M1 · K2 | 基于 Multiboot1 内存图的物理页帧分配器（支持至 256 MiB / 65,536 帧） |
+| [`kernel/src/vmm.fmx`](kernel/src/vmm.fmx) | M1 · K3 | 4 级 `x86_64` 页表管理器（`PML4` → `PDPT` → `PD` → `PT`）与 W^X 权限强制 |
+| [`kernel/src/heap.fmx`](kernel/src/heap.fmx) | M1 · K4 | 零 `libc` Slab-32 / Slab-64 + 可合并块内核堆分配器 |
+| [`kernel/src/sched.fmx`](kernel/src/sched.fmx) | M2 · K5 | PIT 定时滴答记账与确定性轮转内核线程调度器 |
+| [`kernel/src/spsc.fmx`](kernel/src/spsc.fmx) | M2 · K6 | 集成自 `fermix-wheels`（`fmx_spsc`）的无锁 SPSC 环形缓冲（`CAP = 64`） |
 
 ## 快速开始（Linux / WSL，需 GCC 与 QEMU）
 

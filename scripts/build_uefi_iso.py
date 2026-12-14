@@ -20,6 +20,7 @@ UEFI_KERNEL_MODULES: tuple[str, ...] = (
     "hybrid_sched",
     "hid",
     "fb",
+    "wm_comp",
     "cap",
     "vfs",
     "shell",
@@ -34,6 +35,7 @@ EXPECTED_UEFI_SERIAL_MARKERS: tuple[str, ...] = (
     "[fermix-uefi] XHCI ok | found=1 ports=2 mouse=1 kbd=1",
     "[fermix-uefi] HYBRID_SCHED ok | self_test=1",
     "[fermix-uefi] HID+FB ok | hid_st=1 fb_st=1 vclicks=4",
+    "[fermix-uefi] WM_COMP ok | windows=2 z_focus=1 drag=1 dirty_rects=",
     "[fermix-uefi] VFS+SHELL ok | ram_only=1",
     "[fermix-uefi] UI_READY",
     "[fermix-uefi] BOOT PASS",
@@ -427,6 +429,11 @@ def boot_test_uefi_iso(iso_path: Path, screenshot_png: Path) -> None:
     for marker in EXPECTED_UEFI_SERIAL_MARKERS:
         if marker not in full_output:
             raise RuntimeError(f"Missing expected UEFI serial marker: {marker!r}")
+    if not any(
+        ln.startswith("[fermix-uefi] WM_COMP ok |") and ln.endswith("PASS")
+        for ln in serial_lines
+    ):
+        raise RuntimeError("WM_COMP serial marker did not report PASS.")
 
     if not ppm_path.is_file():
         raise RuntimeError("Failed to capture QEMU OVMF framebuffer screendump PPM.")

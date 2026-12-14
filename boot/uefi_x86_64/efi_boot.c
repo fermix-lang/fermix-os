@@ -18,6 +18,7 @@
 #include "hybrid_sched.h"
 #include "shell.h"
 #include "vfs.h"
+#include "wm_comp.h"
 
 /* Required by Clang PE32+ freestanding builds when structs are zeroed/copied */
 void *memset(void *dst, int c, size_t n) {
@@ -744,6 +745,9 @@ static FbLayout g_layout;
 static FbDirtyRect g_dirty;
 static FbSurfaceDesc g_surf_panel;
 static FbSurfaceDesc g_surf_term;
+static WmCompositor g_wm;
+static int64_t g_win_term_slot = -1;
+static int64_t g_win_mon_slot = -1;
 static XhciInfo g_xhci_info;
 static EFI_RUNTIME_SERVICES *g_rt_services = NULL;
 
@@ -798,6 +802,62 @@ static inline void fb_mark_dirty(int64_t x, int64_t y, int64_t w, int64_t h) {
     (void)fermix_fb_dirty_union(&g_dirty, (int64_t)g_fb_w, (int64_t)g_fb_h, x, y, w, h);
 }
 
+static int64_t g_clip_x0 = 0;
+static int64_t g_clip_y0 = 0;
+static int64_t g_clip_x1 = 0;
+static int64_t g_clip_y1 = 0;
+
+static void fb_reset_clip(void) {
+    g_clip_x0 = 0;
+    g_clip_y0 = 0;
+    g_clip_x1 = (int64_t)g_fb_w;
+    g_clip_y1 = (int64_t)g_fb_h;
+}
+
+static void fb_set_clip(int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int64_t)g_fb_w) x1 = (int64_t)g_fb_w;
+    if (y1 > (int64_t)g_fb_h) y1 = (int64_t)g_fb_h;
+    g_clip_x0 = x0;
+    g_clip_y0 = y0;
+    g_clip_x1 = x1;
+    g_clip_y1 = y1;
+}
+
+static void fb_present_rect(int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
+    if (!g_fb_vram || !g_backbuf) return;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > (int64_t)g_fb_w) x1 = (int64_t)g_fb_w;
+    if (y1 > (int64_t)g_fb_h) y1 = (int64_t)g_fb_h;
+    int64_t span_px = x1 - x0;
+    if (span_px <= 0 || y1 <= y0) return;
+
+    uint64_t qwords = (uint64_t)span_px >> 1;
+    int has_tail = (span_px & 1) != 0;
+
+    for (int64_t y = y0; y < y1; y++) {
+        size_t row_off = (size_t)y * (size_t)g_fb_stride + (size_t)x0;
+        uint32_t *dst = g_fb_vram + row_off;
+        const uint32_t *src = g_backbuf + row_off;
+        if (qwords > 0) {
+            void *d = dst;
+            const void *s = src;
+            uint64_t cnt = qwords;
+            __asm__ volatile("cld; rep movsq"
+                             : "+D"(d), "+S"(s), "+c"(cnt)
+                             :
+                             : "memory");
+        }
+        if (has_tail) {
+            dst[span_px - 1] = src[span_px - 1];
+        }
+    }
+    __asm__ volatile("sfence" : : : "memory");
+    g_present_count++;
+}
+
 /* Fast 64-bit write-combining blit of dirty rectangle from WB RAM backbuffer to GOP VRAM */
 static void fb_present(void) {
     if (!g_fb_vram || !g_backbuf) return;
@@ -847,10 +907,14 @@ static void fb_present(void) {
 
 static void fb_fill_rect(int64_t x, int64_t y, int64_t w, int64_t h, uint32_t rgb) {
     if (!g_render_buf || w <= 0 || h <= 0) return;
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > (int64_t)g_fb_w) w = (int64_t)g_fb_w - x;
-    if (y + h > (int64_t)g_fb_h) h = (int64_t)g_fb_h - y;
+    int64_t x1 = x + w;
+    int64_t y1 = y + h;
+    if (x < g_clip_x0) x = g_clip_x0;
+    if (y < g_clip_y0) y = g_clip_y0;
+    if (x1 > g_clip_x1) x1 = g_clip_x1;
+    if (y1 > g_clip_y1) y1 = g_clip_y1;
+    w = x1 - x;
+    h = y1 - y;
     if (w <= 0 || h <= 0) return;
 
     uint32_t px = pack_rgb(rgb);
@@ -883,11 +947,11 @@ static void fb_draw_ascii_char(int64_t x, int64_t y, uint8_t ch, uint32_t fg_rgb
             if ((bits & (0x80U >> c)) != 0) {
                 for (int64_t sy = 0; sy < sc; sy++) {
                     int64_t py = y + r * sc + sy;
-                    if (py < 0 || py >= (int64_t)g_fb_h) continue;
+                    if (py < g_clip_y0 || py >= g_clip_y1) continue;
                     uint32_t *dst = g_render_buf + (size_t)py * (size_t)g_fb_stride;
                     for (int64_t sx = 0; sx < sc; sx++) {
                         int64_t px = x + c * sc + sx;
-                        if (px >= 0 && px < (int64_t)g_fb_w) dst[px] = fg;
+                        if (px >= g_clip_x0 && px < g_clip_x1) dst[px] = fg;
                     }
                 }
             }
@@ -906,11 +970,11 @@ static void fb_draw_zh16_char(int64_t x, int64_t y, uint32_t cp, uint32_t fg_rgb
                 if ((bits & (0x8000U >> c)) != 0) {
                     for (int64_t sy = 0; sy < sc; sy++) {
                         int64_t py = y + r * sc + sy;
-                        if (py < 0 || py >= (int64_t)g_fb_h) continue;
+                        if (py < g_clip_y0 || py >= g_clip_y1) continue;
                         uint32_t *dst = g_render_buf + (size_t)py * (size_t)g_fb_stride;
                         for (int64_t sx = 0; sx < sc; sx++) {
                             int64_t px = x + c * sc + sx;
-                            if (px >= 0 && px < (int64_t)g_fb_w) dst[px] = fg;
+                            if (px >= g_clip_x0 && px < g_clip_x1) dst[px] = fg;
                         }
                     }
                 }
@@ -925,11 +989,11 @@ static void fb_draw_zh16_char(int64_t x, int64_t y, uint32_t cp, uint32_t fg_rgb
             if ((bits & (0x8000U >> c)) != 0) {
                 for (int64_t sy = 0; sy < sc; sy++) {
                     int64_t py = y + r * sc + sy;
-                    if (py < 0 || py >= (int64_t)g_fb_h) continue;
+                    if (py < g_clip_y0 || py >= g_clip_y1) continue;
                     uint32_t *dst = g_render_buf + (size_t)py * (size_t)g_fb_stride;
                     for (int64_t sx = 0; sx < sc; sx++) {
                         int64_t px = x + c * sc + sx;
-                        if (px >= 0 && px < (int64_t)g_fb_w) dst[px] = fg;
+                        if (px >= g_clip_x0 && px < g_clip_x1) dst[px] = fg;
                     }
                 }
             }
@@ -1174,47 +1238,77 @@ static uint32_t term_kind_color(uint8_t kind) {
     return 0xF0F6FC;                 /* High-contrast crisp white */
 }
 
-static void render_terminal_input_line(int present_now) {
-    if (!g_render_buf) return;
-    int restore_cur = g_cursor_drawn;
-    if (restore_cur) cursor_restore();
-
+/* =========================================================================
+ * Mini-Xfce D1 Multi-Surface Dirty-Rect Window Compositor Renderer
+ * ========================================================================= */
+static void render_window_chrome(int64_t slot, const char *title) {
     int64_t sc = g_layout.scale;
-    int64_t pad_x = 14 * sc;
-    int64_t line_h = 20 * sc;
-    int64_t py = g_layout.term_y + g_layout.term_h - line_h - 10 * sc;
+    int64_t wx = g_wm.win_x[slot];
+    int64_t wy = g_wm.win_y[slot];
+    int64_t ww = g_wm.win_w[slot];
+    int64_t wh = g_wm.win_h[slot];
+    int64_t tbh = g_wm.win_titlebar_h[slot];
+    int focused = (g_wm.win_focused[slot] != 0);
 
-    fb_fill_rect(0, py - 2 * sc, g_layout.width, line_h + 6 * sc, 0x000000);
-    int64_t cx = fb_draw_utf8(pad_x, py, "fermix@live:~$ ", 0x3FB950, sc);
-    g_input_line[g_input_len] = '\0';
-    cx = fb_draw_utf8(cx, py, g_input_line, 0xFFFFFF, sc);
-    fb_fill_rect(cx + 1 * sc, py + 1 * sc, 8 * sc, 14 * sc, 0x58A6FF);
+    uint32_t border_col = focused ? 0x58A6FF : 0x30363D;
+    uint32_t tb_bg = focused ? 0x1F2937 : 0x161B22;
+    uint32_t title_fg = focused ? 0xF0F6FC : 0x8B949E;
 
-    if (restore_cur) cursor_draw(g_hid.cursor_x, g_hid.cursor_y);
-    if (present_now) fb_present();
+    /* 1px crisp outer window border */
+    fb_fill_rect(wx, wy, ww, sc, border_col);
+    fb_fill_rect(wx, wy + wh - sc, ww, sc, border_col);
+    fb_fill_rect(wx, wy, sc, wh, border_col);
+    fb_fill_rect(wx + ww - sc, wy, sc, wh, border_col);
+
+    /* Titlebar fill + bottom divider */
+    fb_fill_rect(wx + sc, wy + sc, ww - 2 * sc, tbh - sc, tb_bg);
+    fb_fill_rect(wx + sc, wy + tbh - sc, ww - 2 * sc, sc, 0x30363D);
+
+    /* Titlebar minimize (-) and close (x) buttons matching wm_comp.fmx hitboxes */
+    int64_t pad = 4 * sc;
+    int64_t btn_sz = tbh - 8 * sc;
+    if (btn_sz < 12 * sc) btn_sz = 12 * sc;
+    int64_t btn_y = wy + (tbh - btn_sz) / 2;
+    int64_t close_x = wx + ww - pad - btn_sz;
+    int64_t min_x = close_x - pad - btn_sz;
+
+    fb_fill_rect(min_x, btn_y, btn_sz, btn_sz, 0x2D333B);
+    fb_draw_utf8(min_x + (btn_sz - 8 * sc) / 2, btn_y + (btn_sz - 16 * sc) / 2, "-", 0xF0F6FC, sc);
+
+    fb_fill_rect(close_x, btn_y, btn_sz, btn_sz, focused ? 0x7F1D1D : 0x2D333B);
+    fb_draw_utf8(close_x + (btn_sz - 8 * sc) / 2, btn_y + (btn_sz - 16 * sc) / 2, "x", 0xFFFFFF, sc);
+
+    /* Window title clipped cleanly before the minimize button */
+    int64_t saved_x1 = g_clip_x1;
+    if (min_x - 4 * sc < g_clip_x1) g_clip_x1 = min_x - 4 * sc;
+    fb_draw_utf8(wx + 10 * sc, wy + (tbh - 16 * sc) / 2, title, title_fg, sc);
+    g_clip_x1 = saved_x1;
 }
 
-static void render_terminal_body(int present_now) {
-    if (!g_render_buf) return;
-    int restore_cur = g_cursor_drawn;
-    if (restore_cur) cursor_restore();
-
+static void render_terminal_window_client(int64_t slot, const WmRect *wclip) {
     int64_t sc = g_layout.scale;
-    int64_t pad_x = 14 * sc;
-    int64_t pad_y = 10 * sc;
-    int64_t line_h = 20 * sc;
+    int64_t cx0 = g_wm.win_x[slot] + sc;
+    int64_t cy0 = g_wm.win_y[slot] + g_wm.win_titlebar_h[slot];
+    int64_t cx1 = g_wm.win_x[slot] + g_wm.win_w[slot] - sc;
+    int64_t cy1 = g_wm.win_y[slot] + g_wm.win_h[slot] - sc;
+    WmRect cclip;
+    if (!fermix_wm_rect_intersect(cx0, cy0, cx1, cy1, wclip->x0, wclip->y0, wclip->x1, wclip->y1, &cclip)) {
+        return;
+    }
+    fb_set_clip(cclip.x0, cclip.y0, cclip.x1, cclip.y1);
+    fb_fill_rect(cx0, cy0, cx1 - cx0, cy1 - cy0, 0x000000);
 
-    /* Pure black fullscreen terminal canvas */
-    fb_fill_rect(g_layout.term_x, g_layout.term_y, g_layout.term_w, g_layout.term_h, 0x000000);
-
-    int64_t avail_h = g_layout.term_h - pad_y * 2 - line_h - 10 * sc;
-    int64_t max_lines = avail_h / line_h;
+    int64_t pad_x = 10 * sc;
+    int64_t pad_y = 6 * sc;
+    int64_t line_h = 18 * sc;
+    int64_t client_h = cy1 - cy0;
+    int64_t avail_h = client_h - pad_y * 2 - line_h - 6 * sc;
+    int64_t max_lines = (avail_h > 0) ? (avail_h / line_h) : 1;
     if (max_lines > 32) max_lines = 32;
     if (max_lines < 1) max_lines = 1;
 
     int64_t start_line = (g_console.line_count > max_lines) ? (g_console.line_count - max_lines) : 0;
-    int64_t ty = g_layout.term_y + pad_y;
-
+    int64_t ty = cy0 + pad_y;
     for (int64_t li = start_line; li < g_console.line_count; li++) {
         char lbuf[129];
         int64_t llen = g_console.line_len[li];
@@ -1223,27 +1317,167 @@ static void render_terminal_body(int present_now) {
             lbuf[c] = (char)g_console.chars[li * 128 + c];
         }
         lbuf[llen] = '\0';
-        uint32_t col = term_kind_color(g_console.line_kind[li]);
-        fb_draw_utf8(pad_x, ty, lbuf, col, sc);
+        fb_draw_utf8(cx0 + pad_x, ty, lbuf, term_kind_color(g_console.line_kind[li]), sc);
         ty += line_h;
     }
 
-    /* Render input prompt line directly into backbuffer */
-    int64_t py = g_layout.term_y + g_layout.term_h - line_h - 10 * sc;
-    int64_t cx = fb_draw_utf8(pad_x, py, "fermix@live:~$ ", 0x3FB950, sc);
+    int64_t py = cy1 - line_h - 6 * sc;
+    int64_t px = fb_draw_utf8(cx0 + pad_x, py, "fermix@live:~$ ", 0x3FB950, sc);
     g_input_line[g_input_len] = '\0';
-    cx = fb_draw_utf8(cx, py, g_input_line, 0xFFFFFF, sc);
-    fb_fill_rect(cx + 1 * sc, py + 1 * sc, 8 * sc, 14 * sc, 0x58A6FF);
+    px = fb_draw_utf8(px, py, g_input_line, 0xFFFFFF, sc);
+    fb_fill_rect(px + 1 * sc, py + 1 * sc, 8 * sc, 14 * sc, 0x58A6FF);
+}
 
+static void render_monitor_window_client(int64_t slot, const WmRect *wclip) {
+    int64_t sc = g_layout.scale;
+    int64_t cx0 = g_wm.win_x[slot] + sc;
+    int64_t cy0 = g_wm.win_y[slot] + g_wm.win_titlebar_h[slot];
+    int64_t cx1 = g_wm.win_x[slot] + g_wm.win_w[slot] - sc;
+    int64_t cy1 = g_wm.win_y[slot] + g_wm.win_h[slot] - sc;
+    WmRect cclip;
+    if (!fermix_wm_rect_intersect(cx0, cy0, cx1, cy1, wclip->x0, wclip->y0, wclip->x1, wclip->y1, &cclip)) {
+        return;
+    }
+    fb_set_clip(cclip.x0, cclip.y0, cclip.x1, cclip.y1);
+    fb_fill_rect(cx0, cy0, cx1 - cx0, cy1 - cy0, 0x0D1117);
+
+    int64_t tx = cx0 + 10 * sc;
+    int64_t ty = cy0 + 8 * sc;
+    int64_t lh = 20 * sc;
+    char buf[96];
+    StrBuf sb;
+
+    fb_draw_utf8(tx, ty, "Mini-Xfce D1 (wm_comp.fmx)", 0x58A6FF, sc);
+    ty += lh + 4 * sc;
+
+    sb_init(&sb, buf, sizeof(buf));
+    sb_puts(&sb, "\xe6\xa0\xb8\xe5\xbf\x83: "); /* 核心: */
+    sb_put_u64(&sb, (uint64_t)g_hybrid.online_cpus);
+    sb_putc(&sb, '/');
+    sb_put_u64(&sb, (uint64_t)g_hybrid.discovered_cpus);
+    sb_puts(&sb, " P=");
+    sb_put_u64(&sb, (uint64_t)g_hybrid.p_core_count);
+    sb_puts(&sb, " LPE=");
+    sb_put_u64(&sb, (uint64_t)g_hybrid.lpe_core_count);
+    sb_puts(&sb, " SYM=");
+    sb_put_u64(&sb, (uint64_t)g_hybrid.sym_core_count);
+    fb_draw_utf8(tx, ty, buf, 0xF0F6FC, sc);
+    ty += lh;
+
+    sb_init(&sb, buf, sizeof(buf));
+    sb_puts(&sb, "Sched P-done=");
+    sb_put_u64(&sb, g_hybrid.p_tasks_completed);
+    sb_puts(&sb, " LPE-done=");
+    sb_put_u64(&sb, g_hybrid.lpe_tasks_completed);
+    fb_draw_utf8(tx, ty, buf, 0x3FB950, sc);
+    ty += lh;
+
+    sb_init(&sb, buf, sizeof(buf));
+    sb_puts(&sb, "GOP ");
+    sb_put_u64(&sb, g_fb_w);
+    sb_putc(&sb, 'x');
+    sb_put_u64(&sb, g_fb_h);
+    sb_puts(&sb, " PAT-WC=");
+    sb_puts(&sb, g_pat_wc_active ? "ON" : "OFF");
+    fb_draw_utf8(tx, ty, buf, 0x79C0FF, sc);
+    ty += lh;
+
+    sb_init(&sb, buf, sizeof(buf));
+    sb_puts(&sb, "xHCI ");
+    sb_puts(&sb, g_xhci_info.mouse_bound ? "Mouse=OK" : "Mouse=WAIT");
+    sb_puts(&sb, g_xhci_info.kbd_bound ? " Kbd=OK" : " Kbd=WAIT");
+    fb_draw_utf8(tx, ty, buf, g_xhci_info.mouse_bound ? 0x3FB950 : 0xD29922, sc);
+    ty += lh;
+
+    sb_init(&sb, buf, sizeof(buf));
+    sb_puts(&sb, "WM wins=");
+    sb_put_u64(&sb, (uint64_t)g_wm.window_count);
+    sb_puts(&sb, " focus=");
+    if (g_wm.focused_slot >= 0) sb_put_u64(&sb, (uint64_t)g_wm.win_id[g_wm.focused_slot]);
+    else sb_puts(&sb, "none");
+    sb_puts(&sb, " dirty=");
+    sb_put_u64(&sb, (uint64_t)g_wm.total_dirty_rects);
+    fb_draw_utf8(tx, ty, buf, 0xC9D1D9, sc);
+    ty += lh + 6 * sc;
+
+    fb_draw_utf8(tx, ty, "Drag titlebar | Click - / x", 0x8B949E, sc);
+}
+
+static void wm_composite_dirty(int present_now) {
+    if (!g_render_buf) return;
+    int restore_cur = g_cursor_drawn;
+    if (restore_cur) cursor_restore();
+
+    int64_t n = fermix_wm_dirty_count(&g_wm);
+    for (int64_t i = 0; i < n; i++) {
+        WmRect dr;
+        if (!fermix_wm_dirty_get(&g_wm, i, &dr)) continue;
+
+        int64_t dy0 = (dr.y0 < g_layout.topbar_h) ? g_layout.topbar_h : dr.y0;
+        if (dr.y1 > dy0) {
+            fb_set_clip(dr.x0, dy0, dr.x1, dr.y1);
+            fb_fill_rect(dr.x0, dy0, dr.x1 - dr.x0, dr.y1 - dy0, 0x0B0F17);
+
+            /* Back-to-front Z-order compositing over overlapping surfaces */
+            for (int64_t rank = 0; rank < 8; rank++) {
+                int64_t slot = fermix_wm_get_z_sorted_slot(&g_wm, rank);
+                if (slot < 0) break;
+                WmRect wclip;
+                if (!fermix_wm_window_clip_to_rect(&g_wm, slot, dr.x0, dy0, dr.x1, dr.y1, &wclip)) {
+                    continue;
+                }
+                fb_set_clip(wclip.x0, wclip.y0, wclip.x1, wclip.y1);
+                if (slot == g_win_term_slot) {
+                    render_window_chrome(slot, "Fermix \xe7\xba\xaf\xe8\x83\xbd\xe5\x8a\x9b\xe7\xbb\x88\xe7\xab\xaf");
+                    render_terminal_window_client(slot, &wclip);
+                } else if (slot == g_win_mon_slot) {
+                    render_window_chrome(slot, "\xe7\xb3\xbb\xe7\xbb\x9f\xe7\x8a\xb6\xe6\x80\x81 \xc2\xb7 4P+4LPE");
+                    render_monitor_window_client(slot, &wclip);
+                }
+            }
+        }
+        fb_reset_clip();
+        if (present_now) {
+            fb_present_rect(dr.x0, dr.y0, dr.x1, dr.y1);
+        }
+    }
+    fermix_wm_dirty_clear(&g_wm);
     if (restore_cur) cursor_draw(g_hid.cursor_x, g_hid.cursor_y);
     if (present_now) fb_present();
 }
 
+static void render_terminal_input_line(int present_now) {
+    if (!g_render_buf) return;
+    if (g_win_term_slot >= 0 && g_wm.win_used[g_win_term_slot] && g_wm.win_visible[g_win_term_slot]) {
+        int64_t sc = g_layout.scale;
+        int64_t lh = 26 * sc;
+        int64_t wy = g_wm.win_y[g_win_term_slot] + g_wm.win_h[g_win_term_slot] - lh;
+        (void)fermix_wm_dirty_add(&g_wm, g_wm.win_x[g_win_term_slot], wy, g_wm.win_w[g_win_term_slot], lh);
+        wm_composite_dirty(present_now);
+    }
+}
+
+static void render_terminal_body(int present_now) {
+    if (!g_render_buf) return;
+    if (g_win_term_slot >= 0 && g_wm.win_used[g_win_term_slot] && g_wm.win_visible[g_win_term_slot]) {
+        (void)fermix_wm_dirty_add(&g_wm, g_wm.win_x[g_win_term_slot], g_wm.win_y[g_win_term_slot],
+                                  g_wm.win_w[g_win_term_slot], g_wm.win_h[g_win_term_slot]);
+    }
+    if (g_win_mon_slot >= 0 && g_wm.win_used[g_win_mon_slot] && g_wm.win_visible[g_win_mon_slot]) {
+        (void)fermix_wm_dirty_add(&g_wm, g_wm.win_x[g_win_mon_slot], g_wm.win_y[g_win_mon_slot],
+                                  g_wm.win_w[g_win_mon_slot], g_wm.win_h[g_win_mon_slot]);
+    }
+    wm_composite_dirty(present_now);
+}
+
 static void render_full_screen(void) {
     if (!g_render_buf) return;
+    fb_reset_clip();
     cursor_restore();
     render_top_panel(0);
-    render_terminal_body(0);
+    (void)fermix_wm_dirty_add(&g_wm, 0, g_layout.topbar_h, g_layout.width,
+                              g_layout.height - g_layout.topbar_h);
+    wm_composite_dirty(0);
     cursor_draw(g_hid.cursor_x, g_hid.cursor_y);
     fb_present();
 }
@@ -1625,9 +1859,51 @@ static void on_xhci_mouse_report(const uint8_t *rep, uint32_t len) {
     uint8_t b3 = len > 3 ? rep[3] : 0;
     int64_t prev_hover = g_hid.hovered_btn;
     int64_t clicked = fermix_hid_decode_mouse(&g_hid, b0, b1, b2, b3, (int64_t)len);
+    uint32_t left_now = g_hid.buttons & 1U;
+    uint32_t left_prev = g_hid.prev_buttons & 1U;
+
     if (clicked >= 0) {
+        if (clicked < 4 && g_win_term_slot >= 0 && g_wm.win_used[g_win_term_slot] &&
+            g_wm.win_minimized[g_win_term_slot]) {
+            (void)fermix_wm_restore_window(&g_wm, g_win_term_slot);
+        }
         handle_button_click(clicked);
-    } else if (g_hid.hovered_btn != prev_hover) {
+        return;
+    }
+
+    if (left_now && !left_prev) {
+        if (g_hid.cursor_y < g_layout.topbar_h && g_hid.cursor_x < 104 * g_layout.scale) {
+            /* Clicking top-left brand restores any minimized Mini-Xfce windows */
+            int restored = 0;
+            if (g_win_mon_slot >= 0 && g_wm.win_used[g_win_mon_slot] && g_wm.win_minimized[g_win_mon_slot]) {
+                (void)fermix_wm_restore_window(&g_wm, g_win_mon_slot);
+                restored = 1;
+            }
+            if (g_win_term_slot >= 0 && g_wm.win_used[g_win_term_slot] && g_wm.win_minimized[g_win_term_slot]) {
+                (void)fermix_wm_restore_window(&g_wm, g_win_term_slot);
+                restored = 1;
+            }
+            if (restored) {
+                wm_composite_dirty(1);
+                return;
+            }
+        }
+        int64_t ev = fermix_wm_pointer_down(&g_wm, g_hid.cursor_x, g_hid.cursor_y);
+        if (ev != 0) {
+            wm_composite_dirty(1);
+            return;
+        }
+    } else if (left_now && g_wm.dragging) {
+        int64_t ev = fermix_wm_pointer_move(&g_wm, g_hid.cursor_x, g_hid.cursor_y);
+        if (ev != 0) {
+            wm_composite_dirty(1);
+            return;
+        }
+    } else if (!left_now && left_prev && g_wm.dragging) {
+        (void)fermix_wm_pointer_up(&g_wm);
+    }
+
+    if (g_hid.hovered_btn != prev_hover) {
         render_top_panel(1);
     } else {
         /* Ultra-fast dirty-rect cursor update: only old + new cursor boxes flush via rep movsq! */
@@ -1881,12 +2157,26 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     uefi_serial_put_dec((uint64_t)g_xhci_info.context_size);
     uefi_serial_puts("\n");
 
-    /* Initialize pure-Fermix layout, Mini-Xfce surface contracts, dirty-rect, HID & VFS/Shell */
+    /* Initialize pure-Fermix layout, Mini-Xfce D1 compositor, dirty-rect, HID & VFS/Shell */
     (void)fermix_fb_compute_layout(&g_layout, g_fb_w, g_fb_h, g_fb_fmt);
+    fb_reset_clip();
     fermix_fb_dirty_reset(&g_dirty);
     (void)fermix_fb_surface_init(&g_surf_panel, 1, 0, 0, g_layout.width, g_layout.topbar_h, 10);
     (void)fermix_fb_surface_init(&g_surf_term, 2, g_layout.term_x, g_layout.term_y,
                                  g_layout.term_w, g_layout.term_h, 1);
+
+    (void)fermix_wm_init(&g_wm, g_layout.width, g_layout.height, g_layout.topbar_h, g_layout.scale);
+    int64_t sc_wm = g_layout.scale;
+    int64_t tb_h = 26 * sc_wm;
+    int64_t term_w = (g_layout.width * 58) / 100;
+    int64_t term_h = g_layout.height - g_layout.topbar_h - 32 * sc_wm;
+    int64_t mon_w = (g_layout.width * 38) / 100;
+    int64_t mon_h = ((g_layout.height - g_layout.topbar_h) * 56) / 100;
+    if (mon_h < 220 * sc_wm) mon_h = 220 * sc_wm;
+    g_win_mon_slot = fermix_wm_create_window(&g_wm, 2, g_layout.width - mon_w - 16 * sc_wm,
+                                             g_layout.topbar_h + 44 * sc_wm, mon_w, mon_h, tb_h);
+    g_win_term_slot = fermix_wm_create_window(&g_wm, 1, 16 * sc_wm,
+                                              g_layout.topbar_h + 14 * sc_wm, term_w, term_h, tb_h);
 
     (void)fermix_hid_init(&g_hid, g_fb_w, g_fb_h);
     for (int i = 0; i < 5; i++) {
@@ -1919,7 +2209,38 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         int64_t st_hybrid = fermix_hybrid_self_test();
         int64_t st_hid = fermix_hid_self_test();
         int64_t st_fb = fermix_fb_self_test();
+        int64_t st_wm = fermix_wm_comp_self_test();
         uint64_t stress_csum = fermix_hybrid_sched_stress(&g_hybrid);
+
+        /* Exercise live Mini-Xfce D1 compositor: Z-order focus + titlebar drag + dirty-rect flush */
+        int64_t wm_z_focus = 0;
+        int64_t wm_drag = 0;
+        if (g_win_mon_slot >= 0 && g_win_term_slot >= 0) {
+            int64_t mx = g_wm.win_x[g_win_mon_slot] + g_wm.win_w[g_win_mon_slot] - 40 * g_layout.scale;
+            int64_t my = g_wm.win_y[g_win_mon_slot] + g_wm.win_titlebar_h[g_win_mon_slot] + 20 * g_layout.scale;
+            if (fermix_wm_pointer_down(&g_wm, mx, my) == 1 && g_wm.focused_slot == g_win_mon_slot) {
+                wm_z_focus = 1;
+            }
+            wm_composite_dirty(1);
+
+            int64_t old_mx = g_wm.win_x[g_win_mon_slot];
+            int64_t old_my = g_wm.win_y[g_win_mon_slot];
+            int64_t tbx = old_mx + 24 * g_layout.scale;
+            int64_t tby = old_my + 10 * g_layout.scale;
+            int64_t ev_ds = fermix_wm_pointer_down(&g_wm, tbx, tby);
+            int64_t ev_dm = fermix_wm_pointer_move(&g_wm, tbx - 4 * g_layout.scale, tby + 14 * g_layout.scale);
+            int64_t ev_du = fermix_wm_pointer_up(&g_wm);
+            if (ev_ds == 2 && ev_dm == 3 && ev_du == 4 &&
+                (g_wm.win_x[g_win_mon_slot] != old_mx || g_wm.win_y[g_win_mon_slot] != old_my) &&
+                fermix_wm_dirty_count(&g_wm) > 0) {
+                wm_drag = 1;
+            }
+            wm_composite_dirty(1);
+
+            /* Bring Terminal back to front for crisp interactive screenshot */
+            (void)fermix_wm_focus_window(&g_wm, g_win_term_slot);
+            wm_composite_dirty(1);
+        }
 
         /* Exercise virtual mouse click on top-bar action buttons 0..3 */
         int64_t vclicks = 0;
@@ -1967,6 +2288,20 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         uefi_serial_puts(" vclicks=");
         uefi_serial_put_dec((uint64_t)vclicks);
         uefi_serial_puts("\n");
+
+        uefi_serial_puts("[fermix-uefi] WM_COMP ok | windows=");
+        uefi_serial_put_dec((uint64_t)g_wm.window_count);
+        uefi_serial_puts(" z_focus=");
+        uefi_serial_put_dec((uint64_t)wm_z_focus);
+        uefi_serial_puts(" drag=");
+        uefi_serial_put_dec((uint64_t)wm_drag);
+        uefi_serial_puts(" dirty_rects=");
+        uefi_serial_put_dec((uint64_t)g_wm.total_dirty_rects);
+        if (st_wm == 0 && wm_z_focus == 1 && wm_drag == 1 && g_wm.total_dirty_rects > 0) {
+            uefi_serial_puts(" PASS\n");
+        } else {
+            uefi_serial_puts(" FAIL\n");
+        }
 
         uefi_serial_puts("[fermix-uefi] VFS+SHELL ok | ram_only=1 caps=");
         uefi_serial_put_dec((uint64_t)fermix_cap_active_count(&g_caps));

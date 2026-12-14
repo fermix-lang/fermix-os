@@ -49,6 +49,7 @@ Following the classic GNU architectural split, `fermix-lang` separates the compi
 | [`kernel/src/hybrid_sched.fmx`](kernel/src/hybrid_sched.fmx) | UEFI Live | Pure-Fermix 4P + 4LPE hybrid cluster scheduler (`CORE_TYPE_P`/`CORE_TYPE_LPE`/`CORE_TYPE_SYM`, separated P-cluster UI vs LPE-cluster background runqueues, symmetric QEMU fallback, deterministic `fermix_hybrid_sched_stress`) |
 | [`kernel/src/hid.fmx`](kernel/src/hid.fmx) | UEFI Live | Pure-Fermix USB HID Boot-Protocol mouse (3/4/5-byte) & keyboard (8-byte) decoder, cursor clamping, and clickable UI button hit-testing |
 | [`kernel/src/fb.fmx`](kernel/src/fb.fmx) | UEFI Live | Pure-Fermix UEFI GOP dirty-rect compositor primitives (`FbDirtyRect`, `FbSurfaceDesc` for Mini-Xfce `#20`), minimal 30px top status bar + fullscreen high-contrast UTF-8 terminal layout (paired with PAT/WC RAM backbuffer, 64-bit `rep movsq` flush, and 16x16 CJK bitmap font subset) |
+| [`kernel/src/wm_comp.fmx`](kernel/src/wm_comp.fmx) | Mini-Xfce D1 | Pure-Fermix multi-surface dirty-rect window compositor (`WM_MAX_WINDOWS = 8`, Z-order focus promotion, titlebar drag/clamping, minimize/close hit-testing, rectangle clipping, and 2px-aligned dirty-rect accumulation for `rep movsq` WC VRAM flush) |
 
 ## Quick Start (Linux / WSL with GCC & QEMU)
 

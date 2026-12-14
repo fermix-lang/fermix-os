@@ -33,6 +33,7 @@ KERNEL_MODULES: tuple[str, ...] = (
     "hybrid_sched",
     "hid",
     "fb",
+    "wm_comp",
     "kmain",
 )
 

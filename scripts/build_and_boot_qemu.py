@@ -23,6 +23,8 @@ KERNEL_MODULES: tuple[str, ...] = (
     "elf64",
     "domain_drv",
     "proc",
+    "vfs",
+    "shell",
     "kmain",
 )
 
@@ -44,11 +46,117 @@ EXPECTED_SERIAL_LINES: tuple[str, ...] = (
     "[fermix-os] K9 HOT-UPGRADE ok | fmx1_vwt=1 v1->v2_pkts=16->32 domains=bare/hw/lang PASS",
     "[fermix-os] K10 PROC ok | procs=2 cr3_isolated=1 no_ambient_cap=1 cr3_switches=",
     "ipc_cap=0xcafe0001 wait_rc=41/42 reaped=2 PASS",
+    "[fermix-os] K11 VFS+SHELL ok | blk_rw=1 persist=1 remount_ok=1 "
+    "cap_confinement=1 ro_attenuate=1 oneshot_upgrade=1 PASS",
     "[fermix-os] M2 ok | K5=SCHED K6=SPSC+VIRTIO K7=FREESTANDING PASS",
     "[fermix-os] M3 ok | K8=RING3+SYSCALL+ELF64 K9=FMX1_HOT_UPGRADE CAP=PURE_CAP+DOMAINS PASS",
     "[fermix-os] boot ok | fermix_kmain=0x464d5830 | frames=256 PASS",
 )
 EXPECTED_QEMU_EXIT_CODE = 33  # isa-debug-exit: ((0x10 << 1) | 1)
+
+K6_SECTOR0_MAGIC = 0x464D585649525430
+K6_SECTOR0_TAG = 0x000000004B364F4B
+FMXFS_MAGIC = b"FMXFS001"
+HELLO_CONTENT = b"Hello from Fermix OS persistent capability VFS!\n"
+EXPECTED_PERSISTED_NAME = b"out.txt"
+EXPECTED_PERSISTED_PAYLOAD = b"fermix-k11-persisted-ok"
+
+
+def build_virtio_disk_image() -> bytes:
+    """Construct the 128-sector (64 KiB) VirtIO-blk image with K6 sector 0 + K11 FMXFS001."""
+    img = bytearray(128 * 512)
+
+    # Sector 0: K6 VirtIO-blk magic words (must remain untouched by VFS).
+    sector0_words = [K6_SECTOR0_MAGIC, K6_SECTOR0_TAG] + [
+        0x464D583600000000 + idx for idx in range(2, 64)
+    ]
+    img[0:512] = struct.pack("<64Q", *sector0_words)
+
+    # Sector 2: FMXFS001 superblock.
+    sb = bytearray(512)
+    sb[0:8] = FMXFS_MAGIC
+    struct.pack_into(
+        "<9I",
+        sb,
+        8,
+        1,    # version
+        512,  # sector_size
+        128,  # total_sectors
+        3,    # dir_table_sector
+        4,    # file_table_sector
+        8,    # data_start_sector
+        2,    # dir_count (docs, tmp)
+        1,    # file_count (hello.txt)
+        9,    # next_data_sector
+    )
+    img[2 * 512 : 3 * 512] = sb
+
+    # Sector 3: Directory table (8 x 64-byte entries).
+    dt = bytearray(512)
+    for idx, (did, dname) in enumerate(((1, b"docs"), (2, b"tmp"))):
+        base = idx * 64
+        struct.pack_into("<3I", dt, base, did, 1, len(dname))
+        dt[base + 12 : base + 12 + len(dname)] = dname
+    img[3 * 512 : 4 * 512] = dt
+
+    # Sector 4: File table half 0 (pre-populated with docs/hello.txt at sector 8).
+    ft0 = bytearray(512)
+    hello_name = b"hello.txt"
+    struct.pack_into("<5I", ft0, 0, 1, 1, 8, len(HELLO_CONTENT), len(hello_name))
+    ft0[20 : 20 + len(hello_name)] = hello_name
+    img[4 * 512 : 5 * 512] = ft0
+
+    # Sector 8: Pre-populated data for docs/hello.txt.
+    img[8 * 512 : 8 * 512 + len(HELLO_CONTENT)] = HELLO_CONTENT
+    return bytes(img)
+
+
+def verify_persisted_disk_image(virtio_img: Path) -> None:
+    """Verify post-QEMU VirtIO-blk image preserves K6 sector 0 and persisted K11 @tmp/out.txt."""
+    raw = virtio_img.read_bytes()
+    if len(raw) != 128 * 512:
+        raise RuntimeError(f"Unexpected virtio_blk.img size: {len(raw)} bytes")
+
+    w0, w1 = struct.unpack_from("<2Q", raw, 0)
+    if w0 != K6_SECTOR0_MAGIC or w1 != K6_SECTOR0_TAG:
+        raise RuntimeError(f"K6 sector 0 magic corrupted: w0={w0:#x} w1={w1:#x}")
+
+    sb = raw[2 * 512 : 3 * 512]
+    if sb[0:8] != FMXFS_MAGIC:
+        raise RuntimeError(f"K11 superblock magic mismatch: {sb[0:8]!r}")
+    ver, sec_sz, total_sec, _, _, _, dir_cnt, file_cnt, next_sec = struct.unpack_from("<9I", sb, 8)
+    if ver != 1 or sec_sz != 512 or total_sec != 128 or dir_cnt != 2 or file_cnt < 2:
+        raise RuntimeError(
+            f"K11 superblock metadata mismatch: ver={ver} dirs={dir_cnt} "
+            f"files={file_cnt} next_sec={next_sec}"
+        )
+
+    ft = raw[4 * 512 : 6 * 512]
+    found_sector = -1
+    found_size = -1
+    for slot in range(16):
+        base = slot * 64
+        in_use, dir_id, data_sec, fsize, nlen = struct.unpack_from("<5I", ft, base)
+        if in_use == 1 and dir_id == 2:
+            name = ft[base + 20 : base + 20 + nlen]
+            if name == EXPECTED_PERSISTED_NAME:
+                found_sector = data_sec
+                found_size = fsize
+                break
+    if found_sector < 8 or found_sector >= 24:
+        raise RuntimeError("K11 persisted @tmp/out.txt entry not found in VirtIO-blk file table")
+
+    persisted = raw[found_sector * 512 : found_sector * 512 + found_size]
+    if persisted != EXPECTED_PERSISTED_PAYLOAD:
+        raise RuntimeError(
+            f"K11 persisted @tmp/out.txt payload mismatch: got {persisted!r}, "
+            f"expected {EXPECTED_PERSISTED_PAYLOAD!r}"
+        )
+    print(
+        f"[fermix-os] POST-QEMU DISK PERSISTENCE VERIFIED: "
+        f"@tmp/out.txt (sector={found_sector}, bytes={found_size}, "
+        f"payload={persisted.decode('ascii')!r})"
+    )
 
 
 def run(cmd: list[str], cwd: Path) -> str:
@@ -183,11 +291,7 @@ def boot_in_qemu(kernel_elf: Path) -> None:
         raise RuntimeError("`qemu-system-x86_64` not found on PATH.")
 
     virtio_img = kernel_elf.parent / "virtio_blk.img"
-    sector0_words = [0x464D585649525430, 0x000000004B364F4B] + [
-        0x464D583600000000 + idx for idx in range(2, 64)
-    ]
-    sector0 = struct.pack("<64Q", *sector0_words)
-    virtio_img.write_bytes(sector0 + bytes(127 * 512))
+    virtio_img.write_bytes(build_virtio_disk_image())
 
     qemu_log = kernel_elf.parent / "qemu.log"
     cmd = [
@@ -247,6 +351,7 @@ def boot_in_qemu(kernel_elf: Path) -> None:
     for expected in EXPECTED_SERIAL_LINES:
         if expected not in output:
             raise RuntimeError(f"Missing expected serial boot line: {expected!r}")
+    verify_persisted_disk_image(virtio_img)
     print("[fermix-os] QEMU BARE-METAL BOOT VERIFICATION PASSED")
 
 

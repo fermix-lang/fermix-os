@@ -1,0 +1,472 @@
+#!/usr/bin/env python3
+"""Build Ventoy-bootable UEFI x86_64 live ISO (`build/fermix-os.iso`) and verify in QEMU OVMF."""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+import zlib
+from pathlib import Path
+
+from bootstrap_compiler import ROOT, bootstrap_fermix1
+
+UEFI_KERNEL_MODULES: tuple[str, ...] = (
+    "hybrid_sched",
+    "hid",
+    "fb",
+    "cap",
+    "vfs",
+    "shell",
+)
+
+EXPECTED_UEFI_SERIAL_MARKERS: tuple[str, ...] = (
+    "[fermix-uefi] x86_64 UEFI live mode active",
+    "[fermix-uefi] GOP ok | res=",
+    "[fermix-uefi] ACPI MADT ok | madt=1",
+    "[fermix-uefi] SMP ok | online_cpus=4",
+    "[fermix-uefi] XHCI ok | found=1 ports=2 mouse=1 kbd=1",
+    "[fermix-uefi] HYBRID_SCHED ok | self_test=1",
+    "[fermix-uefi] HID+FB ok | hid_st=1 fb_st=1 vclicks=4",
+    "[fermix-uefi] VFS+SHELL ok | ram_only=1",
+    "[fermix-uefi] UI_READY",
+    "[fermix-uefi] BOOT PASS",
+)
+
+EXPECTED_QEMU_EXIT_CODE = 33  # isa-debug-exit: ((0x10 << 1) | 1)
+
+
+def run_cmd(cmd: list[str], cwd: Path) -> str:
+    res = subprocess.run(cmd, check=False, cwd=str(cwd), capture_output=True, text=True)
+    if res.returncode != 0:
+        raise RuntimeError(
+            f"Command failed ({res.returncode}): {' '.join(cmd)}\n"
+            f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+        )
+    return res.stdout
+
+
+def find_ovmf_code() -> Path:
+    candidates = (
+        Path("/usr/share/OVMF/OVMF_CODE.fd"),
+        Path("/usr/share/OVMF/OVMF_CODE_4M.fd"),
+        Path("/usr/share/ovmf/OVMF.fd"),
+        Path("/usr/share/qemu/OVMF.fd"),
+    )
+    for path in candidates:
+        if path.is_file():
+            return path
+    raise RuntimeError(
+        "OVMF UEFI firmware not found. Install `ovmf` (expected /usr/share/OVMF/OVMF_CODE.fd)."
+    )
+
+
+def convert_ppm_to_png(ppm_path: Path, png_path: Path) -> tuple[int, int, int]:
+    """Convert binary P6 PPM screendump to PNG (pure Python stdlib) and return (w, h, distinct)."""
+    data = ppm_path.read_bytes()
+    if not data.startswith(b"P6"):
+        raise RuntimeError(f"Unexpected PPM header in {ppm_path}")
+
+    idx = 2
+    tokens: list[bytes] = []
+    n = len(data)
+    while len(tokens) < 3 and idx < n:
+        while idx < n and data[idx] in b" \t\r\n":
+            idx += 1
+        if idx < n and data[idx] == ord("#"):
+            while idx < n and data[idx] != ord("\n"):
+                idx += 1
+            continue
+        start = idx
+        while idx < n and data[idx] not in b" \t\r\n":
+            idx += 1
+        if idx > start:
+            tokens.append(data[start:idx])
+    if len(tokens) < 3:
+        raise RuntimeError("Malformed PPM header")
+    width = int(tokens[0])
+    height = int(tokens[1])
+    maxval = int(tokens[2])
+    if width <= 0 or height <= 0 or maxval != 255:
+        raise RuntimeError(f"Unsupported PPM dimensions/maxval: {width}x{height} max={maxval}")
+
+    # Skip single whitespace byte after maxval
+    if idx < n and data[idx] in b" \t\r\n":
+        idx += 1
+    rgb = data[idx : idx + width * height * 3]
+    if len(rgb) != width * height * 3:
+        raise RuntimeError(
+            f"Truncated PPM pixel payload: got {len(rgb)}, expected {width * height * 3}"
+        )
+
+    # Sample distinct colors to verify framebuffer is non-blank
+    distinct_colors: set[tuple[int, int, int]] = set()
+    stride = max(1, (width * height) // 4096)
+    for px in range(0, width * height, stride):
+        off = px * 3
+        distinct_colors.add((rgb[off], rgb[off + 1], rgb[off + 2]))
+
+    # Encode RGB PNG using stdlib zlib
+    raw_rows = bytearray()
+    row_bytes = width * 3
+    for y in range(height):
+        raw_rows.append(0)  # Filter type 0 (None)
+        raw_rows.extend(rgb[y * row_bytes : (y + 1) * row_bytes])
+
+    def png_chunk(tag: bytes, payload: bytes) -> bytes:
+        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
+        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
+
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    idat = zlib.compress(bytes(raw_rows), level=6)
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        + png_chunk(b"IHDR", ihdr)
+        + png_chunk(b"IDAT", idat)
+        + png_chunk(b"IEND", b"")
+    )
+    png_path.write_bytes(png_bytes)
+    return width, height, len(distinct_colors)
+
+
+def build_uefi_iso(fermix_dir: Path | None = None, requested_cc: str | None = None) -> Path:
+    """Compile pure-Fermix modules + UEFI bootloader into BOOTX64.EFI and Ventoy-bootable ISO."""
+    tc = bootstrap_fermix1(root=ROOT, fermix_dir=fermix_dir, requested_cc=requested_cc)
+
+    clang_bin = shutil.which("clang")
+    lld_bin = shutil.which("lld") or shutil.which("lld-link")
+    xorriso_bin = shutil.which("xorriso")
+    mkfs_vfat = shutil.which("mkfs.vfat") or (
+        "/usr/sbin/mkfs.vfat" if Path("/usr/sbin/mkfs.vfat").is_file() else None
+    )
+    mmd_bin = shutil.which("mmd")
+    mcopy_bin = shutil.which("mcopy")
+
+    for name, path in (
+        ("clang", clang_bin),
+        ("lld", lld_bin),
+        ("xorriso", xorriso_bin),
+        ("mkfs.vfat", mkfs_vfat),
+        ("mmd", mmd_bin),
+        ("mcopy", mcopy_bin),
+    ):
+        if not path:
+            raise RuntimeError(f"Required tool `{name}` not found on PATH.")
+    assert clang_bin is not None
+    assert xorriso_bin is not None
+    assert mkfs_vfat is not None
+    assert mmd_bin is not None
+    assert mcopy_bin is not None
+
+    uefi_build = ROOT / "build" / "uefi"
+    gen_dir = uefi_build / "gen"
+    iso_root = uefi_build / "iso_root"
+    efi_boot_dir = iso_root / "EFI" / "BOOT"
+    for d in (uefi_build, gen_dir, efi_boot_dir):
+        d.mkdir(parents=True, exist_ok=True)
+
+    trap_hdr = ROOT / "boot" / "uefi_x86_64" / "uefi_trap.h"
+    uefi_cflags = [
+        clang_bin,
+        "-target",
+        "x86_64-unknown-windows",
+        "-std=c17",
+        "-O2",
+        "-fwrapv",
+        "-ffreestanding",
+        "-fno-stack-protector",
+        "-mno-red-zone",
+        "-mno-stack-arg-probe",
+        "-Wall",
+        "-Wextra",
+        "-Werror",
+    ]
+
+    objs: list[Path] = []
+    for mod in UEFI_KERNEL_MODULES:
+        fmx_path = ROOT / "kernel" / "src" / f"{mod}.fmx"
+        diag_file = gen_dir / f"{mod}.diag"
+        out_prefix = gen_dir / mod
+        out_c = gen_dir / f"{mod}.c"
+        out_o = gen_dir / f"{mod}.o"
+        print(f"[fermix-uefi] checking & emitting kernel/src/{mod}.fmx via {tc.source_label}...")
+        run_cmd([str(tc.fermix1), "check", str(fmx_path), str(diag_file)], cwd=ROOT)
+        diag_text = diag_file.read_text(encoding="utf-8").strip()
+        if diag_text:
+            raise RuntimeError(f"Fermix diagnostics for {mod}.fmx:\n{diag_text}")
+        run_cmd(
+            [
+                str(tc.fermix1),
+                "emit",
+                "--lib",
+                "--profile=freestanding",
+                str(fmx_path),
+                str(out_prefix),
+            ],
+            cwd=ROOT,
+        )
+        run_cmd(
+            [
+                *uefi_cflags,
+                "-include",
+                str(trap_hdr),
+                f"-I{gen_dir}",
+                "-c",
+                str(out_c),
+                "-o",
+                str(out_o),
+            ],
+            cwd=ROOT,
+        )
+        objs.append(out_o)
+
+    boot_dir = ROOT / "boot" / "uefi_x86_64"
+    tramp_o = uefi_build / "uefi_ap_tramp.o"
+    xhci_o = uefi_build / "xhci.o"
+    efi_boot_o = uefi_build / "efi_boot.o"
+
+    print("[fermix-uefi] assembling relocatable UEFI AP trampoline...")
+    run_cmd(
+        [
+            clang_bin,
+            "-target",
+            "x86_64-unknown-windows",
+            "-c",
+            str(boot_dir / "uefi_ap_tramp.S"),
+            "-o",
+            str(tramp_o),
+        ],
+        cwd=ROOT,
+    )
+    print("[fermix-uefi] compiling xHCI HID driver & UEFI bootloader...")
+    run_cmd(
+        [*uefi_cflags, f"-I{boot_dir}", "-c", str(boot_dir / "xhci.c"), "-o", str(xhci_o)],
+        cwd=ROOT,
+    )
+    run_cmd(
+        [
+            *uefi_cflags,
+            f"-I{boot_dir}",
+            f"-I{gen_dir}",
+            "-c",
+            str(boot_dir / "efi_boot.c"),
+            "-o",
+            str(efi_boot_o),
+        ],
+        cwd=ROOT,
+    )
+    objs.extend([tramp_o, xhci_o, efi_boot_o])
+
+    bootx64_efi = efi_boot_dir / "BOOTX64.EFI"
+    print("[fermix-uefi] linking PE32+ EFI/BOOT/BOOTX64.EFI via lld...")
+    run_cmd(
+        [
+            clang_bin,
+            "-target",
+            "x86_64-unknown-windows",
+            "-nostdlib",
+            "-fuse-ld=lld",
+            "-Wl,-subsystem:efi_application",
+            "-Wl,-entry:efi_main",
+            *(str(o) for o in objs),
+            "-o",
+            str(bootx64_efi),
+        ],
+        cwd=ROOT,
+    )
+    print(f"[fermix-uefi] built {bootx64_efi} ({bootx64_efi.stat().st_size} bytes)")
+
+    # Build 34 MiB FAT32 EFI System Partition image (efiboot.img)
+    efiboot_img = iso_root / "efiboot.img"
+    if efiboot_img.exists():
+        efiboot_img.unlink()
+    efiboot_img.write_bytes(b"\x00" * (34 * 1024 * 1024))
+    run_cmd([mkfs_vfat, "-F", "32", "-n", "FERMIX_EFI", str(efiboot_img)], cwd=ROOT)
+    run_cmd([mmd_bin, "-i", str(efiboot_img), "::/EFI", "::/EFI/BOOT"], cwd=ROOT)
+    run_cmd(
+        [mcopy_bin, "-i", str(efiboot_img), str(bootx64_efi), "::/EFI/BOOT/BOOTX64.EFI"],
+        cwd=ROOT,
+    )
+
+    # Build Ventoy-compatible El Torito UEFI ISO9660 image
+    iso_path = ROOT / "build" / "fermix-os.iso"
+    if iso_path.exists():
+        iso_path.unlink()
+    print("[fermix-uefi] building Ventoy-bootable El Torito UEFI ISO via xorriso...")
+    run_cmd(
+        [
+            xorriso_bin,
+            "-as",
+            "mkisofs",
+            "-R",
+            "-J",
+            "-V",
+            "FERMIX_OS_UEFI",
+            "-e",
+            "efiboot.img",
+            "-no-emul-boot",
+            "-isohybrid-gpt-basdat",
+            "-o",
+            str(iso_path),
+            str(iso_root),
+        ],
+        cwd=ROOT,
+    )
+    sha256 = hashlib.sha256(iso_path.read_bytes()).hexdigest()
+    print(f"[fermix-uefi] built {iso_path} ({iso_path.stat().st_size} bytes, sha256={sha256})")
+    return iso_path
+
+
+def boot_test_uefi_iso(iso_path: Path, screenshot_png: Path) -> None:
+    """Boot fermix-os.iso in QEMU OVMF UEFI (-smp 4 + xHCI mouse/kbd) & capture screenshot."""
+    qemu_bin = shutil.which("qemu-system-x86_64")
+    if not qemu_bin:
+        raise RuntimeError("`qemu-system-x86_64` not found on PATH.")
+    ovmf_code = find_ovmf_code()
+
+    mon_sock = iso_path.parent / "qemu_uefi_mon.sock"
+    ppm_path = iso_path.parent / "fermix-os-uefi-screenshot.ppm"
+    for p in (mon_sock, ppm_path, screenshot_png):
+        if p.exists():
+            p.unlink()
+
+    cmd = [
+        qemu_bin,
+        "-drive",
+        f"if=pflash,format=raw,readonly=on,file={ovmf_code}",
+        "-m",
+        "256M",
+        "-smp",
+        "4",
+        "-cdrom",
+        str(iso_path),
+        "-boot",
+        "d",
+        "-vga",
+        "std",
+        "-display",
+        "none",
+        "-device",
+        "qemu-xhci,id=xhci0",
+        "-device",
+        "usb-mouse,bus=xhci0.0",
+        "-device",
+        "usb-kbd,bus=xhci0.0",
+        "-device",
+        "isa-debug-exit,iobase=0xf4,iosize=0x04",
+        "-serial",
+        "stdio",
+        "-monitor",
+        f"unix:{mon_sock},server,nowait",
+        "-no-reboot",
+    ]
+    print(f"[fermix-uefi] booting QEMU OVMF: {' '.join(cmd)}")
+
+    proc = subprocess.Popen(
+        cmd,
+        cwd=str(ROOT),
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        bufsize=1,
+    )
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+
+    serial_lines: list[str] = []
+    screenshot_captured = False
+    deadline = time.monotonic() + 35.0
+
+    try:
+        while time.monotonic() < deadline:
+            line = proc.stdout.readline()
+            if line:
+                clean = line.rstrip("\r\n")
+                serial_lines.append(clean)
+                print(clean)
+                if "[fermix-uefi] UI_READY" in clean and not screenshot_captured:
+                    time.sleep(0.3)
+                    try:
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                            s.settimeout(3.0)
+                            s.connect(str(mon_sock))
+                            s.sendall(f"screendump {ppm_path}\n".encode())
+                            time.sleep(0.5)
+                    except OSError as exc:
+                        print(f"[fermix-uefi] monitor screendump warning: {exc}", file=sys.stderr)
+                    if ppm_path.is_file() and ppm_path.stat().st_size > 1000:
+                        screenshot_captured = True
+            elif proc.poll() is not None:
+                break
+        if proc.poll() is None:
+            proc.kill()
+            raise RuntimeError("QEMU OVMF UEFI boot test timed out after 35s.")
+    finally:
+        if mon_sock.exists():
+            mon_sock.unlink()
+
+    rem_out, rem_err = proc.communicate(timeout=5)
+    if rem_out:
+        for ln in rem_out.splitlines():
+            serial_lines.append(ln)
+            print(ln)
+    if rem_err.strip():
+        print(f"[fermix-uefi] QEMU stderr:\n{rem_err.strip()}", file=sys.stderr)
+
+    full_output = "\n".join(serial_lines)
+    if proc.returncode != EXPECTED_QEMU_EXIT_CODE:
+        raise RuntimeError(
+            f"QEMU OVMF exited with {proc.returncode}, expected {EXPECTED_QEMU_EXIT_CODE}"
+        )
+    for marker in EXPECTED_UEFI_SERIAL_MARKERS:
+        if marker not in full_output:
+            raise RuntimeError(f"Missing expected UEFI serial marker: {marker!r}")
+
+    if not ppm_path.is_file():
+        raise RuntimeError("Failed to capture QEMU OVMF framebuffer screendump PPM.")
+    w, h, distinct = convert_ppm_to_png(ppm_path, screenshot_png)
+    if distinct < 4:
+        raise RuntimeError(
+            f"Captured framebuffer screenshot looks blank (distinct colors={distinct})"
+        )
+    print(
+        f"[fermix-uefi] SCREENSHOT VERIFIED: {screenshot_png} "
+        f"({w}x{h}, {distinct} distinct sampled colors, {screenshot_png.stat().st_size} bytes)"
+    )
+    print("[fermix-uefi] QEMU OVMF UEFI LIVE ISO BOOT VERIFICATION PASSED")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Build & verify Ventoy-bootable UEFI live ISO.")
+    parser.add_argument("--fermix-dir", type=Path, default=None, help="Local fermix checkout dir.")
+    parser.add_argument("--cc", type=str, default=None, help="Override host C23 compiler.")
+    parser.add_argument(
+        "--boot-test",
+        action="store_true",
+        help="Boot fermix-os.iso in QEMU OVMF (-smp 4 + xHCI mouse/kbd) and capture screenshot.",
+    )
+    parser.add_argument(
+        "--screenshot-out",
+        type=Path,
+        default=ROOT / "build" / "fermix-os-uefi-screenshot.png",
+        help="Output path for captured UEFI GOP framebuffer PNG screenshot.",
+    )
+    args = parser.parse_args()
+
+    try:
+        iso_path = build_uefi_iso(fermix_dir=args.fermix_dir, requested_cc=args.cc)
+        if args.boot_test:
+            boot_test_uefi_iso(iso_path, args.screenshot_out)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
+        print(f"[fermix-uefi] FAIL: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

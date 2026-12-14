@@ -1,0 +1,321 @@
+module fermix_os_hid;
+
+// Fermix OS — Pure-Fermix USB HID Boot-Protocol Mouse & Keyboard Decoder,
+// Smooth Cursor Clamping, and Clickable UI Button Hit-Testing.
+// Zero raw(FFI), zero extern "C", zero libc.
+//
+// Compatible with standard 3/4/5-byte USB HID Boot-Protocol mouse reports
+// (e.g. Valkyrie M5 Lite 2.4G wireless dongle & QEMU usb-mouse) and 8-byte
+// Boot-Protocol keyboard reports (QEMU usb-kbd & standard USB keyboards).
+
+const HID_MAX_BUTTONS: i64 = 8;
+
+pub resilient struct HidState {
+    screen_w: i64,
+    screen_h: i64,
+    cursor_x: i64,
+    cursor_y: i64,
+    buttons: u32,
+    prev_buttons: u32,
+    wheel_accum: i64,
+    mouse_packets: u64,
+    kbd_packets: u64,
+    last_dx: i64,
+    last_dy: i64,
+    last_key_ascii: u8,
+    prev_kbd_keys: [u8; 6],
+    btn_count: i64,
+    btn_x: [i64; 8],
+    btn_y: [i64; 8],
+    btn_w: [i64; 8],
+    btn_h: [i64; 8],
+    hovered_btn: i64,
+    clicked_btn: i64,
+}
+
+@no_recursion
+fn sign_extend_i8(v: u8) -> i64 {
+    let val: i64 = v as i64;
+    if val >= 128 {
+        return val - 256;
+    }
+    return val;
+}
+
+@no_recursion
+export "C" fn fermix_hid_init(inout h: HidState, screen_w: i64, screen_h: i64) -> i64 {
+    if screen_w <= 0 || screen_h <= 0 {
+        return -1;
+    }
+    h.screen_w = screen_w;
+    h.screen_h = screen_h;
+    h.cursor_x = screen_w / 2;
+    h.cursor_y = screen_h / 2;
+    h.buttons = 0;
+    h.prev_buttons = 0;
+    h.wheel_accum = 0;
+    h.mouse_packets = 0;
+    h.kbd_packets = 0;
+    h.last_dx = 0;
+    h.last_dy = 0;
+    h.last_key_ascii = 0;
+    h.btn_count = 0;
+    h.hovered_btn = -1;
+    h.clicked_btn = -1;
+
+    var k: i64 = 0;
+    loop(max = 6) {
+        if k >= 6 {
+            break;
+        }
+        h.prev_kbd_keys[k] = 0;
+        k = k + 1;
+    }
+
+    var b: i64 = 0;
+    loop(max = 8) {
+        if b >= HID_MAX_BUTTONS {
+            break;
+        }
+        h.btn_x[b] = 0;
+        h.btn_y[b] = 0;
+        h.btn_w[b] = 0;
+        h.btn_h[b] = 0;
+        b = b + 1;
+    }
+    return 0;
+}
+
+@no_recursion
+export "C" fn fermix_hid_register_button(
+    inout h: HidState,
+    idx: i64,
+    x: i64,
+    y: i64,
+    w: i64,
+    h_px: i64,
+) -> i64 {
+    if idx < 0 || idx >= HID_MAX_BUTTONS || w <= 0 || h_px <= 0 {
+        return -1;
+    }
+    h.btn_x[idx] = x;
+    h.btn_y[idx] = y;
+    h.btn_w[idx] = w;
+    h.btn_h[idx] = h_px;
+    if idx + 1 > h.btn_count {
+        h.btn_count = idx + 1;
+    }
+    return 0;
+}
+
+@no_recursion
+export "C" fn fermix_hid_hit_test(inout h: HidState, x: i64, y: i64) -> i64 {
+    var i: i64 = 0;
+    loop(max = 8) {
+        if i >= h.btn_count || i >= HID_MAX_BUTTONS {
+            break;
+        }
+        let bx: i64 = h.btn_x[i];
+        let by: i64 = h.btn_y[i];
+        let bw: i64 = h.btn_w[i];
+        let bh: i64 = h.btn_h[i];
+        if bw > 0 && bh > 0 && x >= bx && x < bx + bw && y >= by && y < by + bh {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// Decode standard 3/4/5-byte USB HID Boot-Protocol mouse report.
+// Returns clicked button index (>= 0) on left-button rising edge over a button, else -1.
+@no_recursion
+export "C" fn fermix_hid_decode_mouse(
+    inout h: HidState,
+    b0: u8,
+    b1: u8,
+    b2: u8,
+    b3: u8,
+    report_len: i64,
+) -> i64 {
+    if report_len < 3 {
+        return -2;
+    }
+    let dx: i64 = sign_extend_i8(b1);
+    let dy: i64 = sign_extend_i8(b2);
+    var nx: i64 = h.cursor_x + dx;
+    var ny: i64 = h.cursor_y + dy;
+
+    if nx < 0 {
+        nx = 0;
+    }
+    if nx >= h.screen_w {
+        nx = h.screen_w - 1;
+    }
+    if ny < 0 {
+        ny = 0;
+    }
+    if ny >= h.screen_h {
+        ny = h.screen_h - 1;
+    }
+
+    h.prev_buttons = h.buttons;
+    h.buttons = (b0 as u32) & 0x07;
+    h.cursor_x = nx;
+    h.cursor_y = ny;
+    h.last_dx = dx;
+    h.last_dy = dy;
+    if report_len >= 4 {
+        h.wheel_accum = h.wheel_accum + sign_extend_i8(b3);
+    }
+    h.mouse_packets = h.mouse_packets + 1;
+
+    let hit: i64 = fermix_hid_hit_test(inout h, nx, ny);
+    h.hovered_btn = hit;
+    h.clicked_btn = -1;
+
+    let left_now: u32 = h.buttons & 1;
+    let left_prev: u32 = h.prev_buttons & 1;
+    if left_now != 0 && left_prev == 0 && hit >= 0 {
+        h.clicked_btn = hit;
+        return hit;
+    }
+    return -1;
+}
+
+@no_recursion
+fn pick_shift(shift: u32, shifted: u8, normal: u8) -> u8 {
+    if shift != 0 {
+        return shifted;
+    }
+    return normal;
+}
+
+@no_recursion
+fn hid_usage_to_ascii(usage: u8, shift: u32) -> u8 {
+    // Letters 'a'..'z' (0x04..0x1D)
+    if usage >= 4 && usage <= 29 {
+        let base: u8 = pick_shift(shift, 65, 97);
+        return base + (usage - 4);
+    }
+    // Digits '1'..'9' (0x1E..0x26) and '0' (0x27)
+    if usage == 30 { return pick_shift(shift, 33, 49); } // 1 / !
+    if usage == 31 { return pick_shift(shift, 64, 50); } // 2 / @
+    if usage == 32 { return pick_shift(shift, 35, 51); } // 3 / #
+    if usage == 33 { return pick_shift(shift, 36, 52); } // 4 / $
+    if usage == 34 { return pick_shift(shift, 37, 53); } // 5 / %
+    if usage == 35 { return pick_shift(shift, 94, 54); } // 6 / ^
+    if usage == 36 { return pick_shift(shift, 38, 55); } // 7 / &
+    if usage == 37 { return pick_shift(shift, 42, 56); } // 8 / *
+    if usage == 38 { return pick_shift(shift, 40, 57); } // 9 / (
+    if usage == 39 { return pick_shift(shift, 41, 48); } // 0 / )
+
+    if usage == 40 { return 10; }  // Enter '\n'
+    if usage == 41 { return 27; }  // Esc
+    if usage == 42 { return 8; }   // Backspace
+    if usage == 43 { return 9; }   // Tab
+    if usage == 44 { return 32; }  // Space
+    if usage == 45 { return pick_shift(shift, 95, 45); } // - / _
+    if usage == 46 { return pick_shift(shift, 43, 61); } // = / +
+    if usage == 47 { return pick_shift(shift, 123, 91); } // [ / {
+    if usage == 48 { return pick_shift(shift, 125, 93); } // ] / }
+    if usage == 51 { return pick_shift(shift, 58, 59); } // ; / :
+    if usage == 54 { return pick_shift(shift, 60, 44); } // , / <
+    if usage == 55 { return pick_shift(shift, 62, 46); } // . / >
+    if usage == 56 { return pick_shift(shift, 63, 47); } // / / ?
+    return 0;
+}
+
+@no_recursion
+fn key_was_held(inout h: HidState, usage: u8) -> i64 {
+    var i: i64 = 0;
+    loop(max = 6) {
+        if i >= 6 {
+            break;
+        }
+        if h.prev_kbd_keys[i] == usage {
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+// Decode 8-byte USB HID Boot-Protocol keyboard report (modifier + 6 keycodes) -> ASCII.
+@no_recursion
+export "C" fn fermix_hid_decode_kbd(
+    inout h: HidState,
+    modifiers: u8,
+    k0: u8,
+    k1: u8,
+    k2: u8,
+    k3: u8,
+    k4: u8,
+    k5: u8,
+) -> u8 {
+    let shift: u32 = (modifiers as u32) & 0x22;
+    var keys: [u8; 6] = @zeroed();
+    keys[0] = k0;
+    keys[1] = k1;
+    keys[2] = k2;
+    keys[3] = k3;
+    keys[4] = k4;
+    keys[5] = k5;
+
+    var emitted: u8 = 0;
+    var i: i64 = 0;
+    loop(max = 6) {
+        if i >= 6 {
+            break;
+        }
+        let u: u8 = keys[i];
+        if u >= 4 && key_was_held(inout h, u) == 0 && emitted == 0 {
+            emitted = hid_usage_to_ascii(u, shift);
+        }
+        i = i + 1;
+    }
+
+    var j: i64 = 0;
+    loop(max = 6) {
+        if j >= 6 {
+            break;
+        }
+        h.prev_kbd_keys[j] = keys[j];
+        j = j + 1;
+    }
+    h.kbd_packets = h.kbd_packets + 1;
+    if emitted != 0 {
+        h.last_key_ascii = emitted;
+    }
+    return emitted;
+}
+
+@no_recursion
+export "C" fn fermix_hid_self_test() -> i64 {
+    var h: HidState = @zeroed();
+    if fermix_hid_init(inout h, 1280, 800) != 0 {
+        return -10;
+    }
+    if fermix_hid_register_button(inout h, 0, 620, 380, 120, 40) != 0 {
+        return -11;
+    }
+    // Cursor starts at (640, 400), inside button 0. Move +10, -5 with left button pressed.
+    let clicked: i64 = fermix_hid_decode_mouse(inout h, 1, 10, 251, 1, 4);
+    if clicked != 0 || h.cursor_x != 650 || h.cursor_y != 395 || h.wheel_accum != 1 {
+        return -12;
+    }
+    // Holding left button should not re-trigger click.
+    if fermix_hid_decode_mouse(inout h, 1, 0, 0, 0, 4) != -1 {
+        return -13;
+    }
+    // Keyboard decode: Shift + '2' -> '@' (64).
+    let ch: u8 = fermix_hid_decode_kbd(inout h, 0x02, 31, 0, 0, 0, 0, 0);
+    if ch != 64 {
+        return -14;
+    }
+    // Holding same key does not repeat.
+    if fermix_hid_decode_kbd(inout h, 0x02, 31, 0, 0, 0, 0, 0) != 0 {
+        return -15;
+    }
+    return 0;
+}

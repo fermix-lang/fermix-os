@@ -264,6 +264,13 @@ static void serial_write_i64(int64_t val) {
     qemu_debug_exit(0x11);
 }
 
+[[noreturn]] void fermix_os_trap(int code) {
+    fermix_os_serial_write("[fermix-os] FMX_TRAP code=");
+    serial_write_i64((int64_t)code);
+    fermix_os_serial_write("\n");
+    fermix_os_panic("FMX_TRAP triggered in bare-metal kernel");
+}
+
 /* Freestanding memory primitives required by GCC under -ffreestanding -nostdlib. */
 void *memset(void *dst, int c, size_t n) {
     uint8_t *p = (uint8_t *)dst;

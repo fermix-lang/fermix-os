@@ -21,6 +21,7 @@ REQUIRED_FILES: tuple[str, ...] = (
     "boot/x86_64/linker.ld",
     "boot/x86_64/multiboot.S",
     "boot/x86_64/hal.c",
+    "boot/x86_64/fmx_trap.h",
     "kernel/src/kmain.fmx",
     "scripts/bootstrap_compiler.py",
     "scripts/build_and_boot_qemu.py",

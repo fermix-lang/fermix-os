@@ -63,3 +63,31 @@ jobs:
 
       - name: Bootstrap pinned fermix1, build bare-metal ELF & boot in QEMU
         run: python3 scripts/build_and_boot_qemu.py
+
+  uefi-iso-boot:
+    name: Build & Boot UEFI Live ISO in QEMU OVMF (x86_64)
+    needs: governance-and-harness
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install QEMU, OVMF, Clang/LLD, xorriso, mtools & dosfstools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq qemu-system-x86 ovmf xorriso mtools dosfstools clang lld
+
+      - name: Build Ventoy-bootable UEFI ISO & boot-test in QEMU OVMF (-smp 4 + xHCI HID)
+        run: python3 scripts/build_uefi_iso.py --boot-test
+
+      - name: Upload fermix-os.iso & UEFI GOP screenshot artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fermix-os-uefi-live-iso
+          path: |
+            build/fermix-os.iso
+            build/fermix-os-uefi-screenshot.png
+          if-no-files-found: error

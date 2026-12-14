@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import bootstrap_compiler as bc  # noqa: E402
 import build_and_boot_qemu as qemu_build  # noqa: E402
+import build_uefi_iso as uefi_build  # noqa: E402
 import verify_governance as gov  # noqa: E402
 
 
@@ -37,6 +38,9 @@ class FermixOsHarnessTests(unittest.TestCase):
         self.assertIn("vfs", qemu_build.KERNEL_MODULES)
         self.assertIn("shell", qemu_build.KERNEL_MODULES)
         self.assertIn("smp", qemu_build.KERNEL_MODULES)
+        self.assertIn("hybrid_sched", qemu_build.KERNEL_MODULES)
+        self.assertIn("hid", qemu_build.KERNEL_MODULES)
+        self.assertIn("fb", qemu_build.KERNEL_MODULES)
         self.assertTrue((ROOT / "boot" / "x86_64" / "ap_trampoline.S").is_file())
         self.assertFalse((ROOT / "boot" / "freestanding_shim").exists())
         for mod in qemu_build.KERNEL_MODULES:
@@ -173,6 +177,35 @@ class FermixOsHarnessTests(unittest.TestCase):
             img_path.write_bytes(img)
             with self.assertRaises(RuntimeError):
                 qemu_build.verify_persisted_disk_image(img_path)
+
+
+    def test_uefi_live_iso_layout_and_ppm_png_converter(self) -> None:
+        for rel in (
+            "boot/uefi_x86_64/uefi_trap.h",
+            "boot/uefi_x86_64/uefi_types.h",
+            "boot/uefi_x86_64/uefi_ap_tramp.S",
+            "boot/uefi_x86_64/xhci.h",
+            "boot/uefi_x86_64/xhci.c",
+            "boot/uefi_x86_64/efi_boot.c",
+            "scripts/build_uefi_iso.py",
+        ):
+            self.assertTrue((ROOT / rel).is_file(), f"Missing UEFI file: {rel}")
+        for mod in ("hybrid_sched", "hid", "fb", "cap", "vfs", "shell"):
+            self.assertIn(mod, uefi_build.UEFI_KERNEL_MODULES)
+
+        with tempfile.TemporaryDirectory() as td:
+            ppm = Path(td) / "test.ppm"
+            png = Path(td) / "test.png"
+            # 4x2 P6 PPM with 4 distinct colors
+            pixels = bytes([
+                15, 23, 42, 56, 189, 248, 34, 197, 94, 245, 158, 11,
+                15, 23, 42, 56, 189, 248, 34, 197, 94, 245, 158, 11,
+            ])
+            ppm.write_bytes(b"P6\n4 2\n255\n" + pixels)
+            w, h, distinct = uefi_build.convert_ppm_to_png(ppm, png)
+            self.assertEqual((w, h), (4, 2))
+            self.assertEqual(distinct, 4)
+            self.assertTrue(png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
 
 if __name__ == "__main__":
     unittest.main()

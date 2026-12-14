@@ -26,6 +26,9 @@ KERNEL_MODULES: tuple[str, ...] = (
     "vfs",
     "shell",
     "smp",
+    "hybrid_sched",
+    "hid",
+    "fb",
     "kmain",
 )
 

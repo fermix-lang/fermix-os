@@ -44,6 +44,9 @@ Following the classic GNU architectural split, `fermix-lang` separates the compi
 | [`kernel/src/vfs.fmx`](kernel/src/vfs.fmx) | M4 · K11 | Capability-only VFS (`open_at(dir_cap, rel_path)` with zero global `/`) and persistent block filesystem (`FMXFS001`) over VirtIO-blk (`VIRTIO_BLK_T_IN`/`OUT`) enforcing `DirCap` confinement and monotonic rights |
 | [`kernel/src/shell.fmx`](kernel/src/shell.fmx) | M4 · K11 | Capability-orchestrator serial Shell (named capability table, zero global `cwd`/`sudo`, `ls`/`cat`/`write`/`caps`/`upgrade`, `:ro` attenuation, and one-shot driver hot-upgrade consumption) |
 | [`kernel/src/smp.fmx`](kernel/src/smp.fmx) | M4 · K12 | Pure-Fermix SMP state (`SmpState`), per-CPU LAPIC/APIC-timer accounting, cross-core scheduled task dispatch/completion, and cross-core O(1) `CapTable` generational revocation verification (`-smp 2`) |
+| [`kernel/src/hybrid_sched.fmx`](kernel/src/hybrid_sched.fmx) | UEFI Live | Pure-Fermix 4P + 4LPE hybrid cluster scheduler (`CORE_TYPE_P`/`CORE_TYPE_LPE`/`CORE_TYPE_SYM`, separated P-cluster UI vs LPE-cluster background runqueues, symmetric QEMU fallback, deterministic `fermix_hybrid_sched_stress`) |
+| [`kernel/src/hid.fmx`](kernel/src/hid.fmx) | UEFI Live | Pure-Fermix USB HID Boot-Protocol mouse (3/4/5-byte) & keyboard (8-byte) decoder, cursor clamping, and clickable UI button hit-testing |
+| [`kernel/src/fb.fmx`](kernel/src/fb.fmx) | UEFI Live | Pure-Fermix UEFI GOP linear framebuffer layout, BGRX/RGBX pixel packer, auto-2x HiDPI scaler (`width >= 1920`), built-in 8x16 bitmap font, arrow cursor bitmap, and interactive capability shell console ring |
 
 ## Quick Start (Linux / WSL with GCC & QEMU)
 
@@ -54,6 +57,9 @@ python3 -m unittest discover -s tests -v
 
 # 2. Zero-Rust bootstrap of fermix1, freestanding kernel build, and QEMU boot test
 python3 scripts/build_and_boot_qemu.py
+
+# 3. Build Ventoy-bootable UEFI x86_64 live ISO & verify in QEMU OVMF (-smp 4 + xHCI mouse/kbd)
+python3 scripts/build_uefi_iso.py --boot-test
 
 # Or test against a local compiler checkout:
 python3 scripts/build_and_boot_qemu.py --fermix-dir ../fermix

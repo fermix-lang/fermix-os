@@ -44,6 +44,9 @@
 | [`kernel/src/vfs.fmx`](kernel/src/vfs.fmx) | M4 · K11 | 纯能力 VFS（仅 `open_at(dir_cap, rel_path)`、零全局 `/`）与基于 VirtIO-blk（`VIRTIO_BLK_T_IN`/`OUT`）的持久化块文件系统（`FMXFS001`），强制 `DirCap` 路径防逃逸与单调权限校验 |
 | [`kernel/src/shell.fmx`](kernel/src/shell.fmx) | M4 · K11 | 能力编排串口 Shell（具名能力绑定表、无全局 `cwd`、无 `sudo`，支持 `ls`/`cat`/`write`/`caps`/`upgrade`、`:ro` 权限衰减与一次性驱动热升级即焚） |
 | [`kernel/src/smp.fmx`](kernel/src/smp.fmx) | M4 · K12 | 纯 Fermix 多核状态（`SmpState`）、每核 LAPIC/APIC 定时器记账、跨核任务调度/完成统计与跨核 O(1) `CapTable` 代际吊销验证（QEMU `-smp 2`） |
+| [`kernel/src/hybrid_sched.fmx`](kernel/src/hybrid_sched.fmx) | UEFI Live | 纯 Fermix 4P + 4LPE 大小核集群调度器（`CORE_TYPE_P`/`CORE_TYPE_LPE`/`CORE_TYPE_SYM`、P 核 UI/HID 与 LPE 核后台分队列防跨岛抖动、QEMU 对称多核平滑回退与确定性压测） |
+| [`kernel/src/hid.fmx`](kernel/src/hid.fmx) | UEFI Live | 纯 Fermix USB HID Boot-Protocol 鼠标（3/4/5 字节）与键盘（8 字节）解码器、光标边界钳制与可点击 UI 按钮命中检测 |
+| [`kernel/src/fb.fmx`](kernel/src/fb.fmx) | UEFI Live | 纯 Fermix UEFI GOP 线性帧缓冲排版引擎、BGRX/RGBX 像素打包、高分屏 2× 自适应缩放（`width >= 1920`）、内置 8×16 点阵字库、箭头光标与交互式能力 Shell 日志环形缓冲 |
 
 ## 快速开始（Linux / WSL，需 GCC 与 QEMU）
 
@@ -54,6 +57,9 @@ python3 -m unittest discover -s tests -v
 
 # 2. 零 Rust 引导 fermix1、构建裸机内核并启动 QEMU 自动化验证
 python3 scripts/build_and_boot_qemu.py
+
+# 3. 构建可由 Ventoy 启动的 UEFI x86_64 Live ISO 并在 QEMU OVMF（-smp 4 + xHCI 键鼠）实跑截图验证
+python3 scripts/build_uefi_iso.py --boot-test
 
 # 本地联调尚未合入的编译器分支：
 python3 scripts/build_and_boot_qemu.py --fermix-dir ../fermix

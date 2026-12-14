@@ -1,0 +1,384 @@
+module fermix_os_hybrid_sched;
+
+// Fermix OS — Pure-Fermix 4P + 4LPE Hybrid Cluster Scheduler (Lunar Lake / x86_64 UEFI).
+// Zero raw(FFI), zero extern "C", zero libc.
+//
+// Core topology constants follow Intel CPUID Leaf 0x1A (bits 31:24):
+//   CORE_TYPE_P   = 0x40 (Intel Core / Performance P-core)
+//   CORE_TYPE_LPE = 0x20 (Intel Atom / Low-Power Efficient LPE-core)
+//   CORE_TYPE_SYM = 0x00 (Symmetric / QEMU / legacy x86_64 CPU)
+//
+// Separates P-cluster (UI / HID / Shell) vs LPE-cluster (Background / Telemetry)
+// runqueues to avoid cross-island cache ping-pong, with graceful fallback to
+// symmetric CPUs when running on QEMU or non-hybrid hardware.
+
+const HYBRID_MAX_CPUS: i64 = 16;
+const HYBRID_QUEUE_CAP: i64 = 32;
+
+const CORE_TYPE_SYM: u32 = 0x00;
+const CORE_TYPE_LPE: u32 = 0x20;
+const CORE_TYPE_P: u32 = 0x40;
+
+const TASK_CLASS_UI: u32 = 1;
+const TASK_CLASS_BG: u32 = 2;
+
+pub resilient struct HybridSchedState {
+    discovered_cpus: i64,
+    online_cpus: i64,
+    p_core_count: i64,
+    lpe_core_count: i64,
+    sym_core_count: i64,
+    cpu_online: [u32; 16],
+    cpu_lapic_id: [u32; 16],
+    cpu_core_type: [u32; 16],
+    cpu_ticks: [u64; 16],
+    cpu_tasks_run: [u64; 16],
+    p_queue_len: i64,
+    lpe_queue_len: i64,
+    p_queue_ids: [u64; 32],
+    lpe_queue_ids: [u64; 32],
+    p_tasks_completed: u64,
+    lpe_tasks_completed: u64,
+    p_rr_cursor: i64,
+    lpe_rr_cursor: i64,
+    stress_runs: i64,
+    stress_checksum: u64,
+}
+
+@no_recursion
+fn hybrid_mix(acc: u64, cpu_slot: i64, core_type: u32, task_id: u64) -> u64 {
+    let tag: u64 = ((cpu_slot as u64) << 48) ^ ((core_type as u64) << 32) ^ task_id;
+    return (acc ^ tag) * 0x100000001B3;
+}
+
+@no_recursion
+fn bump_core_type_count(inout s: HybridSchedState, core_type: u32) {
+    if core_type == CORE_TYPE_P {
+        s.p_core_count = s.p_core_count + 1;
+    } else if core_type == CORE_TYPE_LPE {
+        s.lpe_core_count = s.lpe_core_count + 1;
+    } else {
+        s.sym_core_count = s.sym_core_count + 1;
+    }
+}
+
+@no_recursion
+export "C" fn fermix_hybrid_init(
+    inout s: HybridSchedState,
+    bsp_lapic_id: u32,
+    bsp_core_type: u32,
+) -> i64 {
+    s.discovered_cpus = 1;
+    s.online_cpus = 1;
+    s.p_core_count = 0;
+    s.lpe_core_count = 0;
+    s.sym_core_count = 0;
+    s.p_queue_len = 0;
+    s.lpe_queue_len = 0;
+    s.p_tasks_completed = 0;
+    s.lpe_tasks_completed = 0;
+    s.p_rr_cursor = 0;
+    s.lpe_rr_cursor = 0;
+    s.stress_runs = 0;
+    s.stress_checksum = 0xCBF29CE484222325;
+
+    var i: i64 = 0;
+    loop(max = 16) {
+        if i >= HYBRID_MAX_CPUS {
+            break;
+        }
+        s.cpu_online[i] = 0;
+        s.cpu_lapic_id[i] = 0;
+        s.cpu_core_type[i] = CORE_TYPE_SYM;
+        s.cpu_ticks[i] = 0;
+        s.cpu_tasks_run[i] = 0;
+        i = i + 1;
+    }
+
+    var q: i64 = 0;
+    loop(max = 32) {
+        if q >= HYBRID_QUEUE_CAP {
+            break;
+        }
+        s.p_queue_ids[q] = 0;
+        s.lpe_queue_ids[q] = 0;
+        q = q + 1;
+    }
+
+    s.cpu_online[0] = 1;
+    s.cpu_lapic_id[0] = bsp_lapic_id;
+    s.cpu_core_type[0] = bsp_core_type;
+    bump_core_type_count(inout s, bsp_core_type);
+    return 0;
+}
+
+@no_recursion
+export "C" fn fermix_hybrid_set_discovered(inout s: HybridSchedState, discovered: i64) -> i64 {
+    if discovered <= 0 || discovered > HYBRID_MAX_CPUS {
+        return -1;
+    }
+    s.discovered_cpus = discovered;
+    return 0;
+}
+
+@no_recursion
+export "C" fn fermix_hybrid_register_cpu(
+    inout s: HybridSchedState,
+    slot: i64,
+    lapic_id: u32,
+    core_type: u32,
+) -> i64 {
+    if slot <= 0 || slot >= HYBRID_MAX_CPUS {
+        return -1;
+    }
+    if s.cpu_online[slot] != 0 {
+        return -2;
+    }
+    s.cpu_online[slot] = 1;
+    s.cpu_lapic_id[slot] = lapic_id;
+    s.cpu_core_type[slot] = core_type;
+    s.online_cpus = s.online_cpus + 1;
+    if s.online_cpus > s.discovered_cpus {
+        s.discovered_cpus = s.online_cpus;
+    }
+    bump_core_type_count(inout s, core_type);
+    return s.online_cpus;
+}
+
+@no_recursion
+export "C" fn fermix_hybrid_record_tick(inout s: HybridSchedState, slot: i64, ticks: u64) -> i64 {
+    if slot < 0 || slot >= HYBRID_MAX_CPUS {
+        return -1;
+    }
+    if s.cpu_online[slot] == 0 {
+        return -2;
+    }
+    s.cpu_ticks[slot] = ticks;
+    return 0;
+}
+
+@no_recursion
+export "C" fn fermix_hybrid_enqueue(
+    inout s: HybridSchedState,
+    task_id: u64,
+    task_class: u32,
+) -> i64 {
+    if task_id == 0 {
+        return -1;
+    }
+    if task_class == TASK_CLASS_UI {
+        if s.p_queue_len >= HYBRID_QUEUE_CAP {
+            return -2;
+        }
+        s.p_queue_ids[s.p_queue_len] = task_id;
+        s.p_queue_len = s.p_queue_len + 1;
+        return s.p_queue_len;
+    }
+    if task_class == TASK_CLASS_BG {
+        if s.lpe_queue_len >= HYBRID_QUEUE_CAP {
+            return -2;
+        }
+        s.lpe_queue_ids[s.lpe_queue_len] = task_id;
+        s.lpe_queue_len = s.lpe_queue_len + 1;
+        return s.lpe_queue_len;
+    }
+    return -3;
+}
+
+@no_recursion
+fn pick_matching_cpu(inout s: HybridSchedState, wanted_type: u32, start_cursor: i64) -> i64 {
+    var step: i64 = 0;
+    loop(max = 16) {
+        if step >= HYBRID_MAX_CPUS {
+            break;
+        }
+        let idx: i64 = (start_cursor + step) & 15;
+        if s.cpu_online[idx] != 0 && s.cpu_core_type[idx] == wanted_type {
+            return idx;
+        }
+        step = step + 1;
+    }
+    return -1;
+}
+
+@no_recursion
+fn pick_any_online_cpu(inout s: HybridSchedState, start_cursor: i64) -> i64 {
+    var step: i64 = 0;
+    loop(max = 16) {
+        if step >= HYBRID_MAX_CPUS {
+            break;
+        }
+        let idx: i64 = (start_cursor + step) & 15;
+        if s.cpu_online[idx] != 0 {
+            return idx;
+        }
+        step = step + 1;
+    }
+    return -1;
+}
+
+// Pick target CPU honoring P-cluster vs LPE-cluster affinity, with symmetric fallback.
+@no_recursion
+export "C" fn fermix_hybrid_pick_cpu(inout s: HybridSchedState, task_class: u32) -> i64 {
+    if task_class == TASK_CLASS_UI {
+        let cur_p: i64 = s.p_rr_cursor;
+        var picked: i64 = pick_matching_cpu(inout s, CORE_TYPE_P, cur_p);
+        if picked < 0 {
+            picked = pick_any_online_cpu(inout s, cur_p);
+        }
+        if picked >= 0 {
+            s.p_rr_cursor = (picked + 1) & 15;
+        }
+        return picked;
+    }
+    let cur_lpe: i64 = s.lpe_rr_cursor;
+    var picked_bg: i64 = pick_matching_cpu(inout s, CORE_TYPE_LPE, cur_lpe);
+    if picked_bg < 0 {
+        picked_bg = pick_any_online_cpu(inout s, cur_lpe);
+    }
+    if picked_bg >= 0 {
+        s.lpe_rr_cursor = (picked_bg + 1) & 15;
+    }
+    return picked_bg;
+}
+
+@no_recursion
+export "C" fn fermix_hybrid_dispatch_step(inout s: HybridSchedState, task_class: u32) -> i64 {
+    if task_class == TASK_CLASS_UI {
+        if s.p_queue_len <= 0 {
+            return -1;
+        }
+        let task_id: u64 = s.p_queue_ids[0];
+        var i: i64 = 0;
+        loop(max = 31) {
+            if i + 1 >= s.p_queue_len {
+                break;
+            }
+            s.p_queue_ids[i] = s.p_queue_ids[i + 1];
+            i = i + 1;
+        }
+        s.p_queue_len = s.p_queue_len - 1;
+        s.p_queue_ids[s.p_queue_len] = 0;
+
+        let cpu: i64 = fermix_hybrid_pick_cpu(inout s, TASK_CLASS_UI);
+        if cpu < 0 {
+            return -2;
+        }
+        s.cpu_tasks_run[cpu] = s.cpu_tasks_run[cpu] + 1;
+        s.p_tasks_completed = s.p_tasks_completed + 1;
+        s.stress_checksum = hybrid_mix(s.stress_checksum, cpu, s.cpu_core_type[cpu], task_id);
+        return cpu;
+    }
+
+    if task_class == TASK_CLASS_BG {
+        if s.lpe_queue_len <= 0 {
+            return -1;
+        }
+        let task_id: u64 = s.lpe_queue_ids[0];
+        var j: i64 = 0;
+        loop(max = 31) {
+            if j + 1 >= s.lpe_queue_len {
+                break;
+            }
+            s.lpe_queue_ids[j] = s.lpe_queue_ids[j + 1];
+            j = j + 1;
+        }
+        s.lpe_queue_len = s.lpe_queue_len - 1;
+        s.lpe_queue_ids[s.lpe_queue_len] = 0;
+
+        let cpu: i64 = fermix_hybrid_pick_cpu(inout s, TASK_CLASS_BG);
+        if cpu < 0 {
+            return -2;
+        }
+        s.cpu_tasks_run[cpu] = s.cpu_tasks_run[cpu] + 1;
+        s.lpe_tasks_completed = s.lpe_tasks_completed + 1;
+        s.stress_checksum = hybrid_mix(s.stress_checksum, cpu, s.cpu_core_type[cpu], task_id);
+        return cpu;
+    }
+
+    return -3;
+}
+
+// Deterministic 4P + 4LPE hybrid cluster stress benchmark (callable from CI and UI button).
+@no_recursion
+export "C" fn fermix_hybrid_sched_stress(inout s: HybridSchedState) -> u64 {
+    let run_tag: u64 = ((s.stress_runs + 1) as u64) << 16;
+    var k: i64 = 0;
+    loop(max = 16) {
+        if k >= 16 {
+            break;
+        }
+        let ui_id: u64 = run_tag | 0x1000 | ((k + 1) as u64);
+        let bg_id: u64 = run_tag | 0x2000 | ((k + 1) as u64);
+        if fermix_hybrid_enqueue(inout s, ui_id, TASK_CLASS_UI) < 0 {
+            break;
+        }
+        if fermix_hybrid_enqueue(inout s, bg_id, TASK_CLASS_BG) < 0 {
+            break;
+        }
+        k = k + 1;
+    }
+
+    var d: i64 = 0;
+    loop(max = 16) {
+        if d >= 16 {
+            break;
+        }
+        if fermix_hybrid_dispatch_step(inout s, TASK_CLASS_UI) < 0 {
+            break;
+        }
+        if fermix_hybrid_dispatch_step(inout s, TASK_CLASS_BG) < 0 {
+            break;
+        }
+        d = d + 1;
+    }
+
+    s.stress_runs = s.stress_runs + 1;
+    return s.stress_checksum;
+}
+
+@no_recursion
+export "C" fn fermix_hybrid_self_test() -> i64 {
+    // 1. Test 4P + 4LPE Lunar Lake topology (8 CPUs: slots 0..3 = P, 4..7 = LPE).
+    var h: HybridSchedState = @zeroed();
+    if fermix_hybrid_init(inout h, 0, CORE_TYPE_P) != 0 {
+        return -10;
+    }
+    if fermix_hybrid_register_cpu(inout h, 1, 2, CORE_TYPE_P) != 2 { return -11; }
+    if fermix_hybrid_register_cpu(inout h, 2, 4, CORE_TYPE_P) != 3 { return -12; }
+    if fermix_hybrid_register_cpu(inout h, 3, 6, CORE_TYPE_P) != 4 { return -13; }
+    if fermix_hybrid_register_cpu(inout h, 4, 8, CORE_TYPE_LPE) != 5 { return -14; }
+    if fermix_hybrid_register_cpu(inout h, 5, 10, CORE_TYPE_LPE) != 6 { return -15; }
+    if fermix_hybrid_register_cpu(inout h, 6, 12, CORE_TYPE_LPE) != 7 { return -16; }
+    if fermix_hybrid_register_cpu(inout h, 7, 14, CORE_TYPE_LPE) != 8 { return -17; }
+
+    if h.p_core_count != 4 || h.lpe_core_count != 4 || h.online_cpus != 8 {
+        return -18;
+    }
+
+    let csum1: u64 = fermix_hybrid_sched_stress(inout h);
+    if csum1 == 0 || h.p_tasks_completed != 16 || h.lpe_tasks_completed != 16 {
+        return -19;
+    }
+    // Every P-core should have run 4 UI tasks, every LPE-core should have run 4 BG tasks.
+    if h.cpu_tasks_run[0] != 4 || h.cpu_tasks_run[3] != 4 || h.cpu_tasks_run[4] != 4 || h.cpu_tasks_run[7] != 4 {
+        return -20;
+    }
+
+    // 2. Test symmetric 4-CPU QEMU fallback (all CORE_TYPE_SYM).
+    var q: HybridSchedState = @zeroed();
+    if fermix_hybrid_init(inout q, 0, CORE_TYPE_SYM) != 0 {
+        return -21;
+    }
+    if fermix_hybrid_register_cpu(inout q, 1, 1, CORE_TYPE_SYM) != 2 { return -22; }
+    if fermix_hybrid_register_cpu(inout q, 2, 2, CORE_TYPE_SYM) != 3 { return -23; }
+    if fermix_hybrid_register_cpu(inout q, 3, 3, CORE_TYPE_SYM) != 4 { return -24; }
+    let csum2: u64 = fermix_hybrid_sched_stress(inout q);
+    if csum2 == 0 || q.p_tasks_completed != 16 || q.lpe_tasks_completed != 16 {
+        return -25;
+    }
+    if q.cpu_tasks_run[0] != 8 || q.cpu_tasks_run[1] != 8 || q.cpu_tasks_run[2] != 8 || q.cpu_tasks_run[3] != 8 {
+        return -26;
+    }
+    return 0;
+}

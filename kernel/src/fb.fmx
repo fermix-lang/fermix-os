@@ -1,0 +1,420 @@
+module fermix_os_fb;
+
+// Fermix OS — Pure-Fermix UEFI GOP Linear Framebuffer Layout, Color Packer,
+// HiDPI Auto-Scaler (2x for >= 1920px), Built-in 8x16 Bitmap Font,
+// Crisp Arrow Cursor Bitmap, and Interactive Capability Shell Console Ring.
+// Zero raw(FFI), zero extern "C", zero libc.
+
+const FB_FMT_RGBX: u32 = 0;
+const FB_FMT_BGRX: u32 = 1;
+
+const FB_LOG_LINES: i64 = 12;
+const FB_LOG_COLS: i64 = 64;
+const FB_BTN_COUNT: i64 = 5;
+
+// Dark-slate UI dashboard palette (0x00RRGGBB canonical RGB)
+const COLOR_BG: u32 = 0x0F172A;
+const COLOR_PANEL: u32 = 0x1E293B;
+const COLOR_BORDER: u32 = 0x334155;
+const COLOR_TOPBAR: u32 = 0x0B1120;
+const COLOR_ACCENT: u32 = 0x38BDF8;
+const COLOR_GREEN: u32 = 0x22C55E;
+const COLOR_AMBER: u32 = 0xF59E0B;
+const COLOR_PURPLE: u32 = 0xA855F7;
+const COLOR_RED: u32 = 0xEF4444;
+const COLOR_TEXT: u32 = 0xF1F5F9;
+const COLOR_MUTED: u32 = 0x94A3B8;
+const COLOR_BTN: u32 = 0x2563EB;
+const COLOR_BTN_HOVER: u32 = 0x3B82F6;
+const COLOR_BTN_DANGER: u32 = 0xB91C1C;
+const COLOR_BTN_DANGER_HOVER: u32 = 0xDC2626;
+
+pub resilient struct FbLayout {
+    width: i64,
+    height: i64,
+    scale: i64,
+    pixel_format: u32,
+    topbar_h: i64,
+    left_x: i64,
+    left_y: i64,
+    left_w: i64,
+    left_h: i64,
+    right_x: i64,
+    right_y: i64,
+    right_w: i64,
+    right_h: i64,
+    btn_x: [i64; 5],
+    btn_y: [i64; 5],
+    btn_w: [i64; 5],
+    btn_h: [i64; 5],
+}
+
+pub resilient struct FbConsoleLog {
+    line_count: i64,
+    line_len: [i64; 12],
+    chars: [u8; 768],
+}
+
+// Pack canonical 0x00RRGGBB color into 32-bit UEFI GOP pixel format (BGRX or RGBX).
+@no_recursion
+export "C" fn fermix_fb_pack_color(pixel_format: u32, rgb: u32) -> u32 {
+    let r: u32 = (rgb >> 16) & 0xFF;
+    let g: u32 = (rgb >> 8) & 0xFF;
+    let b: u32 = rgb & 0xFF;
+    if pixel_format == FB_FMT_RGBX {
+        return r | (g << 8) | (b << 16);
+    }
+    return b | (g << 8) | (r << 16);
+}
+
+// Auto-scale 2x on >= 1920px wide screens (e.g. 2.8K / FHD Mechrevo Unbounded 14).
+@no_recursion
+export "C" fn fermix_fb_calc_scale(width: i64, height: i64) -> i64 {
+    if width >= 1920 && height >= 1080 {
+        return 2;
+    }
+    return 1;
+}
+
+@no_recursion
+export "C" fn fermix_fb_compute_layout(
+    inout lay: FbLayout,
+    width: i64,
+    height: i64,
+    pixel_format: u32,
+) -> i64 {
+    if width < 640 || height < 480 {
+        return -1;
+    }
+    let sc: i64 = fermix_fb_calc_scale(width, height);
+    lay.width = width;
+    lay.height = height;
+    lay.scale = sc;
+    lay.pixel_format = pixel_format;
+
+    let pad: i64 = 12 * sc;
+    lay.topbar_h = 44 * sc;
+
+    let body_y: i64 = lay.topbar_h + pad;
+    let body_h: i64 = height - body_y - pad;
+    let usable_w: i64 = width - (pad * 3);
+    let lw: i64 = (usable_w * 46) / 100;
+    let rw: i64 = usable_w - lw;
+
+    lay.left_x = pad;
+    lay.left_y = body_y;
+    lay.left_w = lw;
+    lay.left_h = body_h;
+
+    lay.right_x = pad + lw + pad;
+    lay.right_y = body_y;
+    lay.right_w = rw;
+    lay.right_h = body_h;
+
+    // 5 clickable buttons inside bottom of right panel (2 rows: 3 on row 0, 2 on row 1).
+    let inner_pad: i64 = 10 * sc;
+    let btn_gap: i64 = 8 * sc;
+    let btn_h: i64 = 28 * sc;
+    let row1_y: i64 = lay.right_y + lay.right_h - inner_pad - btn_h;
+    let row0_y: i64 = row1_y - btn_gap - btn_h;
+    let row_w: i64 = lay.right_w - (inner_pad * 2);
+
+    let w3: i64 = (row_w - (btn_gap * 2)) / 3;
+    lay.btn_x[0] = lay.right_x + inner_pad;
+    lay.btn_y[0] = row0_y;
+    lay.btn_w[0] = w3;
+    lay.btn_h[0] = btn_h;
+
+    lay.btn_x[1] = lay.right_x + inner_pad + w3 + btn_gap;
+    lay.btn_y[1] = row0_y;
+    lay.btn_w[1] = w3;
+    lay.btn_h[1] = btn_h;
+
+    lay.btn_x[2] = lay.right_x + inner_pad + ((w3 + btn_gap) * 2);
+    lay.btn_y[2] = row0_y;
+    lay.btn_w[2] = row_w - ((w3 + btn_gap) * 2);
+    lay.btn_h[2] = btn_h;
+
+    let w2: i64 = (row_w - btn_gap) / 2;
+    lay.btn_x[3] = lay.right_x + inner_pad;
+    lay.btn_y[3] = row1_y;
+    lay.btn_w[3] = w2;
+    lay.btn_h[3] = btn_h;
+
+    lay.btn_x[4] = lay.right_x + inner_pad + w2 + btn_gap;
+    lay.btn_y[4] = row1_y;
+    lay.btn_w[4] = row_w - w2 - btn_gap;
+    lay.btn_h[4] = btn_h;
+
+    return 0;
+}
+
+@no_recursion
+fn glyph_packed_8x8(ch: u8) -> u64 {
+    if ch == 32 { return 0x0000000000000000; }
+    if ch == 33 { return 0x0018001818181818; }
+    if ch == 34 { return 0x0000000000246C6C; }
+    if ch == 35 { return 0x0000247E24247E24; }
+    if ch == 36 { return 0x00187C063C603E18; }
+    if ch == 37 { return 0x0000462610086462; }
+    if ch == 38 { return 0x0076CCCC76384C38; }
+    if ch == 39 { return 0x0000000000301818; }
+    if ch == 40 { return 0x000C18303030180C; }
+    if ch == 41 { return 0x0030180C0C0C1830; }
+    if ch == 42 { return 0x0000663CFF3C6600; }
+    if ch == 43 { return 0x000018187E181800; }
+    if ch == 44 { return 0x3018180000000000; }
+    if ch == 45 { return 0x000000007E000000; }
+    if ch == 46 { return 0x0018180000000000; }
+    if ch == 47 { return 0x0000402010080402; }
+    if ch == 48 { return 0x003C6666766E663C; }
+    if ch == 49 { return 0x007E181818183818; }
+    if ch == 50 { return 0x007E60301C06663C; }
+    if ch == 51 { return 0x003C66061C06663C; }
+    if ch == 52 { return 0x000C0C7E6C3C1C0C; }
+    if ch == 53 { return 0x003C6606067C607E; }
+    if ch == 54 { return 0x003C6666667C603C; }
+    if ch == 55 { return 0x00303030180C067E; }
+    if ch == 56 { return 0x003C66663C66663C; }
+    if ch == 57 { return 0x00380C063E66663C; }
+    if ch == 58 { return 0x0000181800181800; }
+    if ch == 59 { return 0x0030181800181800; }
+    if ch == 60 { return 0x00060C1830180C06; }
+    if ch == 61 { return 0x0000007E007E0000; }
+    if ch == 62 { return 0x006030180C183060; }
+    if ch == 63 { return 0x001800180C06663C; }
+    if ch == 64 { return 0x003C62606E6E663C; }
+    if ch == 65 { return 0x0066667E66663C18; }
+    if ch == 66 { return 0x007C66667C66667C; }
+    if ch == 67 { return 0x003C66606060663C; }
+    if ch == 68 { return 0x00786C6666666C78; }
+    if ch == 69 { return 0x007E60607C60607E; }
+    if ch == 70 { return 0x006060607C60607E; }
+    if ch == 71 { return 0x003E66666E60663C; }
+    if ch == 72 { return 0x006666667E666666; }
+    if ch == 73 { return 0x003C18181818183C; }
+    if ch == 74 { return 0x00386C6C0C0C0C1E; }
+    if ch == 75 { return 0x00666C7870786C66; }
+    if ch == 76 { return 0x007E606060606060; }
+    if ch == 77 { return 0x006363636B7F7763; }
+    if ch == 78 { return 0x0066666E7E7E7666; }
+    if ch == 79 { return 0x003C66666666663C; }
+    if ch == 80 { return 0x006060607C66667C; }
+    if ch == 81 { return 0x00366C6A6666663C; }
+    if ch == 82 { return 0x0066666C7C66667C; }
+    if ch == 83 { return 0x003C66063C60663C; }
+    if ch == 84 { return 0x001818181818187E; }
+    if ch == 85 { return 0x003C666666666666; }
+    if ch == 86 { return 0x00183C6666666666; }
+    if ch == 87 { return 0x0063777F6B636363; }
+    if ch == 88 { return 0x0066663C183C6666; }
+    if ch == 89 { return 0x001818183C666666; }
+    if ch == 90 { return 0x007E6030180C067E; }
+    if ch == 91 { return 0x003C30303030303C; }
+    if ch == 92 { return 0x0000020408102040; }
+    if ch == 93 { return 0x003C0C0C0C0C0C3C; }
+    if ch == 94 { return 0x0000000000663C18; }
+    if ch == 95 { return 0x007E000000000000; }
+    if ch == 96 { return 0x00000000000C1830; }
+    if ch == 97 { return 0x003E663E063C0000; }
+    if ch == 98 { return 0x007C6666667C6060; }
+    if ch == 99 { return 0x003C6660663C0000; }
+    if ch == 100 { return 0x003E6666663E0606; }
+    if ch == 101 { return 0x003C607E663C0000; }
+    if ch == 102 { return 0x00303030307C301C; }
+    if ch == 103 { return 0x3C063E66663E0000; }
+    if ch == 104 { return 0x00666666667C6060; }
+    if ch == 105 { return 0x003C181818380018; }
+    if ch == 106 { return 0x386C0C0C0C1C000C; }
+    if ch == 107 { return 0x00666C786C666060; }
+    if ch == 108 { return 0x003C181818181838; }
+    if ch == 109 { return 0x00636B7F7F660000; }
+    if ch == 110 { return 0x00666666667C0000; }
+    if ch == 111 { return 0x003C6666663C0000; }
+    if ch == 112 { return 0x60607C66667C0000; }
+    if ch == 113 { return 0x06063E66663E0000; }
+    if ch == 114 { return 0x00606060667C0000; }
+    if ch == 115 { return 0x007C063C603E0000; }
+    if ch == 116 { return 0x000E1818187E1818; }
+    if ch == 117 { return 0x003E666666660000; }
+    if ch == 118 { return 0x00183C6666660000; }
+    if ch == 119 { return 0x00367F7F6B630000; }
+    if ch == 120 { return 0x00663C183C660000; }
+    if ch == 121 { return 0x3C063E6666660000; }
+    if ch == 122 { return 0x007E30180C7E0000; }
+    if ch == 123 { return 0x000E18187018180E; }
+    if ch == 124 { return 0x0018181818181818; }
+    if ch == 125 { return 0x007018180E181870; }
+    if ch == 126 { return 0x0000000000006C36; }
+    return 0x007E424242427E00;
+}
+
+// Return 8-pixel bitmask (MSB = left) for row 0..15 of an 8x16 bitmap glyph.
+@no_recursion
+export "C" fn fermix_fb_glyph_row(ch: u8, row: i64) -> u8 {
+    if row < 0 || row >= 16 {
+        return 0;
+    }
+    let packed: u64 = glyph_packed_8x8(ch);
+    let r8: u64 = (row / 2) as u64;
+    return ((packed >> (r8 * 8)) & 0xFF) as u8;
+}
+
+@no_recursion
+fn cursor_row_packed(cy: i64) -> u32 {
+    if cy == 0 { return 0x00000001; }
+    if cy == 1 { return 0x00000003; }
+    if cy == 2 { return 0x00020005; }
+    if cy == 3 { return 0x00060009; }
+    if cy == 4 { return 0x000E0011; }
+    if cy == 5 { return 0x001E0021; }
+    if cy == 6 { return 0x003E0041; }
+    if cy == 7 { return 0x007E0081; }
+    if cy == 8 { return 0x00FE0101; }
+    if cy == 9 { return 0x01FE0201; }
+    if cy == 10 { return 0x003E07C1; }
+    if cy == 11 { return 0x00360049; }
+    if cy == 12 { return 0x00620095; }
+    if cy == 13 { return 0x00600093; }
+    if cy == 14 { return 0x00C00121; }
+    if cy == 15 { return 0x00C00120; }
+    if cy == 16 { return 0x000000C0; }
+    if cy == 17 { return 0x00000000; }
+    return 0;
+}
+
+// Return crisp 12x18 arrow cursor pixel at (cx, cy): 0=transparent, 1=border, 2=fill.
+@no_recursion
+export "C" fn fermix_fb_cursor_pixel(cx: i64, cy: i64) -> u8 {
+    if cx < 0 || cx >= 12 || cy < 0 || cy >= 18 {
+        return 0;
+    }
+    let packed: u32 = cursor_row_packed(cy);
+    let bit: u32 = 1 << (cx as u32);
+    if (packed & bit) != 0 {
+        return 1;
+    }
+    if ((packed >> 16) & bit) != 0 {
+        return 2;
+    }
+    return 0;
+}
+
+@no_recursion
+export "C" fn fermix_fb_log_init(inout log: FbConsoleLog) {
+    log.line_count = 0;
+    var i: i64 = 0;
+    loop(max = 12) {
+        if i >= FB_LOG_LINES {
+            break;
+        }
+        log.line_len[i] = 0;
+        i = i + 1;
+    }
+    var k: i64 = 0;
+    loop(max = 768) {
+        if k >= 768 {
+            break;
+        }
+        log.chars[k] = 0;
+        k = k + 1;
+    }
+}
+
+@no_recursion
+export "C" fn fermix_fb_log_push_char(inout log: FbConsoleLog, line_idx: i64, ch: u8) -> i64 {
+    if line_idx < 0 || line_idx >= FB_LOG_LINES {
+        return -1;
+    }
+    let cur: i64 = log.line_len[line_idx];
+    if cur >= FB_LOG_COLS {
+        return -2;
+    }
+    log.chars[(line_idx * FB_LOG_COLS) + cur] = ch;
+    log.line_len[line_idx] = cur + 1;
+    return cur + 1;
+}
+
+// Allocate a new line slot at the bottom of the 12-line console ring (scrolling up if full).
+@no_recursion
+export "C" fn fermix_fb_log_next_line(inout log: FbConsoleLog) -> i64 {
+    if log.line_count < FB_LOG_LINES {
+        let idx: i64 = log.line_count;
+        log.line_count = log.line_count + 1;
+        log.line_len[idx] = 0;
+        return idx;
+    }
+    // Scroll lines 1..11 up to 0..10
+    var row: i64 = 0;
+    loop(max = 11) {
+        if row >= FB_LOG_LINES - 1 {
+            break;
+        }
+        log.line_len[row] = log.line_len[row + 1];
+        var col: i64 = 0;
+        loop(max = 64) {
+            if col >= FB_LOG_COLS {
+                break;
+            }
+            log.chars[(row * FB_LOG_COLS) + col] = log.chars[((row + 1) * FB_LOG_COLS) + col];
+            col = col + 1;
+        }
+        row = row + 1;
+    }
+    let last: i64 = FB_LOG_LINES - 1;
+    log.line_len[last] = 0;
+    var c: i64 = 0;
+    loop(max = 64) {
+        if c >= FB_LOG_COLS {
+            break;
+        }
+        log.chars[(last * FB_LOG_COLS) + c] = 0;
+        c = c + 1;
+    }
+    return last;
+}
+
+@no_recursion
+export "C" fn fermix_fb_self_test() -> i64 {
+    // 1. BGRX vs RGBX packing
+    if fermix_fb_pack_color(FB_FMT_BGRX, 0x112233) != 0x00112233 {
+        return -10;
+    }
+    if fermix_fb_pack_color(FB_FMT_RGBX, 0x112233) != 0x00332211 {
+        return -11;
+    }
+    // 2. Auto-scale 2x on 2880x1800 / 1920x1080 and 1x on 1280x800
+    if fermix_fb_calc_scale(2880, 1800) != 2 || fermix_fb_calc_scale(1280, 800) != 1 {
+        return -12;
+    }
+    // 3. Layout geometry sanity
+    var lay: FbLayout = @zeroed();
+    if fermix_fb_compute_layout(inout lay, 1280, 800, FB_FMT_BGRX) != 0 {
+        return -13;
+    }
+    if lay.scale != 1 || lay.btn_w[0] <= 0 || lay.btn_w[4] <= 0 {
+        return -14;
+    }
+    // 4. Font and cursor sanity
+    if fermix_fb_glyph_row(65, 2) == 0 || fermix_fb_cursor_pixel(0, 0) != 1 || fermix_fb_cursor_pixel(1, 2) != 2 {
+        return -15;
+    }
+    // 5. Console log ring scrolling
+    var log: FbConsoleLog = @zeroed();
+    fermix_fb_log_init(inout log);
+    var n: i64 = 0;
+    loop(max = 14) {
+        if n >= 14 {
+            break;
+        }
+        let idx: i64 = fermix_fb_log_next_line(inout log);
+        if fermix_fb_log_push_char(inout log, idx, 65) != 1 {
+            return -16;
+        }
+        n = n + 1;
+    }
+    if log.line_count != FB_LOG_LINES {
+        return -17;
+    }
+    return 0;
+}

@@ -41,6 +41,8 @@
 | [`kernel/src/elf64.fmx`](kernel/src/elf64.fmx) | M3 · K8 | 最小 ELF64 `x86_64` 可执行文件校验与 W^X `PT_LOAD` 加载器 |
 | [`kernel/src/domain_drv.fmx`](kernel/src/domain_drv.fmx) | M3 · K9 & #11 D1–D3 | 可插拔 `IsolationDomain`（`BareMetal` / `Hardware` / `Language`）与 `"FMX1"` 弹性 ABI 驱动在线热升级 |
 | [`kernel/src/proc.fmx`](kernel/src/proc.fmx) | M4 · K10 | 每进程独立 `CR3`/PML4 多进程生命周期（`spawn` / `exit` / `wait`）、零环境继承 `CapTable`、单调衰减显式授权与能力门控跨进程 IPC |
+| [`kernel/src/vfs.fmx`](kernel/src/vfs.fmx) | M4 · K11 | 纯能力 VFS（仅 `open_at(dir_cap, rel_path)`、零全局 `/`）与基于 VirtIO-blk（`VIRTIO_BLK_T_IN`/`OUT`）的持久化块文件系统（`FMXFS001`），强制 `DirCap` 路径防逃逸与单调权限校验 |
+| [`kernel/src/shell.fmx`](kernel/src/shell.fmx) | M4 · K11 | 能力编排串口 Shell（具名能力绑定表、无全局 `cwd`、无 `sudo`，支持 `ls`/`cat`/`write`/`caps`/`upgrade`、`:ro` 权限衰减与一次性驱动热升级即焚） |
 
 ## 快速开始（Linux / WSL，需 GCC 与 QEMU）
 

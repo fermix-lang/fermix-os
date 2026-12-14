@@ -1,0 +1,560 @@
+module fermix_os_shell;
+
+// Fermix OS (M4 · K11) — Pure-Fermix Capability-Orchestrator Serial Shell.
+// Zero raw(FFI), zero extern "C", zero libc.
+//
+// Architectural invariants:
+//   - Maintains an explicit named capability table (@docs, @docs:ro, @tmp, @drv0, @drv_cap).
+//   - NO global `cwd` string, NO global `/` root namespace, NO `uid`/`root`, NO `sudo`.
+//   - Supports commands:
+//       ls @cap
+//       cat @cap/rel_path
+//       write @cap/rel_path <payload>
+//       caps
+//       upgrade @drv @oneshot_cap
+//   - Supports `:ro` monotonic attenuation and physically rejects `/` absolute paths and `sudo`.
+
+const SHELL_MAX_CAPS: i64 = 8;
+const SHELL_NAME_MAX: i64 = 16;
+
+const CMD_NONE: i64 = 0;
+const CMD_LS: i64 = 1;
+const CMD_CAT: i64 = 2;
+const CMD_WRITE: i64 = 3;
+const CMD_CAPS: i64 = 4;
+const CMD_UPGRADE: i64 = 5;
+
+const RIGHT_READ: u32 = 1;
+const RIGHT_WRITE: u32 = 2;
+const RIGHT_DELEGATE: u32 = 8;
+const RIGHT_UPGRADE: u32 = 32;
+
+const SHELL_OK: i64 = 0;
+const SHELL_ERR_EMPTY: i64 = -1;
+const SHELL_ERR_UNKNOWN_CMD: i64 = -2;
+const SHELL_ERR_FULL: i64 = -3;
+const SHELL_ERR_NO_SUDO: i64 = -4;
+const SHELL_ERR_NO_GLOBAL_ROOT: i64 = -5;
+const SHELL_ERR_NEED_CAP: i64 = -6;
+const SHELL_ERR_UNKNOWN_CAP: i64 = -7;
+const SHELL_ERR_SYNTAX: i64 = -8;
+
+pub resilient struct ShellNameBuf {
+    bytes: [u8; 16],
+    len: i64,
+}
+
+pub resilient struct ShellLineBuf {
+    bytes: [u8; 128],
+    len: i64,
+}
+
+pub resilient struct ShellOutBuf {
+    bytes: [u8; 256],
+    len: i64,
+}
+
+pub resilient struct ShellParsedCmd {
+    cmd_kind: i64,
+    binding_idx: i64,
+    arg2_binding_idx: i64,
+    effective_rights: u32,
+    rel_path: [u8; 32],
+    rel_path_len: i64,
+    payload: [u8; 128],
+    payload_len: i64,
+}
+
+pub resilient struct ShellState {
+    in_use: [u32; 8],
+    cap_slot: [i64; 8],
+    cap_gen: [u32; 8],
+    kind: [u32; 8],
+    obj_id: [u64; 8],
+    rights: [u32; 8],
+    one_shot: [u32; 8],
+    name_len: [u32; 8],
+    names: [u8; 128],
+    cmd_executed: i64,
+}
+
+export "C" fn fermix_shell_init(inout sh: ShellState) {
+    sh.cmd_executed = 0;
+    var i: i64 = 0;
+    while i < SHELL_MAX_CAPS {
+        sh.in_use[i] = 0;
+        sh.cap_slot[i] = -1;
+        sh.cap_gen[i] = 0;
+        sh.kind[i] = 0;
+        sh.obj_id[i] = 0;
+        sh.rights[i] = 0;
+        sh.one_shot[i] = 0;
+        sh.name_len[i] = 0;
+        i = i + 1;
+    }
+    var k: i64 = 0;
+    while k < 128 {
+        sh.names[k] = 0;
+        k = k + 1;
+    }
+}
+
+export "C" fn fermix_shell_bind_cap(
+    inout sh: ShellState,
+    inout name: ShellNameBuf,
+    cap_slot: i64,
+    cap_gen: u32,
+    kind: u32,
+    obj_id: u64,
+    rights: u32,
+    one_shot: u32,
+) -> i64 {
+    if name.len <= 0 || name.len > SHELL_NAME_MAX {
+        return SHELL_ERR_SYNTAX;
+    }
+    var slot: i64 = -1;
+    var i: i64 = 0;
+    while i < SHELL_MAX_CAPS {
+        if sh.in_use[i] == 0 {
+            slot = i;
+            break;
+        }
+        i = i + 1;
+    }
+    if slot < 0 {
+        return SHELL_ERR_FULL;
+    }
+    sh.in_use[slot] = 1;
+    sh.cap_slot[slot] = cap_slot;
+    sh.cap_gen[slot] = cap_gen;
+    sh.kind[slot] = kind;
+    sh.obj_id[slot] = obj_id;
+    sh.rights[slot] = rights;
+    sh.one_shot[slot] = one_shot;
+    sh.name_len[slot] = name.len as u32;
+    let base: i64 = slot * SHELL_NAME_MAX;
+    var k: i64 = 0;
+    while k < SHELL_NAME_MAX {
+        if k < name.len {
+            sh.names[base + k] = name.bytes[k];
+        } else {
+            sh.names[base + k] = 0;
+        }
+        k = k + 1;
+    }
+    return slot;
+}
+
+export "C" fn fermix_shell_mark_revoked(inout sh: ShellState, binding_idx: i64) -> i64 {
+    if binding_idx < 0 || binding_idx >= SHELL_MAX_CAPS {
+        return SHELL_ERR_UNKNOWN_CAP;
+    }
+    sh.in_use[binding_idx] = 0;
+    return SHELL_OK;
+}
+
+fn find_cap_binding(inout sh: ShellState, inout line: ShellLineBuf, start: i64, len: i64) -> i64 {
+    if len <= 0 || len > SHELL_NAME_MAX {
+        return -1;
+    }
+    var i: i64 = 0;
+    while i < SHELL_MAX_CAPS {
+        if sh.in_use[i] != 0 && (sh.name_len[i] as i64) == len {
+            let base: i64 = i * SHELL_NAME_MAX;
+            var ok: i64 = 1;
+            var k: i64 = 0;
+            while k < len {
+                if sh.names[base + k] != line.bytes[start + k] {
+                    ok = 0;
+                    break;
+                }
+                k = k + 1;
+            }
+            if ok == 1 {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+fn token_equals_2(inout line: ShellLineBuf, s: i64, len: i64, c0: u8, c1: u8) -> i64 {
+    if len != 2 { return 0; }
+    if line.bytes[s] == c0 && line.bytes[s + 1] == c1 { return 1; }
+    return 0;
+}
+
+fn token_equals_3(inout line: ShellLineBuf, s: i64, len: i64, c0: u8, c1: u8, c2: u8) -> i64 {
+    if len != 3 { return 0; }
+    if line.bytes[s] == c0 && line.bytes[s + 1] == c1 && line.bytes[s + 2] == c2 { return 1; }
+    return 0;
+}
+
+fn token_equals_4(inout line: ShellLineBuf, s: i64, len: i64, c0: u8, c1: u8, c2: u8, c3: u8) -> i64 {
+    if len != 4 { return 0; }
+    if line.bytes[s] == c0 && line.bytes[s + 1] == c1 && line.bytes[s + 2] == c2 && line.bytes[s + 3] == c3 {
+        return 1;
+    }
+    return 0;
+}
+
+fn token_equals_5(inout line: ShellLineBuf, s: i64, len: i64, c0: u8, c1: u8, c2: u8, c3: u8, c4: u8) -> i64 {
+    if len != 5 { return 0; }
+    if line.bytes[s] == c0 && line.bytes[s + 1] == c1 && line.bytes[s + 2] == c2 &&
+       line.bytes[s + 3] == c3 && line.bytes[s + 4] == c4 {
+        return 1;
+    }
+    return 0;
+}
+
+fn token_equals_7(
+    inout line: ShellLineBuf,
+    s: i64,
+    len: i64,
+    c0: u8,
+    c1: u8,
+    c2: u8,
+    c3: u8,
+    c4: u8,
+    c5: u8,
+    c6: u8,
+) -> i64 {
+    if len != 7 { return 0; }
+    if line.bytes[s] == c0 && line.bytes[s + 1] == c1 && line.bytes[s + 2] == c2 &&
+       line.bytes[s + 3] == c3 && line.bytes[s + 4] == c4 && line.bytes[s + 5] == c5 &&
+       line.bytes[s + 6] == c6 {
+        return 1;
+    }
+    return 0;
+}
+
+fn skip_spaces(inout line: ShellLineBuf, pos: i64) -> i64 {
+    var p: i64 = pos;
+    while p < line.len && line.bytes[p] == 32 {
+        p = p + 1;
+    }
+    return p;
+}
+
+fn scan_token_end(inout line: ShellLineBuf, pos: i64) -> i64 {
+    var p: i64 = pos;
+    while p < line.len && line.bytes[p] != 32 && line.bytes[p] != 10 && line.bytes[p] != 13 {
+        p = p + 1;
+    }
+    return p;
+}
+
+fn resolve_cap_name_with_attenuation(
+    inout sh: ShellState,
+    inout line: ShellLineBuf,
+    name_start: i64,
+    name_len: i64,
+    inout out: ShellParsedCmd,
+) -> i64 {
+    // 1. Direct match in named capability table (e.g. @docs, @docs:ro, @tmp, @drv0, @drv_cap).
+    let direct: i64 = find_cap_binding(inout sh, inout line, name_start, name_len);
+    if direct >= 0 {
+        out.binding_idx = direct;
+        out.effective_rights = sh.rights[direct];
+        return SHELL_OK;
+    }
+    // 2. Dynamic `:ro` monotonic attenuation suffix (e.g. @tmp:ro -> rights & RIGHT_READ).
+    if name_len > 3 &&
+       line.bytes[name_start + name_len - 3] == 58 && // ':'
+       line.bytes[name_start + name_len - 2] == 114 && // 'r'
+       line.bytes[name_start + name_len - 1] == 111 { // 'o'
+        let base_idx: i64 = find_cap_binding(inout sh, inout line, name_start, name_len - 3);
+        if base_idx >= 0 {
+            out.binding_idx = base_idx;
+            out.effective_rights = sh.rights[base_idx] & RIGHT_READ;
+            return SHELL_OK;
+        }
+    }
+    return SHELL_ERR_UNKNOWN_CAP;
+}
+
+// Parse a capability-orchestrator shell command line into ShellParsedCmd.
+export "C" fn fermix_shell_parse_cmd(
+    inout sh: ShellState,
+    inout line: ShellLineBuf,
+    inout out: ShellParsedCmd,
+) -> i64 {
+    out.cmd_kind = CMD_NONE;
+    out.binding_idx = -1;
+    out.arg2_binding_idx = -1;
+    out.effective_rights = 0;
+    out.rel_path_len = 0;
+    out.payload_len = 0;
+
+    let p0: i64 = skip_spaces(inout line, 0);
+    if p0 >= line.len {
+        return SHELL_ERR_EMPTY;
+    }
+    let e0: i64 = scan_token_end(inout line, p0);
+    let len0: i64 = e0 - p0;
+
+    // Physically reject `sudo` (zero ambient root / zero privilege escalation).
+    if token_equals_4(inout line, p0, len0, 115, 117, 100, 111) != 0 { // "sudo"
+        return SHELL_ERR_NO_SUDO;
+    }
+
+    // `caps`
+    if token_equals_4(inout line, p0, len0, 99, 97, 112, 115) != 0 { // "caps"
+        out.cmd_kind = CMD_CAPS;
+        sh.cmd_executed = sh.cmd_executed + 1;
+        return SHELL_OK;
+    }
+
+    let p1: i64 = skip_spaces(inout line, e0);
+    if p1 >= line.len {
+        return SHELL_ERR_SYNTAX;
+    }
+    let e1: i64 = scan_token_end(inout line, p1);
+    let len1: i64 = e1 - p1;
+
+    // `ls @cap`
+    if token_equals_2(inout line, p0, len0, 108, 115) != 0 { // "ls"
+        if line.bytes[p1] == 47 { // '/'
+            return SHELL_ERR_NO_GLOBAL_ROOT;
+        }
+        if line.bytes[p1] != 64 || len1 < 2 { // '@'
+            return SHELL_ERR_NEED_CAP;
+        }
+        let rc: i64 = resolve_cap_name_with_attenuation(inout sh, inout line, p1 + 1, len1 - 1, inout out);
+        if rc != SHELL_OK {
+            return rc;
+        }
+        out.cmd_kind = CMD_LS;
+        sh.cmd_executed = sh.cmd_executed + 1;
+        return SHELL_OK;
+    }
+
+    // `cat @cap/rel_path` or `write @cap/rel_path <payload>`
+    let is_cat: i64 = token_equals_3(inout line, p0, len0, 99, 97, 116); // "cat"
+    let is_write: i64 = token_equals_5(inout line, p0, len0, 119, 114, 105, 116, 101); // "write"
+    if is_cat != 0 || is_write != 0 {
+        if line.bytes[p1] == 47 { // '/' -> no global root!
+            return SHELL_ERR_NO_GLOBAL_ROOT;
+        }
+        if line.bytes[p1] != 64 || len1 < 3 { // '@'
+            return SHELL_ERR_NEED_CAP;
+        }
+        // Find first '/' separating @cap from rel_path.
+        var slash_pos: i64 = -1;
+        var k: i64 = p1 + 1;
+        while k < e1 {
+            if line.bytes[k] == 47 {
+                slash_pos = k;
+                break;
+            }
+            k = k + 1;
+        }
+        if slash_pos <= p1 + 1 || slash_pos + 1 >= e1 {
+            return SHELL_ERR_SYNTAX;
+        }
+        let cap_nlen: i64 = slash_pos - (p1 + 1);
+        let rc: i64 = resolve_cap_name_with_attenuation(inout sh, inout line, p1 + 1, cap_nlen, inout out);
+        if rc != SHELL_OK {
+            return rc;
+        }
+        let rp_start: i64 = slash_pos + 1;
+        let rp_len: i64 = e1 - rp_start;
+        if rp_len <= 0 || rp_len > 32 {
+            return SHELL_ERR_SYNTAX;
+        }
+        var r: i64 = 0;
+        while r < 32 {
+            if r < rp_len {
+                out.rel_path[r] = line.bytes[rp_start + r];
+            } else {
+                out.rel_path[r] = 0;
+            }
+            r = r + 1;
+        }
+        out.rel_path_len = rp_len;
+
+        if is_cat != 0 {
+            out.cmd_kind = CMD_CAT;
+            sh.cmd_executed = sh.cmd_executed + 1;
+            return SHELL_OK;
+        }
+
+        // `write`: capture remaining payload after space.
+        let p2: i64 = skip_spaces(inout line, e1);
+        if p2 >= line.len {
+            return SHELL_ERR_SYNTAX;
+        }
+        var plen: i64 = line.len - p2;
+        while plen > 0 && (line.bytes[p2 + plen - 1] == 10 || line.bytes[p2 + plen - 1] == 13) {
+            plen = plen - 1;
+        }
+        if plen <= 0 || plen > 128 {
+            return SHELL_ERR_SYNTAX;
+        }
+        var m: i64 = 0;
+        while m < plen {
+            out.payload[m] = line.bytes[p2 + m];
+            m = m + 1;
+        }
+        out.payload_len = plen;
+        out.cmd_kind = CMD_WRITE;
+        sh.cmd_executed = sh.cmd_executed + 1;
+        return SHELL_OK;
+    }
+
+    // `upgrade @drv @oneshot_cap`
+    if token_equals_7(inout line, p0, len0, 117, 112, 103, 114, 97, 100, 101) != 0 { // "upgrade"
+        if line.bytes[p1] != 64 || len1 < 2 {
+            return SHELL_ERR_NEED_CAP;
+        }
+        let drv_idx: i64 = find_cap_binding(inout sh, inout line, p1 + 1, len1 - 1);
+        if drv_idx < 0 {
+            return SHELL_ERR_UNKNOWN_CAP;
+        }
+        let p2: i64 = skip_spaces(inout line, e1);
+        if p2 >= line.len {
+            return SHELL_ERR_SYNTAX;
+        }
+        let e2: i64 = scan_token_end(inout line, p2);
+        let len2: i64 = e2 - p2;
+        if line.bytes[p2] != 64 || len2 < 2 {
+            return SHELL_ERR_NEED_CAP;
+        }
+        // Note: lookup even if revoked so caller can verify CapTable returns CAP_ERR_REVOKED!
+        var cap_idx: i64 = find_cap_binding(inout sh, inout line, p2 + 1, len2 - 1);
+        if cap_idx < 0 {
+            // Check inactive (revoked) bindings by name so CapTable generational check runs.
+            var j: i64 = 0;
+            while j < SHELL_MAX_CAPS {
+                if (sh.name_len[j] as i64) == (len2 - 1) {
+                    let base: i64 = j * SHELL_NAME_MAX;
+                    var ok: i64 = 1;
+                    var t: i64 = 0;
+                    while t < (len2 - 1) {
+                        if sh.names[base + t] != line.bytes[p2 + 1 + t] {
+                            ok = 0;
+                            break;
+                        }
+                        t = t + 1;
+                    }
+                    if ok == 1 {
+                        cap_idx = j;
+                        break;
+                    }
+                }
+                j = j + 1;
+            }
+        }
+        if cap_idx < 0 {
+            return SHELL_ERR_UNKNOWN_CAP;
+        }
+        out.cmd_kind = CMD_UPGRADE;
+        out.binding_idx = drv_idx;
+        out.arg2_binding_idx = cap_idx;
+        sh.cmd_executed = sh.cmd_executed + 1;
+        return SHELL_OK;
+    }
+
+    return SHELL_ERR_UNKNOWN_CMD;
+}
+
+fn push_out_byte(inout out: ShellOutBuf, b: u8) {
+    if out.len < 255 {
+        out.bytes[out.len] = b;
+        out.len = out.len + 1;
+    }
+}
+
+// Format active named capability bindings and rights into `out`.
+export "C" fn fermix_shell_format_caps(inout sh: ShellState, inout out: ShellOutBuf) -> i64 {
+    out.len = 0;
+    var count: i64 = 0;
+    var i: i64 = 0;
+    while i < SHELL_MAX_CAPS {
+        if sh.in_use[i] != 0 {
+            if count > 0 {
+                push_out_byte(inout out, 32); // ' '
+            }
+            push_out_byte(inout out, 64); // '@'
+            let base: i64 = i * SHELL_NAME_MAX;
+            let nlen: i64 = sh.name_len[i] as i64;
+            var k: i64 = 0;
+            while k < nlen {
+                push_out_byte(inout out, sh.names[base + k]);
+                k = k + 1;
+            }
+            push_out_byte(inout out, 91); // '['
+            let r: u32 = sh.rights[i];
+            if (r & RIGHT_READ) != 0 { push_out_byte(inout out, 114); } // 'r'
+            if (r & RIGHT_WRITE) != 0 { push_out_byte(inout out, 119); } // 'w'
+            if (r & RIGHT_DELEGATE) != 0 { push_out_byte(inout out, 100); } // 'd'
+            if (r & RIGHT_UPGRADE) != 0 { push_out_byte(inout out, 117); } // 'u'
+            if sh.one_shot[i] != 0 {
+                push_out_byte(inout out, 44); // ','
+                push_out_byte(inout out, 49); // '1'
+                push_out_byte(inout out, 115); // 's'
+            }
+            push_out_byte(inout out, 93); // ']'
+            count = count + 1;
+        }
+        i = i + 1;
+    }
+    return count;
+}
+
+// Pure-Fermix self-test for Shell capability parsing, no-root, no-sudo, and :ro attenuation.
+export "C" fn fermix_shell_self_test() -> i64 {
+    var sh: ShellState = @zeroed();
+    fermix_shell_init(inout sh);
+
+    var n_docs: ShellNameBuf = @zeroed();
+    n_docs.bytes[0] = 100; n_docs.bytes[1] = 111; n_docs.bytes[2] = 99; n_docs.bytes[3] = 115;
+    n_docs.len = 4; // "docs"
+    if fermix_shell_bind_cap(inout sh, inout n_docs, 0, 1, 1, 1, RIGHT_READ | RIGHT_WRITE, 0) != 0 {
+        return -10;
+    }
+
+    var parsed: ShellParsedCmd = @zeroed();
+
+    // 1. Reject `sudo ls @docs`
+    var l_sudo: ShellLineBuf = @zeroed();
+    l_sudo.bytes[0] = 115; l_sudo.bytes[1] = 117; l_sudo.bytes[2] = 100; l_sudo.bytes[3] = 111;
+    l_sudo.len = 4; // "sudo"
+    if fermix_shell_parse_cmd(inout sh, inout l_sudo, inout parsed) != SHELL_ERR_NO_SUDO {
+        return -11;
+    }
+
+    // 2. Reject `cat /etc/passwd` (no global `/`)
+    var l_root: ShellLineBuf = @zeroed();
+    l_root.bytes[0] = 99; l_root.bytes[1] = 97; l_root.bytes[2] = 116; l_root.bytes[3] = 32;
+    l_root.bytes[4] = 47; l_root.bytes[5] = 101;
+    l_root.len = 6; // "cat /e"
+    if fermix_shell_parse_cmd(inout sh, inout l_root, inout parsed) != SHELL_ERR_NO_GLOBAL_ROOT {
+        return -12;
+    }
+
+    // 3. Parse `cat @docs:ro/a` -> dynamic `:ro` attenuation strips RIGHT_WRITE.
+    var l_ro: ShellLineBuf = @zeroed();
+    l_ro.bytes[0] = 99; l_ro.bytes[1] = 97; l_ro.bytes[2] = 116; l_ro.bytes[3] = 32;
+    l_ro.bytes[4] = 64; l_ro.bytes[5] = 100; l_ro.bytes[6] = 111; l_ro.bytes[7] = 99;
+    l_ro.bytes[8] = 115; l_ro.bytes[9] = 58; l_ro.bytes[10] = 114; l_ro.bytes[11] = 111;
+    l_ro.bytes[12] = 47; l_ro.bytes[13] = 97;
+    l_ro.len = 14; // "cat @docs:ro/a"
+    if fermix_shell_parse_cmd(inout sh, inout l_ro, inout parsed) != SHELL_OK {
+        return -13;
+    }
+    if parsed.cmd_kind != CMD_CAT || parsed.binding_idx != 0 || parsed.effective_rights != RIGHT_READ {
+        return -14;
+    }
+    if parsed.rel_path_len != 1 || parsed.rel_path[0] != 97 {
+        return -15;
+    }
+
+    // 4. `caps` output formatting.
+    var out: ShellOutBuf = @zeroed();
+    if fermix_shell_format_caps(inout sh, inout out) != 1 || out.len <= 0 {
+        return -16;
+    }
+    return 0;
+}

@@ -1,6 +1,6 @@
 module fermix_os_virtio;
 
-// Fermix OS (K6) — Pure-Fermix VirtIO 1.0 Modern Block Device Driver.
+// Fermix OS (K6 + K11) — Pure-Fermix VirtIO 1.0 Modern Block Device Driver.
 // Zero raw(FFI), zero extern "C", zero libc.
 // Exercises Fermix 5907bea bare-metal features:
 //   - @bitfield + @bf_get / @bf_set for VirtIO status & virtqueue descriptor flags
@@ -40,6 +40,10 @@ const REG_QUEUE_AVAIL_LO: usize = 40;
 const REG_QUEUE_AVAIL_HI: usize = 44;
 const REG_QUEUE_USED_LO: usize = 48;
 const REG_QUEUE_USED_HI: usize = 52;
+
+// VirtIO-blk request types (Spec §5.2.6).
+const VIRTIO_BLK_T_IN: u32 = 0;
+const VIRTIO_BLK_T_OUT: u32 = 1;
 
 // Split virtqueue offsets inside the 4 KiB virtqueue page (queue_size = 16).
 const VQ_SIZE: u16 = 16;
@@ -112,6 +116,132 @@ fn write_virtq_desc(desc_base: usize, idx: usize, buf_pa: u64, len: u32, flags: 
     mmio_w32(entry + 8, len);
     mmio_w16(entry + 12, flags);
     mmio_w16(entry + 14, next);
+}
+
+@no_recursion
+fn virtio_blk_transfer_sector(
+    common_va: usize,
+    notify_va: usize,
+    notify_off_mul: u32,
+    vq_base: usize,
+    dma_base: usize,
+    sector: u64,
+    req_type: u32,
+) -> i64 using (Mem) {
+    if common_va == 0 || notify_va == 0 || vq_base == 0 || dma_base == 0 {
+        return -1;
+    }
+
+    mmio_w16(common_va + REG_QUEUE_SELECT, 0);
+    let notify_off: u16 = mmio_r16(common_va + REG_QUEUE_NOTIFY_OFF);
+
+    let desc_addr: usize = vq_base + VQ_DESC_OFF;
+    let avail_addr: usize = vq_base + VQ_AVAIL_OFF;
+    let used_addr: usize = vq_base + VQ_USED_OFF;
+
+    let req_addr: usize = dma_base + DMA_REQ_OFF;
+    let data_addr: usize = dma_base + DMA_DATA_OFF;
+    let status_addr: usize = dma_base + DMA_STATUS_OFF;
+
+    // Build VirtIO-blk request header (type = IN or OUT, reserved = 0, sector).
+    mmio_w32(req_addr, req_type);
+    mmio_w32(req_addr + 4, 0);
+    write_u64_pair(req_addr + 8, sector);
+    mmio_w8(status_addr, 255); // sentinel 0xFF until device writes 0 (VIRTIO_BLK_S_OK)
+
+    let fl_next: u16 = @bf_set.[u16](0, 0, 1, 1);
+    let fl_write: u16 = @bf_set.[u16](0, 1, 1, 1);
+    let fl_write_next: u16 = @bf_set.[u16](fl_next, 1, 1, 1);
+
+    // For VIRTIO_BLK_T_IN (read), device writes into data buffer (VIRTQ_DESC_F_WRITE).
+    // For VIRTIO_BLK_T_OUT (write), device reads from data buffer (no VIRTQ_DESC_F_WRITE).
+    var data_flags: u16 = fl_write_next;
+    if req_type == VIRTIO_BLK_T_OUT {
+        data_flags = fl_next;
+    }
+
+    write_virtq_desc(desc_addr, 0, req_addr as u64, 16, fl_next, 1);
+    write_virtq_desc(desc_addr, 1, data_addr as u64, 512, data_flags, 2);
+    write_virtq_desc(desc_addr, 2, status_addr as u64, 1, fl_write, 0);
+
+    // Advance split-virtqueue avail ring by 1 slot (queue size = 16).
+    let prev_avail: u16 = mmio_r16(avail_addr + 2);
+    let prev_used: u16 = mmio_r16(used_addr + 2);
+    let ring_slot: usize = (prev_avail as usize) & 15;
+    mmio_w16(avail_addr + 4 + ring_slot * 2, 0);
+    let next_avail: u16 = prev_avail + 1;
+    mmio_w16(avail_addr + 2, next_avail);
+
+    // Ring queue 0 doorbell via typed MMIO write.
+    let doorbell: usize = notify_va + ((notify_off as usize) * (notify_off_mul as usize));
+    mmio_w16(doorbell, 0);
+
+    // Poll used.idx in bounded loops until device completes the descriptor chain.
+    var completed: i64 = 0;
+    loop(max = 4096) {
+        loop(max = 4096) {
+            if mmio_r16(used_addr + 2) != prev_used {
+                completed = 1;
+                break;
+            }
+        }
+        if completed == 1 {
+            break;
+        }
+    }
+    if completed == 0 {
+        return -7;
+    }
+
+    let blk_status: u8 = mmio_r8(status_addr);
+    if blk_status != 0 {
+        return -8;
+    }
+    return 0;
+}
+
+@no_recursion
+export "C" fn fermix_virtio_blk_read_sector(
+    common_va: usize,
+    notify_va: usize,
+    notify_off_mul: u32,
+    vq_base: usize,
+    dma_base: usize,
+    sector: u64,
+) -> i64 using (Mem) {
+    return virtio_blk_transfer_sector(
+        common_va,
+        notify_va,
+        notify_off_mul,
+        vq_base,
+        dma_base,
+        sector,
+        VIRTIO_BLK_T_IN,
+    );
+}
+
+@no_recursion
+export "C" fn fermix_virtio_blk_write_sector(
+    common_va: usize,
+    notify_va: usize,
+    notify_off_mul: u32,
+    vq_base: usize,
+    dma_base: usize,
+    sector: u64,
+) -> i64 using (Mem) {
+    // Protect K6 sector 0 magic from accidental overwrite through normal VFS writes.
+    if sector == 0 {
+        return -11;
+    }
+    return virtio_blk_transfer_sector(
+        common_va,
+        notify_va,
+        notify_off_mul,
+        vq_base,
+        dma_base,
+        sector,
+        VIRTIO_BLK_T_OUT,
+    );
 }
 
 @no_recursion
@@ -216,62 +346,27 @@ export "C" fn fermix_virtio_blk_probe_and_read_sector0(
     write_u64_pair(common_va + REG_QUEUE_AVAIL_LO, avail_addr as u64);
     write_u64_pair(common_va + REG_QUEUE_USED_LO, used_addr as u64);
 
-    let notify_off: u16 = mmio_r16(common_va + REG_QUEUE_NOTIFY_OFF);
     mmio_w16(common_va + REG_QUEUE_ENABLE, 1);
 
     // 7. Set DRIVER_OK to transition VirtIO device live.
     st = @bf_set.[u8](st_check, 2, 1, 1); // DRIVER_OK
     mmio_w8(common_va + REG_DEVICE_STATUS, st);
 
-    // 8. Build VirtIO-blk READ request for sector 0 (3-descriptor chain).
-    let req_addr: usize = dma_base + DMA_REQ_OFF;
+    // 8. Read sector 0 using VIRTIO_BLK_T_IN and verify K6 magic words.
+    let rd_rc: i64 = virtio_blk_transfer_sector(
+        common_va,
+        notify_va,
+        notify_off_mul,
+        vq_base,
+        dma_base,
+        0,
+        VIRTIO_BLK_T_IN,
+    );
+    if rd_rc != 0 {
+        return rd_rc;
+    }
+
     let data_addr: usize = dma_base + DMA_DATA_OFF;
-    let status_addr: usize = dma_base + DMA_STATUS_OFF;
-
-    mmio_w32(req_addr, 0);          // type = VIRTIO_BLK_T_IN (read)
-    mmio_w32(req_addr + 4, 0);      // reserved = 0
-    write_u64_pair(req_addr + 8, 0); // sector = 0
-    mmio_w8(status_addr, 255);       // sentinel 0xFF until device writes 0 (OK)
-
-    let fl_next: u16 = @bf_set.[u16](0, 0, 1, 1);
-    let fl_write: u16 = @bf_set.[u16](0, 1, 1, 1);
-    let fl_write_next: u16 = @bf_set.[u16](fl_next, 1, 1, 1);
-
-    write_virtq_desc(desc_addr, 0, req_addr as u64, 16, fl_next, 1);
-    write_virtq_desc(desc_addr, 1, data_addr as u64, 512, fl_write_next, 2);
-    write_virtq_desc(desc_addr, 2, status_addr as u64, 1, fl_write, 0);
-
-    // Publish descriptor head 0 in avail.ring[0] and advance avail.idx to 1.
-    mmio_w16(avail_addr + 4, 0);
-    mmio_w16(avail_addr + 2, 1);
-
-    // 9. Ring VirtIO-blk queue 0 doorbell via typed MMIO write.
-    let doorbell: usize = notify_va + ((notify_off as usize) * (notify_off_mul as usize));
-    mmio_w16(doorbell, 0);
-
-    // 10. Poll used.idx in bounded loops until device completes descriptor chain.
-    var completed: i64 = 0;
-    loop(max = 4096) {
-        loop(max = 4096) {
-            if mmio_r16(used_addr + 2) >= 1 {
-                completed = 1;
-                break;
-            }
-        }
-        if completed == 1 {
-            break;
-        }
-    }
-    if completed == 0 {
-        return -7;
-    }
-
-    // 11. Verify VirtIO-blk status byte == 0 (VIRTIO_BLK_S_OK) and sector 0 magic words.
-    let blk_status: u8 = mmio_r8(status_addr);
-    if blk_status != 0 {
-        return -8;
-    }
-
     let w0_lo: u32 = mmio_r32(data_addr);
     let w0_hi: u32 = mmio_r32(data_addr + 4);
     let w1_lo: u32 = mmio_r32(data_addr + 8);

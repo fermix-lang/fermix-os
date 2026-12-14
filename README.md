@@ -41,6 +41,8 @@ Following the classic GNU architectural split, `fermix-lang` separates the compi
 | [`kernel/src/elf64.fmx`](kernel/src/elf64.fmx) | M3 · K8 | Minimal ELF64 `x86_64` executable validator and W^X `PT_LOAD` loader |
 | [`kernel/src/domain_drv.fmx`](kernel/src/domain_drv.fmx) | M3 · K9 & #11 D1–D3 | Pluggable `IsolationDomain` (`BareMetal` / `Hardware` / `Language`) and `"FMX1"` resilient ABI live kernel driver hot-upgrade |
 | [`kernel/src/proc.fmx`](kernel/src/proc.fmx) | M4 · K10 | Per-process independent `CR3`/PML4 multi-process lifecycle (`spawn`, `exit`, `wait`), zero-ambient-inheritance `CapTable`, attenuated parent-to-child grants, and capability-gated IPC |
+| [`kernel/src/vfs.fmx`](kernel/src/vfs.fmx) | M4 · K11 | Capability-only VFS (`open_at(dir_cap, rel_path)` with zero global `/`) and persistent block filesystem (`FMXFS001`) over VirtIO-blk (`VIRTIO_BLK_T_IN`/`OUT`) enforcing `DirCap` confinement and monotonic rights |
+| [`kernel/src/shell.fmx`](kernel/src/shell.fmx) | M4 · K11 | Capability-orchestrator serial Shell (named capability table, zero global `cwd`/`sudo`, `ls`/`cat`/`write`/`caps`/`upgrade`, `:ro` attenuation, and one-shot driver hot-upgrade consumption) |
 
 ## Quick Start (Linux / WSL with GCC & QEMU)
 

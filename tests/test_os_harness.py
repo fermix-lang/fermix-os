@@ -34,6 +34,8 @@ class FermixOsHarnessTests(unittest.TestCase):
         self.assertIn("spsc", qemu_build.KERNEL_MODULES)
         self.assertIn("virtio", qemu_build.KERNEL_MODULES)
         self.assertIn("proc", qemu_build.KERNEL_MODULES)
+        self.assertIn("vfs", qemu_build.KERNEL_MODULES)
+        self.assertIn("shell", qemu_build.KERNEL_MODULES)
         self.assertFalse((ROOT / "boot" / "freestanding_shim").exists())
         for mod in qemu_build.KERNEL_MODULES:
             self.assertTrue((ROOT / "kernel" / "src" / f"{mod}.fmx").is_file())
@@ -155,6 +157,20 @@ class FermixOsHarnessTests(unittest.TestCase):
             self.assertTrue(any("broken local markdown link" in e for e in errors))
             self.assertTrue(any("stale M0" in e for e in errors))
 
+
+
+    def test_k11_virtio_disk_image_layout_and_persistence_verifier(self) -> None:
+        img = qemu_build.build_virtio_disk_image()
+        self.assertEqual(len(img), 128 * 512)
+        # Sector 0 preserves K6 magic, sector 2 carries FMXFS001 superblock, sector 8 has hello.txt.
+        self.assertEqual(img[2 * 512 : 2 * 512 + 8], b"FMXFS001")
+        self.assertTrue(img[8 * 512 :].startswith(qemu_build.HELLO_CONTENT))
+        # Unmodified image (no @tmp/out.txt yet) must fail post-QEMU persistence verification.
+        with tempfile.TemporaryDirectory() as td:
+            img_path = Path(td) / "virtio_blk.img"
+            img_path.write_bytes(img)
+            with self.assertRaises(RuntimeError):
+                qemu_build.verify_persisted_disk_image(img_path)
 
 if __name__ == "__main__":
     unittest.main()

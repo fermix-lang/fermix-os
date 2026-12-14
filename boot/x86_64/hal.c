@@ -19,6 +19,8 @@
 #include "cap.h"
 #include "domain_drv.h"
 #include "elf64.h"
+#include "shell.h"
+#include "vfs.h"
 #include "virtio.h"
 #include "vmm.h"
 
@@ -133,6 +135,25 @@ static KernelScheduler g_sched __attribute__((aligned(64)));
 static SpscRing64 g_k6_ring __attribute__((aligned(64)));
 static uint8_t g_virtio_vq_page[4096] __attribute__((aligned(4096)));
 static uint8_t g_virtio_dma_page[4096] __attribute__((aligned(4096)));
+static size_t g_virtio_common_va = 0;
+static size_t g_virtio_notify_va = 0;
+static uint32_t g_virtio_notify_off_mul = 0;
+static bool g_virtio_ready = false;
+
+/* K11 pure-Fermix VFS + capability-orchestrator Shell state. */
+static VfsState g_vfs __attribute__((aligned(64)));
+static ShellState g_shell __attribute__((aligned(64)));
+static CapTable g_shell_caps __attribute__((aligned(64)));
+static NetDriverV1 g_k11_drv_v1 __attribute__((aligned(64)));
+static NetDriverV2 g_k11_drv_v2 __attribute__((aligned(64)));
+static VfsSectorBuf g_k11_sec_a __attribute__((aligned(64)));
+static VfsSectorBuf g_k11_sec_b __attribute__((aligned(64)));
+static VfsSectorBuf g_k11_sec_c __attribute__((aligned(64)));
+static VfsTextBuf g_k11_txt_in __attribute__((aligned(64)));
+static VfsTextBuf g_k11_txt_out __attribute__((aligned(64)));
+static ShellOutBuf g_k11_sh_out __attribute__((aligned(64)));
+static ShellLineBuf g_k11_sh_line __attribute__((aligned(64)));
+static ShellParsedCmd g_k11_sh_cmd __attribute__((aligned(64)));
 
 /* K8/K9 Ring-3 syscall/sysret & pure-capability HardwareDomain state. */
 static uint8_t g_syscall_stack[8192] __attribute__((aligned(16)));
@@ -1172,6 +1193,10 @@ static void init_and_verify_k6_virtio(void) {
         fermix_os_serial_write("\n");
         fermix_os_panic("K6 VIRTIO probe/read failed");
     }
+    g_virtio_common_va = common_va;
+    g_virtio_notify_va = notify_va;
+    g_virtio_notify_off_mul = notify_off_mul;
+    g_virtio_ready = true;
 
     /* Stream the 64 u64 words of sector 0 through pure-Fermix SPSC ring and verify checksum. */
     const uint64_t *sec_words = (const uint64_t *)(const void *)(g_virtio_dma_page + 256U);
@@ -1726,6 +1751,444 @@ static void init_and_verify_k10_proc(void) {
     fermix_os_serial_write(" PASS\n");
 }
 
+
+static void serial_write_bytes(const uint8_t *buf, size_t len) {
+    for (size_t i = 0; i < len; i++) {
+        serial_putc((char)buf[i]);
+    }
+}
+
+static size_t k11_cstr_len(const char *s) {
+    size_t n = 0;
+    while (s[n] != '\0') {
+        n++;
+    }
+    return n;
+}
+
+static bool k11_bytes_eq_cstr(const uint8_t *buf, size_t len, const char *expected) {
+    size_t elen = k11_cstr_len(expected);
+    if (len != elen) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        if (buf[i] != (uint8_t)expected[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void hal_virtio_read_sector(uint64_t sector, VfsSectorBuf *dst) {
+    if (!g_virtio_ready) {
+        fermix_os_panic("K11 VirtIO-blk device not initialized");
+    }
+    int64_t rc = fermix_virtio_blk_read_sector(
+        g_virtio_common_va,
+        g_virtio_notify_va,
+        g_virtio_notify_off_mul,
+        (size_t)(uintptr_t)g_virtio_vq_page,
+        (size_t)(uintptr_t)g_virtio_dma_page,
+        sector
+    );
+    if (rc != 0) {
+        fermix_os_serial_write("[fermix-os] K11 VirtIO read failed sector=");
+        serial_write_i64((int64_t)sector);
+        fermix_os_serial_write(" rc=");
+        serial_write_i64(rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("K11 VirtIO-blk sector read failed");
+    }
+    memcpy(dst->bytes, g_virtio_dma_page + 256U, 512U);
+}
+
+static void hal_virtio_write_sector(uint64_t sector, const VfsSectorBuf *src) {
+    if (!g_virtio_ready) {
+        fermix_os_panic("K11 VirtIO-blk device not initialized");
+    }
+    memcpy(g_virtio_dma_page + 256U, src->bytes, 512U);
+    int64_t rc = fermix_virtio_blk_write_sector(
+        g_virtio_common_va,
+        g_virtio_notify_va,
+        g_virtio_notify_off_mul,
+        (size_t)(uintptr_t)g_virtio_vq_page,
+        (size_t)(uintptr_t)g_virtio_dma_page,
+        sector
+    );
+    if (rc != 0) {
+        fermix_os_serial_write("[fermix-os] K11 VirtIO write failed sector=");
+        serial_write_i64((int64_t)sector);
+        fermix_os_serial_write(" rc=");
+        serial_write_i64(rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("K11 VirtIO-blk sector write failed");
+    }
+}
+
+static void k11_vfs_mount_from_disk(VfsState *vfs) {
+    fermix_vfs_init(vfs);
+    hal_virtio_read_sector(2ULL, &g_k11_sec_a);
+    if (fermix_vfs_load_superblock(vfs, &g_k11_sec_a) != 0) {
+        fermix_os_panic("K11 VFS superblock mount failed");
+    }
+    hal_virtio_read_sector(3ULL, &g_k11_sec_a);
+    if (fermix_vfs_load_dir_table(vfs, &g_k11_sec_a) != 0) {
+        fermix_os_panic("K11 VFS dir table mount failed");
+    }
+    hal_virtio_read_sector(4ULL, &g_k11_sec_a);
+    if (fermix_vfs_load_file_table_half(vfs, 0, &g_k11_sec_a) != 0) {
+        fermix_os_panic("K11 VFS file table half 0 mount failed");
+    }
+    hal_virtio_read_sector(5ULL, &g_k11_sec_a);
+    if (fermix_vfs_load_file_table_half(vfs, 1, &g_k11_sec_a) != 0) {
+        fermix_os_panic("K11 VFS file table half 1 mount failed");
+    }
+}
+
+static void k11_bind_shell_cap(
+    const char *name,
+    int64_t cap_slot,
+    uint32_t cap_gen,
+    uint32_t kind,
+    uint64_t obj_id,
+    uint32_t rights,
+    uint32_t one_shot
+) {
+    ShellNameBuf nb;
+    memset(&nb, 0, sizeof(nb));
+    size_t nlen = k11_cstr_len(name);
+    if (nlen > sizeof(nb.bytes)) {
+        fermix_os_panic("K11 shell cap name too long");
+    }
+    memcpy(nb.bytes, name, nlen);
+    nb.len = (int64_t)nlen;
+    if (fermix_shell_bind_cap(&g_shell, &nb, cap_slot, cap_gen, kind, obj_id, rights, one_shot) < 0) {
+        fermix_os_panic("K11 shell bind cap failed");
+    }
+}
+
+static int64_t k11_shell_exec(const char *cmd_str, uint8_t *out_bytes, size_t *out_len) {
+    *out_len = 0U;
+    fermix_os_serial_write("[fermix-shell] $ ");
+    fermix_os_serial_write(cmd_str);
+    fermix_os_serial_write("\n");
+
+    memset(&g_k11_sh_line, 0, sizeof(g_k11_sh_line));
+    size_t clen = k11_cstr_len(cmd_str);
+    if (clen > sizeof(g_k11_sh_line.bytes)) {
+        return -99;
+    }
+    memcpy(g_k11_sh_line.bytes, cmd_str, clen);
+    g_k11_sh_line.len = (int64_t)clen;
+
+    memset(&g_k11_sh_cmd, 0, sizeof(g_k11_sh_cmd));
+    int64_t prc = fermix_shell_parse_cmd(&g_shell, &g_k11_sh_line, &g_k11_sh_cmd);
+    if (prc != 0) {
+        fermix_os_serial_write("[fermix-shell] ERR parse=");
+        serial_write_i64(prc);
+        fermix_os_serial_write("\n");
+        return prc;
+    }
+
+    if (g_k11_sh_cmd.cmd_kind == 4) { /* caps */
+        (void)fermix_shell_format_caps(&g_shell, &g_k11_sh_out);
+        size_t n = (size_t)g_k11_sh_out.len;
+        memcpy(out_bytes, g_k11_sh_out.bytes, n);
+        *out_len = n;
+        fermix_os_serial_write("[fermix-shell] ");
+        serial_write_bytes(g_k11_sh_out.bytes, n);
+        fermix_os_serial_write("\n");
+        return 0;
+    }
+
+    if (g_k11_sh_cmd.cmd_kind == 1) { /* ls @cap */
+        int64_t b = g_k11_sh_cmd.binding_idx;
+        int64_t cap_rc = fermix_cap_check(
+            &g_shell_caps, g_shell.cap_slot[b], g_shell.cap_gen[b], 1U, 1U
+        );
+        if (cap_rc != 0) {
+            fermix_os_serial_write("[fermix-shell] ERR cap=");
+            serial_write_i64(cap_rc);
+            fermix_os_serial_write("\n");
+            return cap_rc;
+        }
+        int64_t lrc = fermix_vfs_list_dir(
+            &g_vfs, g_shell.obj_id[b], g_k11_sh_cmd.effective_rights, &g_k11_txt_out
+        );
+        if (lrc < 0) {
+            return lrc;
+        }
+        size_t n = (size_t)g_k11_txt_out.len;
+        memcpy(out_bytes, g_k11_txt_out.bytes, n);
+        *out_len = n;
+        fermix_os_serial_write("[fermix-shell] ");
+        if (n == 0U) {
+            fermix_os_serial_write("(empty)");
+        } else {
+            serial_write_bytes(g_k11_txt_out.bytes, n);
+        }
+        fermix_os_serial_write("\n");
+        return 0;
+    }
+
+    if (g_k11_sh_cmd.cmd_kind == 2) { /* cat @cap/rel_path */
+        int64_t b = g_k11_sh_cmd.binding_idx;
+        int64_t cap_rc = fermix_cap_check(
+            &g_shell_caps, g_shell.cap_slot[b], g_shell.cap_gen[b], 1U, 1U
+        );
+        if (cap_rc != 0) {
+            return cap_rc;
+        }
+        DirPathBuf cp;
+        memset(&cp, 0, sizeof(cp));
+        memcpy(cp.bytes, g_k11_sh_cmd.rel_path, (size_t)g_k11_sh_cmd.rel_path_len);
+        cp.len = g_k11_sh_cmd.rel_path_len;
+        int64_t safe_rc = fermix_cap_dir_path_safe(&cp);
+        if (safe_rc != 0) {
+            fermix_os_serial_write("[fermix-shell] ERR dircap_confinement=");
+            serial_write_i64(safe_rc);
+            fermix_os_serial_write("\n");
+            return safe_rc;
+        }
+        VfsPathBuf vp;
+        memset(&vp, 0, sizeof(vp));
+        memcpy(vp.bytes, g_k11_sh_cmd.rel_path, (size_t)g_k11_sh_cmd.rel_path_len);
+        vp.len = g_k11_sh_cmd.rel_path_len;
+        int64_t fslot = fermix_vfs_open_at(
+            &g_vfs, g_shell.obj_id[b], g_k11_sh_cmd.effective_rights, 1U, 0, &vp
+        );
+        if (fslot < 0) {
+            return fslot;
+        }
+        int64_t dsec = fermix_vfs_file_sector(&g_vfs, fslot);
+        if (dsec < 0) {
+            return dsec;
+        }
+        hal_virtio_read_sector((uint64_t)dsec, &g_k11_sec_a);
+        int64_t rlen = fermix_vfs_read_file_extract(&g_vfs, fslot, &g_k11_sec_a, &g_k11_txt_out);
+        if (rlen < 0) {
+            return rlen;
+        }
+        size_t n = (size_t)rlen;
+        memcpy(out_bytes, g_k11_txt_out.bytes, n);
+        *out_len = n;
+        fermix_os_serial_write("[fermix-shell] ");
+        serial_write_bytes(g_k11_txt_out.bytes, n);
+        if (n == 0U || g_k11_txt_out.bytes[n - 1U] != '\n') {
+            fermix_os_serial_write("\n");
+        }
+        return 0;
+    }
+
+    if (g_k11_sh_cmd.cmd_kind == 3) { /* write @cap/rel_path <payload> */
+        int64_t b = g_k11_sh_cmd.binding_idx;
+        int64_t cap_rc = fermix_cap_check(
+            &g_shell_caps, g_shell.cap_slot[b], g_shell.cap_gen[b], 1U, 2U
+        );
+        if (cap_rc != 0) {
+            fermix_os_serial_write("[fermix-shell] ERR cap_write=");
+            serial_write_i64(cap_rc);
+            fermix_os_serial_write("\n");
+            return cap_rc;
+        }
+        DirPathBuf cp;
+        memset(&cp, 0, sizeof(cp));
+        memcpy(cp.bytes, g_k11_sh_cmd.rel_path, (size_t)g_k11_sh_cmd.rel_path_len);
+        cp.len = g_k11_sh_cmd.rel_path_len;
+        int64_t safe_rc = fermix_cap_dir_path_safe(&cp);
+        if (safe_rc != 0) {
+            return safe_rc;
+        }
+        VfsPathBuf vp;
+        memset(&vp, 0, sizeof(vp));
+        memcpy(vp.bytes, g_k11_sh_cmd.rel_path, (size_t)g_k11_sh_cmd.rel_path_len);
+        vp.len = g_k11_sh_cmd.rel_path_len;
+        memset(&g_k11_txt_in, 0, sizeof(g_k11_txt_in));
+        memcpy(g_k11_txt_in.bytes, g_k11_sh_cmd.payload, (size_t)g_k11_sh_cmd.payload_len);
+        g_k11_txt_in.len = g_k11_sh_cmd.payload_len;
+        int64_t fslot = fermix_vfs_write_file_stage(
+            &g_vfs,
+            g_shell.obj_id[b],
+            g_k11_sh_cmd.effective_rights,
+            &vp,
+            &g_k11_txt_in,
+            &g_k11_sec_a,
+            &g_k11_sec_b,
+            &g_k11_sec_c
+        );
+        if (fslot < 0) {
+            fermix_os_serial_write("[fermix-shell] ERR vfs_write=");
+            serial_write_i64(fslot);
+            fermix_os_serial_write("\n");
+            return fslot;
+        }
+        int64_t dsec = fermix_vfs_file_sector(&g_vfs, fslot);
+        uint64_t ft_sec = (uint64_t)(4 + (fslot / 8));
+        /* Flush data sector, file table sector, and superblock via VirtIO-blk VIRTIO_BLK_T_OUT. */
+        hal_virtio_write_sector((uint64_t)dsec, &g_k11_sec_a);
+        hal_virtio_write_sector(ft_sec, &g_k11_sec_b);
+        hal_virtio_write_sector(2ULL, &g_k11_sec_c);
+        fermix_os_serial_write("[fermix-shell] wrote sector=");
+        serial_write_i64(dsec);
+        fermix_os_serial_write(" bytes=");
+        serial_write_i64(g_k11_txt_in.len);
+        fermix_os_serial_write("\n");
+        return 0;
+    }
+
+    if (g_k11_sh_cmd.cmd_kind == 5) { /* upgrade @drv0 @drv_cap */
+        int64_t drv_b = g_k11_sh_cmd.binding_idx;
+        int64_t cap_b = g_k11_sh_cmd.arg2_binding_idx;
+        int64_t drv_rc = fermix_cap_check(
+            &g_shell_caps, g_shell.cap_slot[drv_b], g_shell.cap_gen[drv_b], 3U, 2U
+        );
+        if (drv_rc != 0) {
+            return drv_rc;
+        }
+        /* One-shot capability consumption: verifies RIGHT_UPGRADE and immediately burns handle! */
+        int64_t burn_rc = fermix_cap_ephemeral_use_and_burn(
+            &g_shell_caps, g_shell.cap_slot[cap_b], g_shell.cap_gen[cap_b], 32U
+        );
+        if (burn_rc != 0) {
+            fermix_os_serial_write("[fermix-shell] ERR oneshot_upgrade=");
+            serial_write_i64(burn_rc);
+            fermix_os_serial_write("\n");
+            return burn_rc;
+        }
+        (void)fermix_shell_mark_revoked(&g_shell, cap_b);
+
+        Fmx1Vwt vwt1 = {827870534U, 1U, 40U, 8U, 5U, 5U};
+        Fmx1Vwt vwt2 = {827870534U, 2U, 56U, 8U, 7U, 5U};
+        int64_t up_rc = fermix_drv_hot_upgrade_v1_to_v2(
+            &g_k11_drv_v1, &g_k11_drv_v2, &vwt1, &vwt2, 1
+        );
+        if (up_rc != 0) {
+            return up_rc;
+        }
+        fermix_os_serial_write("[fermix-shell] upgraded @drv0 v1->v2 (FMX1 VWT) | @drv_cap burned\n");
+        return 0;
+    }
+
+    return -98;
+}
+
+static void init_and_verify_k11_vfs_and_shell(void) {
+    /* 1. Pure-Fermix unit self-tests for VFS and Shell invariants. */
+    int64_t vfs_rc = fermix_vfs_self_test();
+    if (vfs_rc != 0) {
+        fermix_os_serial_write("[fermix-os] K11 VFS self-test failed rc=");
+        serial_write_i64(vfs_rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("K11 VFS self-test failed");
+    }
+    int64_t sh_rc = fermix_shell_self_test();
+    if (sh_rc != 0) {
+        fermix_os_serial_write("[fermix-os] K11 SHELL self-test failed rc=");
+        serial_write_i64(sh_rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("K11 SHELL self-test failed");
+    }
+
+    /* 2. Mount persistent FMXFS001 filesystem from VirtIO-blk (sectors 2..5). */
+    k11_vfs_mount_from_disk(&g_vfs);
+
+    /* 3. Provision named capability bindings in pure-Fermix CapTable + ShellState (zero cwd/root). */
+    fermix_cap_table_init(&g_shell_caps, 11, 2);
+    fermix_shell_init(&g_shell);
+
+    int64_t s_docs = fermix_cap_mint(&g_shell_caps, 1U, 1ULL, 1U | 2U | 8U);
+    uint32_t g_docs = fermix_cap_slot_gen(&g_shell_caps, s_docs);
+    int64_t s_docs_ro = fermix_cap_attenuate(&g_shell_caps, s_docs, g_docs, 1U);
+    uint32_t g_docs_ro = fermix_cap_slot_gen(&g_shell_caps, s_docs_ro);
+    int64_t s_tmp = fermix_cap_mint(&g_shell_caps, 1U, 2ULL, 1U | 2U);
+    uint32_t g_tmp = fermix_cap_slot_gen(&g_shell_caps, s_tmp);
+    int64_t s_drv0 = fermix_cap_mint(&g_shell_caps, 3U, 0xD000ULL, 1U | 2U);
+    uint32_t g_drv0 = fermix_cap_slot_gen(&g_shell_caps, s_drv0);
+    int64_t s_drv_cap = fermix_cap_mint(&g_shell_caps, 4U, 0xD000ULL, 32U);
+    uint32_t g_drv_cap = fermix_cap_slot_gen(&g_shell_caps, s_drv_cap);
+    if (s_docs < 0 || s_docs_ro < 0 || s_tmp < 0 || s_drv0 < 0 || s_drv_cap < 0) {
+        fermix_os_panic("K11 shell capability mint/attenuate failed");
+    }
+
+    k11_bind_shell_cap("docs", s_docs, g_docs, 1U, 1ULL, 1U | 2U | 8U, 0U);
+    k11_bind_shell_cap("docs:ro", s_docs_ro, g_docs_ro, 1U, 1ULL, 1U, 0U);
+    k11_bind_shell_cap("tmp", s_tmp, g_tmp, 1U, 2ULL, 1U | 2U, 0U);
+    k11_bind_shell_cap("drv0", s_drv0, g_drv0, 3U, 0xD000ULL, 1U | 2U, 0U);
+    k11_bind_shell_cap("drv_cap", s_drv_cap, g_drv_cap, 4U, 0xD000ULL, 32U, 1U);
+
+    /* Prepare live v1 driver state for Shell `upgrade @drv0 @drv_cap`. */
+    memset(&g_k11_drv_v1, 0, sizeof(g_k11_drv_v1));
+    memset(&g_k11_drv_v2, 0, sizeof(g_k11_drv_v2));
+    fermix_drv_v1_init(&g_k11_drv_v1);
+    for (uint64_t p = 1ULL; p <= 4ULL; p++) {
+        (void)fermix_drv_v1_handle(&g_k11_drv_v1, 0x2000ULL + p);
+    }
+
+    /* 4. Execute deterministic capability-orchestrator Shell script over COM1. */
+    uint8_t out_buf[512];
+    size_t out_len = 0U;
+
+    if (k11_shell_exec("caps", out_buf, &out_len) != 0 || out_len == 0U) {
+        fermix_os_panic("K11 shell `caps` failed");
+    }
+    if (k11_shell_exec("ls @docs", out_buf, &out_len) != 0 ||
+        !k11_bytes_eq_cstr(out_buf, out_len, "hello.txt")) {
+        fermix_os_panic("K11 shell `ls @docs` mismatch");
+    }
+    if (k11_shell_exec("ls @tmp", out_buf, &out_len) != 0 || out_len != 0U) {
+        fermix_os_panic("K11 shell `ls @tmp` expected empty");
+    }
+    if (k11_shell_exec("cat @docs/hello.txt", out_buf, &out_len) != 0 ||
+        !k11_bytes_eq_cstr(out_buf, out_len, "Hello from Fermix OS persistent capability VFS!\n")) {
+        fermix_os_panic("K11 shell `cat @docs/hello.txt` mismatch");
+    }
+    /* Attenuated :ro DirCap allows cat, MUST reject write. */
+    if (k11_shell_exec("cat @docs:ro/hello.txt", out_buf, &out_len) != 0 ||
+        !k11_bytes_eq_cstr(out_buf, out_len, "Hello from Fermix OS persistent capability VFS!\n")) {
+        fermix_os_panic("K11 shell `cat @docs:ro/hello.txt` failed");
+    }
+    if (k11_shell_exec("write @docs:ro/nope.txt x", out_buf, &out_len) != -3) {
+        fermix_os_panic("K11 shell failed to reject write on @docs:ro");
+    }
+    /* Confinement: reject `..` traversal, global `/`, and `sudo`. */
+    if (k11_shell_exec("cat @docs/../secret.txt", out_buf, &out_len) != -7) {
+        fermix_os_panic("K11 shell failed to reject DirCap `..` traversal");
+    }
+    if (k11_shell_exec("cat /etc/passwd", out_buf, &out_len) != -5) {
+        fermix_os_panic("K11 shell failed to reject global `/` path");
+    }
+    if (k11_shell_exec("sudo ls @docs", out_buf, &out_len) != -4) {
+        fermix_os_panic("K11 shell failed to reject `sudo`");
+    }
+    /* Persistent write to @tmp/out.txt via VIRTIO_BLK_T_OUT. */
+    if (k11_shell_exec("write @tmp/out.txt fermix-k11-persisted-ok", out_buf, &out_len) != 0) {
+        fermix_os_panic("K11 shell `write @tmp/out.txt` failed");
+    }
+    /* Fresh remount from VirtIO-blk disk to prove persistence across clean VFS state! */
+    k11_vfs_mount_from_disk(&g_vfs);
+    if (k11_shell_exec("ls @tmp", out_buf, &out_len) != 0 ||
+        !k11_bytes_eq_cstr(out_buf, out_len, "out.txt")) {
+        fermix_os_panic("K11 post-remount `ls @tmp` mismatch");
+    }
+    if (k11_shell_exec("cat @tmp/out.txt", out_buf, &out_len) != 0 ||
+        !k11_bytes_eq_cstr(out_buf, out_len, "fermix-k11-persisted-ok")) {
+        fermix_os_panic("K11 post-remount `cat @tmp/out.txt` mismatch");
+    }
+    /* One-shot capability driver hot-upgrade: first succeeds, second MUST be rejected (-2 REVOKED). */
+    if (k11_shell_exec("upgrade @drv0 @drv_cap", out_buf, &out_len) != 0 ||
+        g_k11_drv_v2.version != 2U || g_k11_drv_v2.rx_packets != 4ULL) {
+        fermix_os_panic("K11 shell first `upgrade @drv0 @drv_cap` failed");
+    }
+    if (k11_shell_exec("upgrade @drv0 @drv_cap", out_buf, &out_len) != -2) {
+        fermix_os_panic("K11 shell second `upgrade @drv0 @drv_cap` was not revoked");
+    }
+
+    fermix_os_serial_write(
+        "[fermix-os] K11 VFS+SHELL ok | blk_rw=1 persist=1 remount_ok=1 "
+        "cap_confinement=1 ro_attenuate=1 oneshot_upgrade=1 PASS\n"
+    );
+}
+
 void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
     serial_init();
     fermix_os_serial_write("[fermix-os] x86_64 long mode active\n");
@@ -1764,6 +2227,9 @@ void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
 
     /* M4 · K10: Per-process independent CR3/PML4 + pure-Fermix multi-process lifecycle */
     init_and_verify_k10_proc();
+
+    /* M4 · K11: Capability-only VFS + persistent VirtIO-blk FS + capability Shell */
+    init_and_verify_k11_vfs_and_shell();
 
     /* M0 baseline pure-Fermix entry point verification */
     int64_t total_frames = fermix_os_total_frames();

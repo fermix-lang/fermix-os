@@ -1,0 +1,850 @@
+module fermix_os_virtio_net;
+
+// Fermix OS (K13) — Pure-Fermix VirtIO 1.0 Modern Network Device Driver
+// (`virtio-net-pci`, 1af4:1041) + Minimal Ethernet / ARP / IPv4 / UDP Stack.
+// Zero raw(FFI), zero extern "C", zero libc, zero heap allocation.
+// Exercises Fermix bare-metal safety features:
+//   - @bitfield + @bf_get / @bf_set for VirtIO status & virtqueue descriptor flags
+//   - Typed @mmio.[u8/u16/u32] + @mmio_read / @mmio_write volatile hardware access
+//   - Bounded loop(max = N) across MMIO reset, RX/TX virtqueue polling & checksums
+//   - @no_recursion static call-graph budget across all driver & protocol entrypoints
+
+@bitfield(u8)
+pub frozen struct VirtioNetStatus {
+    @bits(0, 1) pub acknowledge: u8,
+    @bits(1, 1) pub driver: u8,
+    @bits(2, 1) pub driver_ok: u8,
+    @bits(3, 1) pub features_ok: u8,
+    @bits(7, 1) pub failed: u8,
+}
+
+@bitfield(u16)
+pub frozen struct VirtioNetDescFlags {
+    @bits(0, 1) pub next: u16,
+    @bits(1, 1) pub write: u16,
+    @bits(2, 1) pub indirect: u16,
+}
+
+// VirtIO 1.0 PCI Common Configuration register offsets (Spec §4.1.4.3).
+const REG_DEV_FEAT_SEL: usize = 0;
+const REG_DEV_FEAT: usize = 4;
+const REG_DRV_FEAT_SEL: usize = 8;
+const REG_DRV_FEAT: usize = 12;
+const REG_DEVICE_STATUS: usize = 20;
+const REG_QUEUE_SELECT: usize = 22;
+const REG_QUEUE_SIZE: usize = 24;
+const REG_QUEUE_ENABLE: usize = 28;
+const REG_QUEUE_NOTIFY_OFF: usize = 30;
+const REG_QUEUE_DESC_LO: usize = 32;
+const REG_QUEUE_DESC_HI: usize = 36;
+const REG_QUEUE_AVAIL_LO: usize = 40;
+const REG_QUEUE_AVAIL_HI: usize = 44;
+const REG_QUEUE_USED_LO: usize = 48;
+const REG_QUEUE_USED_HI: usize = 52;
+
+// VirtIO-net 1.0 constants (Spec §5.1).
+const VIRTIO_NET_F_MAC_BIT: u32 = 5;
+const VIRTIO_NET_HDR_LEN: usize = 12;
+const VQ_SIZE: u16 = 16;
+const VQ_DESC_OFF: usize = 0;
+const VQ_AVAIL_OFF: usize = 512;
+const VQ_USED_OFF: usize = 1024;
+const RX_SLOT_COUNT: usize = 4;
+const RX_SLOT_STRIDE: usize = 1024;
+
+// Ethernet / ARP / IPv4 / UDP protocol constants.
+const ETH_HDR_LEN: usize = 14;
+const ETH_TYPE_IPV4: u16 = 0x0800;
+const ETH_TYPE_ARP: u16 = 0x0806;
+const ARP_LEN: usize = 28;
+const IPV4_HDR_LEN: usize = 20;
+const UDP_HDR_LEN: usize = 8;
+const IP_PROTO_UDP: u8 = 17;
+const NET_FRAME_CAP: usize = 512;
+
+pub resilient struct NetFrameBuf {
+    pub data: [u8; 512],
+    pub len: u32,
+}
+
+pub resilient struct VirtioNetState {
+    pub common_va: usize,
+    pub notify_va: usize,
+    pub notify_off_mul: u32,
+    pub rx_notify_off: u16,
+    pub tx_notify_off: u16,
+    pub rx_vq_base: usize,
+    pub tx_vq_base: usize,
+    pub rx_dma_base: usize,
+    pub tx_dma_base: usize,
+    pub rx_avail_idx: u16,
+    pub rx_used_idx: u16,
+    pub tx_avail_idx: u16,
+    pub tx_used_idx: u16,
+    pub mac: [u8; 6],
+    pub gw_mac: [u8; 6],
+    pub local_ip: u32,
+    pub gw_ip: u32,
+    pub arp_resolved: u8,
+    pub tx_packets: u32,
+    pub rx_packets: u32,
+}
+
+@no_recursion
+fn mmio_r8(addr: usize) -> u8 using (Mem) {
+    let reg: usize = @mmio.[u8](addr, RO);
+    let val: u8 = raw(Mem) { @mmio_read.[u8](reg) };
+    return val;
+}
+
+@no_recursion
+fn mmio_w8(addr: usize, val: u8) using (Mem) {
+    let reg: usize = @mmio.[u8](addr, WO);
+    raw(Mem) { @mmio_write.[u8](reg, val); }
+}
+
+@no_recursion
+fn mmio_r16(addr: usize) -> u16 using (Mem) {
+    let reg: usize = @mmio.[u16](addr, RO);
+    let val: u16 = raw(Mem) { @mmio_read.[u16](reg) };
+    return val;
+}
+
+@no_recursion
+fn mmio_w16(addr: usize, val: u16) using (Mem) {
+    let reg: usize = @mmio.[u16](addr, WO);
+    raw(Mem) { @mmio_write.[u16](reg, val); }
+}
+
+@no_recursion
+fn mmio_r32(addr: usize) -> u32 using (Mem) {
+    let reg: usize = @mmio.[u32](addr, RO);
+    let val: u32 = raw(Mem) { @mmio_read.[u32](reg) };
+    return val;
+}
+
+@no_recursion
+fn mmio_w32(addr: usize, val: u32) using (Mem) {
+    let reg: usize = @mmio.[u32](addr, WO);
+    raw(Mem) { @mmio_write.[u32](reg, val); }
+}
+
+@no_recursion
+fn write_u64_pair(addr: usize, val: u64) using (Mem) {
+    let lo: u32 = (val & 0xFFFFFFFF) as u32;
+    let hi: u32 = (val >> 32) as u32;
+    mmio_w32(addr, lo);
+    mmio_w32(addr + 4, hi);
+}
+
+@no_recursion
+fn write_virtq_desc(desc_base: usize, idx: usize, buf_pa: u64, len: u32, flags: u16, next: u16) using (Mem) {
+    let entry: usize = desc_base + idx * 16;
+    write_u64_pair(entry, buf_pa);
+    mmio_w32(entry + 8, len);
+    mmio_w16(entry + 12, flags);
+    mmio_w16(entry + 14, next);
+}
+
+@no_recursion
+fn frame_put_be16(inout f: NetFrameBuf, off: usize, val: u16) {
+    if off + 2 <= NET_FRAME_CAP {
+        f.data[off] = ((val >> 8) & 0xFF) as u8;
+        f.data[off + 1] = (val & 0xFF) as u8;
+    }
+}
+
+@no_recursion
+fn frame_put_be32(inout f: NetFrameBuf, off: usize, val: u32) {
+    if off + 4 <= NET_FRAME_CAP {
+        f.data[off] = ((val >> 24) & 0xFF) as u8;
+        f.data[off + 1] = ((val >> 16) & 0xFF) as u8;
+        f.data[off + 2] = ((val >> 8) & 0xFF) as u8;
+        f.data[off + 3] = (val & 0xFF) as u8;
+    }
+}
+
+@no_recursion
+fn frame_be16(inout f: NetFrameBuf, off: usize) -> u16 {
+    if off + 2 > (f.len as usize) || off + 2 > NET_FRAME_CAP {
+        return 0;
+    }
+    let hi: u16 = (f.data[off] as u16) << 8;
+    let lo: u16 = f.data[off + 1] as u16;
+    return hi | lo;
+}
+
+@no_recursion
+fn frame_be32(inout f: NetFrameBuf, off: usize) -> u32 {
+    if off + 4 > (f.len as usize) || off + 4 > NET_FRAME_CAP {
+        return 0;
+    }
+    let b0: u32 = (f.data[off] as u32) << 24;
+    let b1: u32 = (f.data[off + 1] as u32) << 16;
+    let b2: u32 = (f.data[off + 2] as u32) << 8;
+    let b3: u32 = f.data[off + 3] as u32;
+    return b0 | b1 | b2 | b3;
+}
+
+@no_recursion
+fn ones_comp_fold(sum_in: u32) -> u16 {
+    var sum: u32 = sum_in;
+    loop(max = 8) {
+        if (sum >> 16) == 0 {
+            break;
+        }
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    return ((sum ^ 0xFFFF) & 0xFFFF) as u16;
+}
+
+@no_recursion
+fn ipv4_header_checksum(inout f: NetFrameBuf, off: usize, len: usize) -> u16 {
+    var sum: u32 = 0;
+    var i: usize = 0;
+    loop(max = 512) {
+        if i + 1 >= len {
+            break;
+        }
+        if off + i + 1 >= NET_FRAME_CAP {
+            break;
+        }
+        let w: u32 = ((f.data[off + i] as u32) << 8) | (f.data[off + i + 1] as u32);
+        sum = sum + w;
+        i = i + 2;
+    }
+    if i < len && off + i < NET_FRAME_CAP {
+        sum = sum + ((f.data[off + i] as u32) << 8);
+    }
+    return ones_comp_fold(sum);
+}
+
+@no_recursion
+fn udp_packet_checksum(src_ip: u32, dst_ip: u32, inout f: NetFrameBuf, udp_off: usize, udp_len: usize) -> u16 {
+    var sum: u32 = 0;
+    sum = sum + ((src_ip >> 16) & 0xFFFF);
+    sum = sum + (src_ip & 0xFFFF);
+    sum = sum + ((dst_ip >> 16) & 0xFFFF);
+    sum = sum + (dst_ip & 0xFFFF);
+    sum = sum + (IP_PROTO_UDP as u32);
+    sum = sum + (udp_len as u32);
+
+    var i: usize = 0;
+    loop(max = 512) {
+        if i + 1 >= udp_len {
+            break;
+        }
+        if udp_off + i + 1 >= NET_FRAME_CAP {
+            break;
+        }
+        let w: u32 = ((f.data[udp_off + i] as u32) << 8) | (f.data[udp_off + i + 1] as u32);
+        sum = sum + w;
+        i = i + 2;
+    }
+    if i < udp_len && udp_off + i < NET_FRAME_CAP {
+        sum = sum + ((f.data[udp_off + i] as u32) << 8);
+    }
+    let res: u16 = ones_comp_fold(sum);
+    if res == 0 {
+        return 0xFFFF;
+    }
+    return res;
+}
+
+@no_recursion
+fn udp_verify_checksum(src_ip: u32, dst_ip: u32, inout f: NetFrameBuf, udp_off: usize, udp_len: usize) -> u16 {
+    var sum: u32 = 0;
+    sum = sum + ((src_ip >> 16) & 0xFFFF);
+    sum = sum + (src_ip & 0xFFFF);
+    sum = sum + ((dst_ip >> 16) & 0xFFFF);
+    sum = sum + (dst_ip & 0xFFFF);
+    sum = sum + (IP_PROTO_UDP as u32);
+    sum = sum + (udp_len as u32);
+
+    var i: usize = 0;
+    loop(max = 512) {
+        if i + 1 >= udp_len {
+            break;
+        }
+        if udp_off + i + 1 >= NET_FRAME_CAP {
+            break;
+        }
+        let w: u32 = ((f.data[udp_off + i] as u32) << 8) | (f.data[udp_off + i + 1] as u32);
+        sum = sum + w;
+        i = i + 2;
+    }
+    if i < udp_len && udp_off + i < NET_FRAME_CAP {
+        sum = sum + ((f.data[udp_off + i] as u32) << 8);
+    }
+    return ones_comp_fold(sum);
+}
+
+// =========================================================================
+// 1. VirtIO 1.0 Modern Network Device Driver (PCI 1af4:1041)
+// =========================================================================
+
+@no_recursion
+export "C" fn fermix_virtio_net_init(
+    inout st: VirtioNetState,
+    common_va: usize,
+    notify_va: usize,
+    notify_off_mul: u32,
+    device_va: usize,
+    rx_vq_base: usize,
+    tx_vq_base: usize,
+    rx_dma_base: usize,
+    tx_dma_base: usize,
+    local_ip: u32,
+    gw_ip: u32,
+) -> i64 using (Mem) {
+    if common_va == 0 || notify_va == 0 || device_va == 0 {
+        return -1;
+    }
+    if rx_vq_base == 0 || tx_vq_base == 0 || rx_dma_base == 0 || tx_dma_base == 0 {
+        return -2;
+    }
+
+    // 1. Reset device (status = 0) and poll until reset completes.
+    mmio_w8(common_va + REG_DEVICE_STATUS, 0);
+    var reset_ok: i64 = 0;
+    loop(max = 1024) {
+        if mmio_r8(common_va + REG_DEVICE_STATUS) == 0 {
+            reset_ok = 1;
+            break;
+        }
+    }
+    if reset_ok == 0 {
+        return -3;
+    }
+
+    // 2. Set ACKNOWLEDGE | DRIVER via @bf_set.
+    var dstat: u8 = 0;
+    dstat = @bf_set.[u8](dstat, 0, 1, 1); // ACKNOWLEDGE
+    mmio_w8(common_va + REG_DEVICE_STATUS, dstat);
+    dstat = @bf_set.[u8](dstat, 1, 1, 1); // DRIVER
+    mmio_w8(common_va + REG_DEVICE_STATUS, dstat);
+
+    // 3. Negotiate VIRTIO_F_VERSION_1 (bit 32) and VIRTIO_NET_F_MAC (bit 5).
+    //    Deliberately leave CSUM/MRG_RXBUF disabled so virtio_net_hdr_v1 == 12 bytes.
+    mmio_w32(common_va + REG_DEV_FEAT_SEL, 0);
+    let dev_feat_lo: u32 = mmio_r32(common_va + REG_DEV_FEAT);
+    mmio_w32(common_va + REG_DEV_FEAT_SEL, 1);
+    let dev_feat_hi: u32 = mmio_r32(common_va + REG_DEV_FEAT);
+    if @bf_get.[u32](dev_feat_hi, 0, 1) != 1 {
+        return -4;
+    }
+    var drv_feat_lo: u32 = 0;
+    if @bf_get.[u32](dev_feat_lo, 5, 1) == 1 {
+        drv_feat_lo = @bf_set.[u32](drv_feat_lo, 5, 1, 1);
+    }
+    mmio_w32(common_va + REG_DRV_FEAT_SEL, 0);
+    mmio_w32(common_va + REG_DRV_FEAT, drv_feat_lo);
+    mmio_w32(common_va + REG_DRV_FEAT_SEL, 1);
+    mmio_w32(common_va + REG_DRV_FEAT, 1);
+
+    // 4. Set FEATURES_OK and verify acceptance.
+    dstat = @bf_set.[u8](dstat, 3, 1, 1);
+    mmio_w8(common_va + REG_DEVICE_STATUS, dstat);
+    let st_check: u8 = mmio_r8(common_va + REG_DEVICE_STATUS);
+    if @bf_get.[u8](st_check, 3, 1) != 1 {
+        return -5;
+    }
+
+    // 5. Read 6-byte hardware MAC address from device-specific MMIO config.
+    var mi: usize = 0;
+    loop(max = 6) {
+        if mi >= 6 {
+            break;
+        }
+        st.mac[mi] = mmio_r8(device_va + mi);
+        st.gw_mac[mi] = 0;
+        mi = mi + 1;
+    }
+
+    // 6. Configure Queue 0 (RX receiveq1).
+    mmio_w16(common_va + REG_QUEUE_SELECT, 0);
+    let rx_max: u16 = mmio_r16(common_va + REG_QUEUE_SIZE);
+    if rx_max < VQ_SIZE {
+        return -6;
+    }
+    mmio_w16(common_va + REG_QUEUE_SIZE, VQ_SIZE);
+    let rx_notify_off: u16 = mmio_r16(common_va + REG_QUEUE_NOTIFY_OFF);
+    let rx_desc: usize = rx_vq_base + VQ_DESC_OFF;
+    let rx_avail: usize = rx_vq_base + VQ_AVAIL_OFF;
+    let rx_used: usize = rx_vq_base + VQ_USED_OFF;
+    mmio_w16(rx_avail, 0);
+    mmio_w16(rx_avail + 2, 0);
+    mmio_w16(rx_used, 0);
+    mmio_w16(rx_used + 2, 0);
+    write_u64_pair(common_va + REG_QUEUE_DESC_LO, rx_desc as u64);
+    write_u64_pair(common_va + REG_QUEUE_AVAIL_LO, rx_avail as u64);
+    write_u64_pair(common_va + REG_QUEUE_USED_LO, rx_used as u64);
+    mmio_w16(common_va + REG_QUEUE_ENABLE, 1);
+
+    // 7. Configure Queue 1 (TX transmitq1).
+    mmio_w16(common_va + REG_QUEUE_SELECT, 1);
+    let tx_max: u16 = mmio_r16(common_va + REG_QUEUE_SIZE);
+    if tx_max < VQ_SIZE {
+        return -7;
+    }
+    mmio_w16(common_va + REG_QUEUE_SIZE, VQ_SIZE);
+    let tx_notify_off: u16 = mmio_r16(common_va + REG_QUEUE_NOTIFY_OFF);
+    let tx_desc: usize = tx_vq_base + VQ_DESC_OFF;
+    let tx_avail: usize = tx_vq_base + VQ_AVAIL_OFF;
+    let tx_used: usize = tx_vq_base + VQ_USED_OFF;
+    mmio_w16(tx_avail, 0);
+    mmio_w16(tx_avail + 2, 0);
+    mmio_w16(tx_used, 0);
+    mmio_w16(tx_used + 2, 0);
+    write_u64_pair(common_va + REG_QUEUE_DESC_LO, tx_desc as u64);
+    write_u64_pair(common_va + REG_QUEUE_AVAIL_LO, tx_avail as u64);
+    write_u64_pair(common_va + REG_QUEUE_USED_LO, tx_used as u64);
+    mmio_w16(common_va + REG_QUEUE_ENABLE, 1);
+
+    // 8. Transition device to DRIVER_OK.
+    dstat = @bf_set.[u8](st_check, 2, 1, 1);
+    mmio_w8(common_va + REG_DEVICE_STATUS, dstat);
+
+    // 9. Pre-post 4 RX descriptors (device-writable) into Queue 0 and ring doorbell.
+    let fl_write: u16 = @bf_set.[u16](0, 1, 1, 1);
+    var ri: usize = 0;
+    loop(max = 4) {
+        if ri >= RX_SLOT_COUNT {
+            break;
+        }
+        let buf_pa: u64 = (rx_dma_base + ri * RX_SLOT_STRIDE) as u64;
+        write_virtq_desc(rx_desc, ri, buf_pa, RX_SLOT_STRIDE as u32, fl_write, 0);
+        mmio_w16(rx_avail + 4 + ri * 2, ri as u16);
+        ri = ri + 1;
+    }
+    mmio_w16(rx_avail + 2, RX_SLOT_COUNT as u16);
+    let rx_doorbell: usize = notify_va + (rx_notify_off as usize) * (notify_off_mul as usize);
+    mmio_w16(rx_doorbell, 0);
+
+    st.common_va = common_va;
+    st.notify_va = notify_va;
+    st.notify_off_mul = notify_off_mul;
+    st.rx_notify_off = rx_notify_off;
+    st.tx_notify_off = tx_notify_off;
+    st.rx_vq_base = rx_vq_base;
+    st.tx_vq_base = tx_vq_base;
+    st.rx_dma_base = rx_dma_base;
+    st.tx_dma_base = tx_dma_base;
+    st.rx_avail_idx = RX_SLOT_COUNT as u16;
+    st.rx_used_idx = 0;
+    st.tx_avail_idx = 0;
+    st.tx_used_idx = 0;
+    st.local_ip = local_ip;
+    st.gw_ip = gw_ip;
+    st.arp_resolved = 0;
+    st.tx_packets = 0;
+    st.rx_packets = 0;
+    return 0;
+}
+
+@no_recursion
+export "C" fn fermix_virtio_net_tx(inout st: VirtioNetState, inout frame: NetFrameBuf) -> i64 using (Mem) {
+    let flen: usize = frame.len as usize;
+    if st.common_va == 0 || flen == 0 || flen > NET_FRAME_CAP {
+        return -1;
+    }
+    // Zero 12-byte virtio_net_hdr_v1 at start of TX DMA buffer.
+    var hi: usize = 0;
+    loop(max = 12) {
+        if hi >= VIRTIO_NET_HDR_LEN {
+            break;
+        }
+        mmio_w8(st.tx_dma_base + hi, 0);
+        hi = hi + 1;
+    }
+    // Copy Ethernet frame immediately after the 12-byte VirtIO header.
+    var bi: usize = 0;
+    loop(max = 512) {
+        if bi >= flen {
+            break;
+        }
+        mmio_w8(st.tx_dma_base + VIRTIO_NET_HDR_LEN + bi, frame.data[bi]);
+        bi = bi + 1;
+    }
+
+    let desc_idx: usize = (st.tx_avail_idx as usize) & 15;
+    let tx_desc: usize = st.tx_vq_base + VQ_DESC_OFF;
+    let tx_avail: usize = st.tx_vq_base + VQ_AVAIL_OFF;
+    let tx_used: usize = st.tx_vq_base + VQ_USED_OFF;
+
+    let total_len: u32 = (VIRTIO_NET_HDR_LEN + flen) as u32;
+    write_virtq_desc(tx_desc, desc_idx, st.tx_dma_base as u64, total_len, 0, 0);
+    mmio_w16(tx_avail + 4 + desc_idx * 2, desc_idx as u16);
+
+    let next_idx: u16 = st.tx_avail_idx + 1;
+    mmio_w16(tx_avail + 2, next_idx);
+
+    let tx_doorbell: usize = st.notify_va + (st.tx_notify_off as usize) * (st.notify_off_mul as usize);
+    mmio_w16(tx_doorbell, 1);
+
+    var done: i64 = 0;
+    loop(max = 2000000) {
+        let cur_used: u16 = mmio_r16(tx_used + 2);
+        if cur_used != st.tx_used_idx {
+            st.tx_used_idx = cur_used;
+            done = 1;
+            break;
+        }
+    }
+    if done == 0 {
+        return -2;
+    }
+    st.tx_avail_idx = next_idx;
+    st.tx_packets = st.tx_packets + 1;
+    return 0;
+}
+
+@no_recursion
+export "C" fn fermix_virtio_net_rx_poll(inout st: VirtioNetState, inout out_frame: NetFrameBuf) -> i64 using (Mem) {
+    if st.common_va == 0 {
+        return -1;
+    }
+    let rx_avail: usize = st.rx_vq_base + VQ_AVAIL_OFF;
+    let rx_used: usize = st.rx_vq_base + VQ_USED_OFF;
+
+    var got: i64 = 0;
+    loop(max = 5000000) {
+        let cur_used: u16 = mmio_r16(rx_used + 2);
+        if cur_used != st.rx_used_idx {
+            got = 1;
+            break;
+        }
+    }
+    if got == 0 {
+        return 0;
+    }
+
+    let used_slot: usize = (st.rx_used_idx as usize) & 15;
+    let elem_addr: usize = rx_used + 4 + used_slot * 8;
+    let desc_id: u32 = mmio_r32(elem_addr);
+    let total_len: u32 = mmio_r32(elem_addr + 4);
+    st.rx_used_idx = st.rx_used_idx + 1;
+
+    var eth_len: usize = 0;
+    if (total_len as usize) > VIRTIO_NET_HDR_LEN {
+        eth_len = (total_len as usize) - VIRTIO_NET_HDR_LEN;
+        if eth_len > NET_FRAME_CAP {
+            eth_len = NET_FRAME_CAP;
+        }
+    }
+
+    if (desc_id as usize) < RX_SLOT_COUNT {
+        let src_base: usize = st.rx_dma_base + (desc_id as usize) * RX_SLOT_STRIDE + VIRTIO_NET_HDR_LEN;
+        var bi: usize = 0;
+        loop(max = 512) {
+            if bi >= eth_len {
+                break;
+            }
+            out_frame.data[bi] = mmio_r8(src_base + bi);
+            bi = bi + 1;
+        }
+        // Re-post consumed descriptor to RX avail ring.
+        let avail_slot: usize = (st.rx_avail_idx as usize) & 15;
+        mmio_w16(rx_avail + 4 + avail_slot * 2, desc_id as u16);
+        st.rx_avail_idx = st.rx_avail_idx + 1;
+        mmio_w16(rx_avail + 2, st.rx_avail_idx);
+        let rx_doorbell: usize = st.notify_va + (st.rx_notify_off as usize) * (st.notify_off_mul as usize);
+        mmio_w16(rx_doorbell, 0);
+    }
+
+    out_frame.len = eth_len as u32;
+    st.rx_packets = st.rx_packets + 1;
+    return eth_len as i64;
+}
+
+// =========================================================================
+// 2. Minimal Ethernet / ARP / IPv4 / UDP Protocol Stack
+// =========================================================================
+
+@no_recursion
+export "C" fn fermix_net_build_arp_request(inout st: VirtioNetState, inout frame: NetFrameBuf, target_ip: u32) -> i64 {
+    // Ethernet header (14 bytes): broadcast dst, local src, EtherType 0x0806
+    var i: usize = 0;
+    loop(max = 6) {
+        if i >= 6 {
+            break;
+        }
+        frame.data[i] = 0xFF;
+        frame.data[6 + i] = st.mac[i];
+        i = i + 1;
+    }
+    frame_put_be16(inout frame, 12, ETH_TYPE_ARP);
+
+    // ARP payload (28 bytes): Ethernet(1) / IPv4(0x0800) / 6 / 4 / Request(1)
+    frame_put_be16(inout frame, 14, 1);
+    frame_put_be16(inout frame, 16, ETH_TYPE_IPV4);
+    frame.data[18] = 6;
+    frame.data[19] = 4;
+    frame_put_be16(inout frame, 20, 1);
+
+    var j: usize = 0;
+    loop(max = 6) {
+        if j >= 6 {
+            break;
+        }
+        frame.data[22 + j] = st.mac[j];
+        frame.data[32 + j] = 0;
+        j = j + 1;
+    }
+    frame_put_be32(inout frame, 28, st.local_ip);
+    frame_put_be32(inout frame, 38, target_ip);
+
+    // Pad to 60 bytes (minimum Ethernet payload without FCS)
+    var k: usize = ETH_HDR_LEN + ARP_LEN;
+    loop(max = 32) {
+        if k >= 60 {
+            break;
+        }
+        frame.data[k] = 0;
+        k = k + 1;
+    }
+    frame.len = 60;
+    return 60;
+}
+
+@no_recursion
+export "C" fn fermix_net_handle_arp_reply(inout st: VirtioNetState, inout frame: NetFrameBuf) -> i64 {
+    if (frame.len as usize) < ETH_HDR_LEN + ARP_LEN {
+        return -1;
+    }
+    if frame_be16(inout frame, 12) != ETH_TYPE_ARP {
+        return -2;
+    }
+    let htype: u16 = frame_be16(inout frame, 14);
+    let ptype: u16 = frame_be16(inout frame, 16);
+    let oper: u16 = frame_be16(inout frame, 20);
+    if htype != 1 || ptype != ETH_TYPE_IPV4 || oper != 2 {
+        return -3;
+    }
+    let spa: u32 = frame_be32(inout frame, 28);
+    if spa != st.gw_ip {
+        return -4;
+    }
+    var i: usize = 0;
+    loop(max = 6) {
+        if i >= 6 {
+            break;
+        }
+        st.gw_mac[i] = frame.data[22 + i];
+        i = i + 1;
+    }
+    st.arp_resolved = 1;
+    return 0;
+}
+
+@no_recursion
+export "C" fn fermix_net_build_udp_dns_query(
+    inout st: VirtioNetState,
+    inout frame: NetFrameBuf,
+    txid: u16,
+    src_port: u16,
+    dst_port: u16,
+) -> i64 {
+    // DNS query for "fermix.os" (QTYPE=A(1), QCLASS=IN(1)) = 12 hdr + 11 qname + 4 qtail = 27 bytes
+    let dns_len: usize = 27;
+    let udp_len: usize = UDP_HDR_LEN + dns_len;
+    let ip_total_len: usize = IPV4_HDR_LEN + udp_len;
+    let frame_len: usize = ETH_HDR_LEN + ip_total_len;
+
+    // 1. Ethernet header (14 bytes)
+    var i: usize = 0;
+    loop(max = 6) {
+        if i >= 6 {
+            break;
+        }
+        frame.data[i] = st.gw_mac[i];
+        frame.data[6 + i] = st.mac[i];
+        i = i + 1;
+    }
+    frame_put_be16(inout frame, 12, ETH_TYPE_IPV4);
+
+    // 2. IPv4 header (20 bytes @ offset 14)
+    let ip_off: usize = ETH_HDR_LEN;
+    frame.data[ip_off + 0] = 0x45; // Version 4, IHL 5
+    frame.data[ip_off + 1] = 0x00; // DSCP/ECN
+    frame_put_be16(inout frame, ip_off + 2, ip_total_len as u16);
+    frame_put_be16(inout frame, ip_off + 4, txid);
+    frame_put_be16(inout frame, ip_off + 6, 0x4000); // DF
+    frame.data[ip_off + 8] = 64;   // TTL
+    frame.data[ip_off + 9] = IP_PROTO_UDP;
+    frame_put_be16(inout frame, ip_off + 10, 0); // checksum placeholder
+    frame_put_be32(inout frame, ip_off + 12, st.local_ip);
+    frame_put_be32(inout frame, ip_off + 16, st.gw_ip);
+    let ip_csum: u16 = ipv4_header_checksum(inout frame, ip_off, IPV4_HDR_LEN);
+    frame_put_be16(inout frame, ip_off + 10, ip_csum);
+
+    // 3. UDP header (8 bytes @ offset 34)
+    let udp_off: usize = ip_off + IPV4_HDR_LEN;
+    frame_put_be16(inout frame, udp_off + 0, src_port);
+    frame_put_be16(inout frame, udp_off + 2, dst_port);
+    frame_put_be16(inout frame, udp_off + 4, udp_len as u16);
+    frame_put_be16(inout frame, udp_off + 6, 0); // checksum placeholder
+
+    // 4. RFC 1035 DNS Query payload (27 bytes @ offset 42): "fermix.os" IN A
+    let dns_off: usize = udp_off + UDP_HDR_LEN;
+    frame_put_be16(inout frame, dns_off + 0, txid);
+    frame_put_be16(inout frame, dns_off + 2, 0x0100); // RD=1 standard query
+    frame_put_be16(inout frame, dns_off + 4, 1);      // QDCOUNT=1
+    frame_put_be16(inout frame, dns_off + 6, 0);      // ANCOUNT=0
+    frame_put_be16(inout frame, dns_off + 8, 0);      // NSCOUNT=0
+    frame_put_be16(inout frame, dns_off + 10, 0);     // ARCOUNT=0
+    // QNAME: \x06fermix\x02os\x00
+    frame.data[dns_off + 12] = 6;
+    frame.data[dns_off + 13] = 102; // 'f'
+    frame.data[dns_off + 14] = 101; // 'e'
+    frame.data[dns_off + 15] = 114; // 'r'
+    frame.data[dns_off + 16] = 109; // 'm'
+    frame.data[dns_off + 17] = 105; // 'i'
+    frame.data[dns_off + 18] = 120; // 'x'
+    frame.data[dns_off + 19] = 2;
+    frame.data[dns_off + 20] = 111; // 'o'
+    frame.data[dns_off + 21] = 115; // 's'
+    frame.data[dns_off + 22] = 0;
+    frame_put_be16(inout frame, dns_off + 23, 1); // QTYPE = A
+    frame_put_be16(inout frame, dns_off + 25, 1); // QCLASS = IN
+
+    // Compute real RFC 768 UDP checksum over pseudo-header + UDP header + DNS payload.
+    let udp_csum: u16 = udp_packet_checksum(st.local_ip, st.gw_ip, inout frame, udp_off, udp_len);
+    frame_put_be16(inout frame, udp_off + 6, udp_csum);
+
+    frame.len = frame_len as u32;
+    return frame_len as i64;
+}
+
+@no_recursion
+export "C" fn fermix_net_extract_udp_payload(
+    inout frame: NetFrameBuf,
+    expected_dst_port: u16,
+    inout out_payload_off: u32,
+    inout out_payload_len: u32,
+) -> i64 {
+    let flen: usize = frame.len as usize;
+    if flen < ETH_HDR_LEN + IPV4_HDR_LEN + UDP_HDR_LEN || flen > NET_FRAME_CAP {
+        return -1;
+    }
+    if frame_be16(inout frame, 12) != ETH_TYPE_IPV4 {
+        return -2;
+    }
+    let ver_ihl: u8 = frame.data[ETH_HDR_LEN];
+    let version: u8 = @bf_get.[u8](ver_ihl, 4, 4);
+    let ihl_words: u8 = @bf_get.[u8](ver_ihl, 0, 4);
+    if version != 4 || ihl_words < 5 {
+        return -3;
+    }
+    let ip_hdr_len: usize = (ihl_words as usize) * 4;
+    if ETH_HDR_LEN + ip_hdr_len + UDP_HDR_LEN > flen {
+        return -4;
+    }
+    // Verify RFC 791 IPv4 header checksum == 0.
+    if ipv4_header_checksum(inout frame, ETH_HDR_LEN, ip_hdr_len) != 0 {
+        return -5;
+    }
+    if frame.data[ETH_HDR_LEN + 9] != IP_PROTO_UDP {
+        return -6;
+    }
+    let ip_total_len: usize = frame_be16(inout frame, ETH_HDR_LEN + 2) as usize;
+    if ip_total_len < ip_hdr_len + UDP_HDR_LEN || ETH_HDR_LEN + ip_total_len > flen {
+        return -7;
+    }
+    let src_ip: u32 = frame_be32(inout frame, ETH_HDR_LEN + 12);
+    let dst_ip: u32 = frame_be32(inout frame, ETH_HDR_LEN + 16);
+
+    let udp_off: usize = ETH_HDR_LEN + ip_hdr_len;
+    let dst_port: u16 = frame_be16(inout frame, udp_off + 2);
+    let udp_len: usize = frame_be16(inout frame, udp_off + 4) as usize;
+    let udp_csum_hdr: u16 = frame_be16(inout frame, udp_off + 6);
+    if dst_port != expected_dst_port {
+        return -8;
+    }
+    if udp_len < UDP_HDR_LEN || udp_off + udp_len > ETH_HDR_LEN + ip_total_len {
+        return -9;
+    }
+    // Verify RFC 768 UDP checksum when present.
+    if udp_csum_hdr != 0 {
+        if udp_verify_checksum(src_ip, dst_ip, inout frame, udp_off, udp_len) != 0 {
+            return -10;
+        }
+    }
+    out_payload_off = (udp_off + UDP_HDR_LEN) as u32;
+    out_payload_len = (udp_len - UDP_HDR_LEN) as u32;
+    return 0;
+}
+
+@no_recursion
+export "C" fn fermix_virtio_net_self_test() -> i64 {
+    var st: VirtioNetState = @zeroed();
+    st.mac[0] = 0x52;
+    st.mac[1] = 0x54;
+    st.mac[2] = 0x00;
+    st.mac[3] = 0x12;
+    st.mac[4] = 0x34;
+    st.mac[5] = 0x56;
+    st.gw_mac[0] = 0x52;
+    st.gw_mac[1] = 0x54;
+    st.gw_mac[2] = 0x00;
+    st.gw_mac[3] = 0xAA;
+    st.gw_mac[4] = 0xBB;
+    st.gw_mac[5] = 0xCC;
+    st.local_ip = 0x0A00020F; // 10.0.2.15
+    st.gw_ip = 0x0A000202;    // 10.0.2.2
+
+    // 1. Verify VirtIO status bitfield operations.
+    var dstat: u8 = 0;
+    dstat = @bf_set.[u8](dstat, 0, 1, 1);
+    dstat = @bf_set.[u8](dstat, 1, 1, 1);
+    dstat = @bf_set.[u8](dstat, 3, 1, 1);
+    dstat = @bf_set.[u8](dstat, 2, 1, 1);
+    if dstat != 15 {
+        return -1;
+    }
+
+    // 2. Verify ARP request build + synthetic ARP reply parse.
+    var arp_f: NetFrameBuf = @zeroed();
+    let target_gw: u32 = st.gw_ip;
+    let arp_len: i64 = fermix_net_build_arp_request(inout st, inout arp_f, target_gw);
+    if arp_len != 60 {
+        return -2;
+    }
+    // Mutate into ARP Reply from gw_ip with gw_mac 52:54:00:de:ad:be
+    frame_put_be16(inout arp_f, 20, 2);
+    arp_f.data[22] = 0x52;
+    arp_f.data[23] = 0x54;
+    arp_f.data[24] = 0x00;
+    arp_f.data[25] = 0xDE;
+    arp_f.data[26] = 0xAD;
+    arp_f.data[27] = 0xBE;
+    frame_put_be32(inout arp_f, 28, st.gw_ip);
+    if fermix_net_handle_arp_reply(inout st, inout arp_f) != 0 {
+        return -3;
+    }
+    if st.arp_resolved != 1 || st.gw_mac[3] != 0xDE || st.gw_mac[5] != 0xBE {
+        return -4;
+    }
+
+    // 3. Verify UDP/IPv4/DNS query frame build + RFC 791/768 checksum verification.
+    var udp_f: NetFrameBuf = @zeroed();
+    let flen: i64 = fermix_net_build_udp_dns_query(inout st, inout udp_f, 0x464D, 53000, 53);
+    if flen != 69 {
+        return -5;
+    }
+    var pay_off: u32 = 0;
+    var pay_len: u32 = 0;
+    if fermix_net_extract_udp_payload(inout udp_f, 53, inout pay_off, inout pay_len) != 0 {
+        return -6;
+    }
+    if pay_off != 42 || pay_len != 27 {
+        return -7;
+    }
+
+    // 4. Verify corrupted checksum is rejected (-10 for UDP checksum mismatch).
+    udp_f.data[42] = udp_f.data[42] ^ 0xFF;
+    if fermix_net_extract_udp_payload(inout udp_f, 53, inout pay_off, inout pay_len) != -10 {
+        return -8;
+    }
+    return 0;
+}

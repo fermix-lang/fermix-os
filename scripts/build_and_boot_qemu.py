@@ -26,6 +26,7 @@ KERNEL_MODULES: tuple[str, ...] = (
     "domain_drv",
     "proc",
     "vfs",
+    "fmxpkg",
     "shell",
     "smp",
     "net_dns",
@@ -63,6 +64,7 @@ EXPECTED_SERIAL_LINES: tuple[str, ...] = (
     "arp=1 udp_csum=1 dns_a=0xa00022a tx=2 rx=2 PASS",
     "[fermix-os] M2 ok | K5=SCHED K6=SPSC+VIRTIO K7=FREESTANDING PASS",
     "[fermix-os] M3 ok | K8=RING3+SYSCALL+ELF64 K9=FMX1_HOT_UPGRADE CAP=PURE_CAP+DOMAINS PASS",
+    "[fermix-os] P1 FMXPKG ok | self_test=1 PASS",
     "[fermix-os] M4 ok | K10=PROC K11=VFS+SHELL K12=SMP K13=VIRTIO-NET+DNS PASS",
     "[fermix-os] boot ok | fermix_kmain=0x464d5830 | frames=256 PASS",
 )

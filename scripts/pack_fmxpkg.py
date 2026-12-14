@@ -1,0 +1,450 @@
+#!/usr/bin/env python3
+"""Deterministic arch-independent FMXPKG v1 asset container packer and verifier.
+
+Binary Layout (Little-Endian, 8-byte aligned for zero-copy x86_64 / aarch64 / riscv64):
+  Header (32 bytes, offset 0..32):
+    [0..8]   magic       : b"FMXPKG1\\x00"
+    [8..10]  version     : u16 = 1
+    [10..12] flags       : u16 = 0
+    [12..16] entry_count : u32 (0..=256)
+    [16..20] toc_offset  : u32 (= 32)
+    [20..24] data_offset : u32 (= 32 + entry_count * 64)
+    [24..28] total_size  : u32 (8-byte aligned, >= data_offset)
+    [28..32] crc32       : u32 (IEEE 802.3 CRC-32 over header[0:28] + pkg[32:total_size])
+
+  TOC Entry (64 bytes each, strictly pre-sorted lexicographically by path):
+    [0..4]   data_offset : u32 (8-byte aligned, >= header.data_offset)
+    [4..8]   data_size   : u32 (unpadded byte length; payload zero-padded to 8-byte boundary)
+    [8..12]  entry_crc32 : u32 (IEEE 802.3 CRC-32 over payload bytes)
+    [12..14] entry_flags : u16 (= 0)
+    [14..16] path_len    : u16 (1..=48)
+    [16..64] path        : 48-byte zero-padded POSIX relative path
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import struct
+import sys
+import zlib
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+
+FMXPKG_MAGIC = b"FMXPKG1\x00"
+FMXPKG_VERSION = 1
+FMXPKG_HEADER_SIZE = 32
+FMXPKG_TOC_ENTRY_SIZE = 64
+FMXPKG_PATH_MAX = 48
+FMXPKG_MAX_ENTRIES = 256
+FMXPKG_ALIGN = 8
+
+_HEADER_STRUCT = struct.Struct("<8sHHIIIII")
+_TOC_ENTRY_STRUCT = struct.Struct("<IIIHH48s")
+
+# Extracted portable font binary headers (little-endian, 8-byte aligned):
+# - 16x16 1-bit CJK bitmap table (from font_zh16.h):
+#     Header (16 bytes): magic=b"FMXZH16\x00" + glyph_count:u32 + glyph_stride:u32 (=36)
+#     Records (36 bytes each, sorted by codepoint): codepoint:u32 + rows:16*u16
+FMXFONT_ZH16_MAGIC = b"FMXZH16\x00"
+# - Generic C byte-array / AA font blob (from aa_font.h or encoding tables):
+#     Header (16 bytes): magic=b"FMXAAFT\x00" + glyph_count:u32 + byte_len:u32
+FMXFONT_AA_MAGIC = b"FMXAAFT\x00"
+
+_ZH16_ROW_RE = re.compile(
+    r"\{\s*0x([0-9A-Fa-f]+)[Uu]?\s*,\s*\{([^}]+)\}\s*\}",
+)
+_HEX_OR_DEC_RE = re.compile(r"0x[0-9A-Fa-f]+|\d+")
+_UINT8_ARRAY_RE = re.compile(
+    r"(?:static\s+)?const\s+uint8_t\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[[^\]]*\]\s*=\s*\{([^;]+)\}\s*;",
+    re.DOTALL,
+)
+_AA_GLYPH_META_RE = re.compile(
+    r"\{\s*0x([0-9A-Fa-f]+)[Uu]?\s*,"
+    r"\s*(-?\d+)[Uu]?\s*,\s*(-?\d+)[Uu]?\s*,\s*(-?\d+)[Uu]?\s*,"
+    r"\s*(-?\d+)[Uu]?\s*,\s*(-?\d+)[Uu]?\s*\}",
+)
+
+
+@dataclass(frozen=True)
+class FmxPkgEntryInfo:
+    index: int
+    path: str
+    data_offset: int
+    data_size: int
+    entry_crc32: int
+    entry_flags: int
+
+
+def align_up(value: int, alignment: int = FMXPKG_ALIGN) -> int:
+    rem = value % alignment
+    return value if rem == 0 else value + (alignment - rem)
+
+
+def ieee_crc32(data: bytes | bytearray | memoryview) -> int:
+    return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def normalize_asset_path(raw_path: str) -> bytes:
+    """Validate and normalize a confined POSIX relative asset path."""
+    if "\\" in raw_path:
+        raise ValueError(f"Asset path must use POSIX '/' separators, got {raw_path!r}")
+    if not raw_path or raw_path.startswith("/") or raw_path.endswith("/"):
+        raise ValueError(
+            f"Asset path must be non-empty relative path without leading/trailing '/': {raw_path!r}"
+        )
+    segments = raw_path.split("/")
+    for seg in segments:
+        if seg in ("", ".", ".."):
+            raise ValueError(
+                f"Asset path contains forbidden traversal or empty segment: {raw_path!r}"
+            )
+    encoded = raw_path.encode("utf-8")
+    if len(encoded) > FMXPKG_PATH_MAX:
+        raise ValueError(
+            f"Asset path exceeds {FMXPKG_PATH_MAX} bytes ({len(encoded)}): {raw_path!r}"
+        )
+    for b in encoded:
+        if b < 32:
+            raise ValueError(f"Asset path contains control byte {b:#x}: {raw_path!r}")
+    return encoded
+
+
+def extract_c_font_header(header_path: Path) -> bytes:
+    """Extract portable little-endian binary asset data from a C font/encoding header.
+
+    Supports:
+      1. `boot/uefi_x86_64/font_zh16.h` (`ZhGlyph16` `{0xCODEPOINT, {16 x u16}}`)
+      2. Future `boot/uefi_x86_64/aa_font.h` (4-bit AA glyph metadata + `uint8_t` bitmap arrays)
+      3. Generic `static const uint8_t ...[] = { ... };` encoding/font tables
+    """
+    text = header_path.read_text(encoding="utf-8")
+
+    # Format 1: ZhGlyph16 (codepoint + 16 x uint16_t rows)
+    zh_matches = _ZH16_ROW_RE.findall(text)
+    if zh_matches:
+        glyphs: list[tuple[int, list[int]]] = []
+        for cp_hex, rows_str in zh_matches:
+            cp = int(cp_hex, 16)
+            vals = [int(tok, 0) for tok in _HEX_OR_DEC_RE.findall(rows_str)]
+            if len(vals) == 16 and all(0 <= v <= 0xFFFF for v in vals):
+                glyphs.append((cp, vals))
+        if glyphs:
+            glyphs.sort(key=lambda item: item[0])
+            out = bytearray()
+            out.extend(struct.pack("<8sII", FMXFONT_ZH16_MAGIC, len(glyphs), 36))
+            for cp, rows in glyphs:
+                out.extend(struct.pack("<I16H", cp, *rows))
+            return bytes(out)
+
+    # Format 2: AA font header (`aa_font.h`: optional glyph meta structs + uint8_t bitmap arrays)
+    byte_arrays: list[tuple[str, bytes]] = []
+    for name, body in _UINT8_ARRAY_RE.findall(text):
+        # Strip C comments before tokenizing numbers
+        clean = re.sub(r"/\*.*?\*/", " ", body, flags=re.DOTALL)
+        clean = re.sub(r"//[^\n]*", " ", clean)
+        raw_vals = [int(tok, 0) for tok in _HEX_OR_DEC_RE.findall(clean)]
+        if raw_vals and all(0 <= v <= 0xFF for v in raw_vals):
+            byte_arrays.append((name, bytes(raw_vals)))
+
+    aa_meta = _AA_GLYPH_META_RE.findall(text)
+    if aa_meta and byte_arrays:
+        # Pack sorted AA glyph descriptors (16 bytes each: u32 cp, 4x i16 metrics, u32 off)
+        # followed by concatenated bitmap bytes.
+        descs = sorted(
+            (
+                (int(cp, 16), int(f1), int(f2), int(f3), int(f4), int(f5))
+                for cp, f1, f2, f3, f4, f5 in aa_meta
+            ),
+            key=lambda item: item[0],
+        )
+        bitmap_blob = b"".join(arr for _, arr in byte_arrays)
+        out = bytearray()
+        out.extend(struct.pack("<8sII", FMXFONT_AA_MAGIC, len(descs), len(bitmap_blob)))
+        for cp, f1, f2, f3, f4, f5 in descs:
+            out.extend(struct.pack("<IhhhhI", cp, f1, f2, f3, f4, f5 & 0xFFFFFFFF))
+        out.extend(bitmap_blob)
+        return bytes(out)
+
+    if byte_arrays:
+        # Generic C uint8_t table(s) concatenated in declaration order
+        return b"".join(arr for _, arr in byte_arrays)
+
+    raise ValueError(f"Could not extract any supported font/encoding table from {header_path}")
+
+
+def pack_entries(entries: Mapping[str, bytes] | Iterable[tuple[str, bytes]]) -> bytes:
+    """Pack `(rel_path, payload_bytes)` pairs into a deterministic FMXPKG v1 binary."""
+    items = list(entries.items()) if isinstance(entries, Mapping) else list(entries)
+
+    normalized: list[tuple[bytes, bytes]] = []
+    seen: set[bytes] = set()
+    for rel_path, payload in items:
+        path_bytes = normalize_asset_path(rel_path)
+        if path_bytes in seen:
+            raise ValueError(f"Duplicate asset path in FMXPKG: {rel_path!r}")
+        seen.add(path_bytes)
+        normalized.append((path_bytes, bytes(payload)))
+
+    if len(normalized) > FMXPKG_MAX_ENTRIES:
+        raise ValueError(
+            f"FMXPKG v1 supports at most {FMXPKG_MAX_ENTRIES} entries, got {len(normalized)}"
+        )
+
+    # Pre-sort strictly in ascending lexicographical byte order for O(log N) binary search
+    normalized.sort(key=lambda pair: pair[0])
+
+    entry_count = len(normalized)
+    toc_offset = FMXPKG_HEADER_SIZE
+    data_offset = toc_offset + entry_count * FMXPKG_TOC_ENTRY_SIZE
+
+    toc_buf = bytearray()
+    payload_buf = bytearray()
+    cur_offset = data_offset
+
+    for path_bytes, payload in normalized:
+        assert cur_offset % FMXPKG_ALIGN == 0
+        entry_crc = ieee_crc32(payload)
+        padded_path = path_bytes.ljust(FMXPKG_PATH_MAX, b"\x00")
+        toc_buf.extend(
+            _TOC_ENTRY_STRUCT.pack(
+                cur_offset,
+                len(payload),
+                entry_crc,
+                0,  # entry_flags
+                len(path_bytes),
+                padded_path,
+            )
+        )
+        payload_buf.extend(payload)
+        padded_len = align_up(len(payload), FMXPKG_ALIGN)
+        pad_bytes = padded_len - len(payload)
+        if pad_bytes:
+            payload_buf.extend(b"\x00" * pad_bytes)
+        cur_offset += padded_len
+
+    total_size = data_offset + len(payload_buf)
+    assert total_size % FMXPKG_ALIGN == 0
+
+    header_prefix = struct.pack(
+        "<8sHHIIII",
+        FMXPKG_MAGIC,
+        FMXPKG_VERSION,
+        0,  # flags
+        entry_count,
+        toc_offset,
+        data_offset,
+        total_size,
+    )
+    assert len(header_prefix) == 28
+
+    body = bytes(toc_buf) + bytes(payload_buf)
+    pkg_crc = zlib.crc32(body, zlib.crc32(header_prefix)) & 0xFFFFFFFF
+
+    return header_prefix + struct.pack("<I", pkg_crc) + body
+
+
+def verify_package_bytes(data: bytes) -> list[FmxPkgEntryInfo]:
+    """Validate an FMXPKG v1 binary buffer and return verified TOC metadata."""
+    if len(data) < FMXPKG_HEADER_SIZE:
+        raise ValueError(f"Truncated FMXPKG header: {len(data)} < {FMXPKG_HEADER_SIZE}")
+
+    magic, version, flags, entry_count, toc_offset, data_offset, total_size, expected_crc = (
+        _HEADER_STRUCT.unpack_from(data, 0)
+    )
+    if magic != FMXPKG_MAGIC:
+        raise ValueError(f"Invalid FMXPKG magic: {magic!r} != {FMXPKG_MAGIC!r}")
+    if version != FMXPKG_VERSION:
+        raise ValueError(f"Unsupported FMXPKG version: {version}")
+    if flags != 0:
+        raise ValueError(f"Unsupported FMXPKG flags: {flags:#x}")
+    if entry_count > FMXPKG_MAX_ENTRIES:
+        raise ValueError(f"FMXPKG entry_count {entry_count} exceeds max {FMXPKG_MAX_ENTRIES}")
+
+    expected_data_offset = toc_offset + entry_count * FMXPKG_TOC_ENTRY_SIZE
+    if toc_offset != FMXPKG_HEADER_SIZE or data_offset != expected_data_offset:
+        raise ValueError(
+            f"Invalid FMXPKG layout: toc_offset={toc_offset} data_offset={data_offset} "
+            f"(expected {expected_data_offset})"
+        )
+    if total_size % FMXPKG_ALIGN != 0:
+        raise ValueError(f"FMXPKG total_size {total_size} is not {FMXPKG_ALIGN}-byte aligned")
+    if total_size < data_offset:
+        raise ValueError(f"Invalid FMXPKG total_size {total_size} < data_offset {data_offset}")
+    if total_size > len(data):
+        raise ValueError(f"Truncated FMXPKG package: declared {total_size} > actual {len(data)}")
+
+    calc_crc = zlib.crc32(data[FMXPKG_HEADER_SIZE:total_size], zlib.crc32(data[:28])) & 0xFFFFFFFF
+    if calc_crc != expected_crc:
+        raise ValueError(
+            f"FMXPKG whole-package CRC-32 mismatch: got {calc_crc:#010x}, "
+            f"expected {expected_crc:#010x}"
+        )
+
+    entries: list[FmxPkgEntryInfo] = []
+    prev_path_bytes: bytes | None = None
+    for idx in range(entry_count):
+        off = toc_offset + idx * FMXPKG_TOC_ENTRY_SIZE
+        e_off, e_size, e_crc, e_flags, path_len, raw_path = _TOC_ENTRY_STRUCT.unpack_from(data, off)
+        if e_flags != 0:
+            raise ValueError(f"TOC[{idx}] has unsupported flags {e_flags:#x}")
+        if e_off % FMXPKG_ALIGN != 0:
+            raise ValueError(f"TOC[{idx}] data_offset {e_off} is not {FMXPKG_ALIGN}-byte aligned")
+        if path_len == 0 or path_len > FMXPKG_PATH_MAX:
+            raise ValueError(f"TOC[{idx}] invalid path_len {path_len}")
+        if any(b != 0 for b in raw_path[path_len:]):
+            raise ValueError(f"TOC[{idx}] non-zero padding in path field")
+        path_bytes = raw_path[:path_len]
+        path_str = path_bytes.decode("utf-8")
+        normalize_asset_path(path_str)
+
+        if prev_path_bytes is not None and path_bytes <= prev_path_bytes:
+            raise ValueError(f"TOC[{idx}] is not strictly sorted: {path_str!r}")
+        prev_path_bytes = path_bytes
+
+        if e_off < data_offset or e_off + e_size > total_size:
+            raise ValueError(
+                f"TOC[{idx}] payload [{e_off}, {e_off + e_size}) out of bounds "
+                f"[{data_offset}, {total_size})"
+            )
+
+        payload = data[e_off : e_off + e_size]
+        actual_entry_crc = ieee_crc32(payload)
+        if actual_entry_crc != e_crc:
+            raise ValueError(
+                f"TOC[{idx}] ({path_str!r}) CRC-32 mismatch: "
+                f"got {actual_entry_crc:#010x}, expected {e_crc:#010x}"
+            )
+
+        entries.append(
+            FmxPkgEntryInfo(
+                index=idx,
+                path=path_str,
+                data_offset=e_off,
+                data_size=e_size,
+                entry_crc32=e_crc,
+                entry_flags=e_flags,
+            )
+        )
+    return entries
+
+
+def read_entry_bytes(data: bytes, path: str) -> bytes:
+    """Lookup a single entry via O(log N) binary search over the verified TOC."""
+    target = normalize_asset_path(path)
+    entries = verify_package_bytes(data)
+    lo = 0
+    hi = len(entries)
+    while lo < hi:
+        mid = lo + ((hi - lo) >> 1)
+        mid_bytes = entries[mid].path.encode("utf-8")
+        if mid_bytes == target:
+            e = entries[mid]
+            return data[e.data_offset : e.data_offset + e.data_size]
+        if mid_bytes < target:
+            lo = mid + 1
+        else:
+            hi = mid
+    raise KeyError(f"Entry not found in FMXPKG: {path!r}")
+
+
+def pack_directory(input_dir: Path, output_path: Path) -> bytes:
+    """Walk `input_dir` deterministically and write an FMXPKG v1 binary to `output_path`."""
+    if not input_dir.is_dir():
+        raise FileNotFoundError(f"Input directory does not exist: {input_dir}")
+    entries: dict[str, bytes] = {}
+    for file_path in sorted(p for p in input_dir.rglob("*") if p.is_file()):
+        rel = file_path.relative_to(input_dir).as_posix()
+        entries[rel] = file_path.read_bytes()
+    blob = pack_entries(entries)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_bytes(blob)
+    return blob
+
+
+def _parse_mapping_arg(spec: str) -> tuple[str, Path]:
+    if "=" not in spec:
+        raise ValueError(f"Expected <asset_rel_path>=<host_file_path>, got {spec!r}")
+    rel, host = spec.split("=", 1)
+    return rel.strip(), Path(host.strip())
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Pack or verify arch-independent FMXPKG v1 asset containers."
+    )
+    parser.add_argument("--input", type=Path, default=None, help="Input directory tree to bundle.")
+    parser.add_argument(
+        "--file",
+        action="append",
+        default=[],
+        metavar="RELPATH=HOSTPATH",
+        help="Add an individual file at RELPATH inside the FMXPKG container.",
+    )
+    parser.add_argument(
+        "--extract-c-font",
+        action="append",
+        default=[],
+        metavar="RELPATH=HEADER.H",
+        help="Extract a C font/encoding header (e.g. font_zh16.h, aa_font.h) into RELPATH.",
+    )
+    parser.add_argument("--output", type=Path, default=None, help="Output .fmxpkg file path.")
+    parser.add_argument(
+        "--verify",
+        type=Path,
+        default=None,
+        help="Verify an existing .fmxpkg file (header, 8B alignment, sorted TOC, IEEE CRC-32).",
+    )
+    args = parser.parse_args(argv)
+
+    try:
+        if args.verify is not None:
+            raw = args.verify.read_bytes()
+            entries = verify_package_bytes(raw)
+            print(
+                f"[pack_fmxpkg] VERIFY OK: {args.verify} "
+                f"({len(raw)} bytes, {len(entries)} entries)"
+            )
+            for e in entries:
+                print(
+                    f"  [{e.index}] {e.path} | off={e.data_offset} (aligned) "
+                    f"len={e.data_size} crc32={e.entry_crc32:#010x}"
+                )
+            return 0
+
+        if args.output is None:
+            parser.error("--output is required unless --verify is specified")
+
+        collected: dict[str, bytes] = {}
+        if args.input is not None:
+            if not args.input.is_dir():
+                raise FileNotFoundError(f"Input directory not found: {args.input}")
+            for file_path in sorted(p for p in args.input.rglob("*") if p.is_file()):
+                rel = file_path.relative_to(args.input).as_posix()
+                collected[rel] = file_path.read_bytes()
+
+        for spec in args.file:
+            rel, host = _parse_mapping_arg(spec)
+            collected[rel] = host.read_bytes()
+
+        for spec in args.extract_c_font:
+            rel, host = _parse_mapping_arg(spec)
+            collected[rel] = extract_c_font_header(host)
+
+        blob = pack_entries(collected)
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_bytes(blob)
+        entries = verify_package_bytes(blob)
+        print(
+            f"[pack_fmxpkg] PACKED {args.output}: "
+            f"{len(blob)} bytes, {len(entries)} entries (8-byte aligned, IEEE CRC-32 verified)"
+        )
+        return 0
+    except (OSError, ValueError, KeyError) as exc:
+        print(f"[pack_fmxpkg] ERROR: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

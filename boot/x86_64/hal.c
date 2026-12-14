@@ -266,7 +266,7 @@ static void serial_write_i64(int64_t val) {
 
 [[noreturn]] void fermix_os_trap(int code) {
     fermix_os_serial_write("[fermix-os] FMX_TRAP code=");
-    fermix_os_serial_write_dec((int64_t)code);
+    serial_write_i64((int64_t)code);
     fermix_os_serial_write("\n");
     fermix_os_panic("FMX_TRAP triggered in bare-metal kernel");
 }

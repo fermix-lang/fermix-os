@@ -1919,19 +1919,61 @@ static void on_xhci_kbd_report(const uint8_t *rep, uint32_t len) {
     if (ch != 0) handle_ascii_key(ch);
 }
 
+static uint8_t g_ps2_lshift = 0;
+static uint8_t g_ps2_rshift = 0;
+static uint8_t g_ps2_caps = 0;
+static uint8_t g_ps2_e0 = 0;
+
 static void poll_ps2_fallback(void) {
-    uint8_t st = uefi_inb(0x64);
-    if (st == 0xFF || (st & 0x21U) != 0x01U) return;
-    uint8_t sc = uefi_inb(0x60);
-    if (sc & 0x80U) return;
-    static const char MAP[58] = {
-        0, 27, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 8, '\t',
-        'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n', 0,
-        'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`', 0, '\\',
-        'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 0, '*', 0, ' '
-    };
-    if (sc < 58 && MAP[sc] != 0) {
-        handle_ascii_key((uint8_t)MAP[sc]);
+    /* Drain up to 8 queued PS/2 scancodes per poll so Shift + key pairs never lag */
+    for (int n = 0; n < 8; n++) {
+        uint8_t st = uefi_inb(0x64);
+        if (st == 0xFF || (st & 0x21U) != 0x01U) return;
+        uint8_t sc = uefi_inb(0x60);
+
+        if (sc == 0xE0U) {
+            g_ps2_e0 = 1U;
+            continue;
+        }
+        if (g_ps2_e0) {
+            g_ps2_e0 = 0U;
+            /* Extended key (arrows, Delete, etc.): ignore break & non-ASCII for now */
+            if (sc == 0x53U) handle_ascii_key(8U); /* Delete -> Backspace */
+            continue;
+        }
+
+        /* Track Left Shift (0x2A/0xAA), Right Shift (0x36/0xB6), Caps Lock (0x3A) */
+        if (sc == 0x2AU) { g_ps2_lshift = 1U; continue; }
+        if (sc == 0xAAU) { g_ps2_lshift = 0U; continue; }
+        if (sc == 0x36U) { g_ps2_rshift = 1U; continue; }
+        if (sc == 0xB6U) { g_ps2_rshift = 0U; continue; }
+        if (sc == 0x3AU) { g_ps2_caps ^= 1U; continue; }
+        if (sc & 0x80U) continue; /* Key release */
+
+        static const char MAP_NORM[58] = {
+            0, 27, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 8, '\t',
+            'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n', 0,
+            'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`', 0, '\\',
+            'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 0, '*', 0, ' '
+        };
+        static const char MAP_SHIFT[58] = {
+            0, 27, '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', 8, '\t',
+            'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n', 0,
+            'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~', 0, '|',
+            'Z', 'X', 'C', 'V', 'B', 'N', 'M', '<', '>', '?', 0, '*', 0, ' '
+        };
+
+        if (sc < 58U) {
+            uint8_t shift = (uint8_t)(g_ps2_lshift | g_ps2_rshift);
+            char base = MAP_NORM[sc];
+            char ch = shift ? MAP_SHIFT[sc] : base;
+            if (base >= 'a' && base <= 'z') {
+                ch = (shift ^ g_ps2_caps) ? MAP_SHIFT[sc] : base;
+            }
+            if (ch != 0) {
+                handle_ascii_key((uint8_t)ch);
+            }
+        }
     }
 }
 

@@ -47,7 +47,6 @@ jobs:
         run: |
           set -euo pipefail
           python3 - <<'PY'
-          import hashlib
           import shutil
           import zipfile
           from pathlib import Path
@@ -73,20 +72,16 @@ jobs:
 
           with zipfile.ZipFile(zip_dst, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
               zf.write(iso_dst, arcname=iso_dst.name)
-
-          assets = sorted(p for p in dist_dir.iterdir() if p.is_file())
-          checksum_lines = [
-              f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n"
-              for p in assets
-          ]
-          (dist_dir / "SHA256SUMS").write_text("".join(checksum_lines), encoding="utf-8")
-          print("Staged Fermix OS release assets:")
-          for line in checksum_lines:
-              print(f"  {line.strip()}")
           PY
 
           (
             cd dist
+            rm -f SHA256SUMS
+            LC_ALL=C sha256sum \
+              fermix-os-kernel-x86_64.elf \
+              fermix-os-uefi-x86_64.iso \
+              fermix-os-uefi-x86_64.zip > SHA256SUMS
+            cat SHA256SUMS
             sha256sum -c SHA256SUMS
           )
 
@@ -147,11 +142,11 @@ jobs:
 
           if [ "${GH_REF_TYPE}" = "tag" ] && [[ "${GH_REF_NAME}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.+][0-9A-Za-z.-]+)?$ ]]; then
             tag="${GH_REF_NAME}"
-            if gh release view "${tag}" >/dev/null 2>&1; then
+            if gh release view -R "${GH_REPOSITORY}" "${tag}" >/dev/null 2>&1; then
               echo "::error::SemVer release '${tag}' already exists and is immutable." >&2
               exit 1
             fi
-            gh release create "${tag}" "${assets[@]}" \
+            gh release create -R "${GH_REPOSITORY}" "${tag}" "${assets[@]}" \
               --title "Fermix OS ${tag}" \
               --target "${GH_SHA}" \
               --verify-tag \
@@ -166,18 +161,18 @@ jobs:
               echo "Rolling Ventoy-bootable UEFI Live ISO, ZIP archive, and bare-metal x86_64 kernel ELF built from commit \`${short_sha}\` (\`${GH_SHA}\`)."
               echo ""
               echo "- Workflow run: https://github.com/${GH_REPOSITORY}/actions/runs/${GH_RUN_ID}"
-              echo "- Checksums: \`SHA256SUMS\`"
+              echo "- Checksums: \`SHA256SUMS\` (SHA-256)"
             } > "${notes_file}"
 
-            if gh release view "${tag}" >/dev/null 2>&1; then
-              gh release upload "${tag}" "${assets[@]}" --clobber
-              gh release edit "${tag}" \
+            if gh release view -R "${GH_REPOSITORY}" "${tag}" >/dev/null 2>&1; then
+              gh release upload -R "${GH_REPOSITORY}" "${tag}" "${assets[@]}" --clobber
+              gh release edit -R "${GH_REPOSITORY}" "${tag}" \
                 --title "Fermix OS Nightly (${short_sha})" \
                 --notes-file "${notes_file}" \
                 --prerelease \
                 --target "${GH_SHA}"
             else
-              gh release create "${tag}" "${assets[@]}" \
+              gh release create -R "${GH_REPOSITORY}" "${tag}" "${assets[@]}" \
                 --title "Fermix OS Nightly (${short_sha})" \
                 --notes-file "${notes_file}" \
                 --prerelease \

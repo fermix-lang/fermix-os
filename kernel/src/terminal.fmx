@@ -1,0 +1,870 @@
+module fermix_os_terminal;
+
+// Fermix OS — Pure-Fermix Windowed UTF-8 Capability Terminal Engine (Issue #20 D2).
+// Features:
+//   - Dual viewport modes (`FbTermViewport`): maximized below 30px panel or floating window
+//   - 64-line x 128-byte UTF-8 ring-buffer scrollback history with scroll_up / scroll_down
+//   - UTF-8-aware line editing, multibyte backspace, and display-column cursor wrapping
+//   - Capability-scoped command dispatch (`help`, `caps`, `ls @docs`, `sysinfo`, `clear`)
+//   - Zero ambient root `/` and zero `sudo` (physically rejected at parse/dispatch time)
+// Zero raw(FFI), zero using(FFI), zero extern "C", zero as *void, zero libc.
+
+const TERM_MODE_MAXIMIZED: i64 = 0;
+const TERM_MODE_FLOATING: i64 = 1;
+
+const TERM_HISTORY_LINES: i64 = 64;
+const TERM_LINE_BYTES: i64 = 128;
+const TERM_MAX_INPUT: i64 = 120;
+const TERM_MAX_CAPS: i64 = 8;
+const TERM_CAP_NAME_MAX: i64 = 16;
+
+// Line color kinds aligned with `fb.fmx`
+const TERM_KIND_NORMAL: u8 = 0;
+const TERM_KIND_PROMPT: u8 = 1;
+const TERM_KIND_ACCENT: u8 = 2;
+const TERM_KIND_OK: u8 = 3;
+const TERM_KIND_WARN: u8 = 4;
+const TERM_KIND_ERR: u8 = 5;
+
+// Capability rights bitmask
+const TERM_CAP_READ: u32 = 1;
+const TERM_CAP_WRITE: u32 = 2;
+const TERM_CAP_STAT: u32 = 4;
+
+// Command dispatch return codes
+const TERM_CMD_NONE: i64 = 0;
+const TERM_CMD_HELP: i64 = 1;
+const TERM_CMD_CAPS: i64 = 2;
+const TERM_CMD_LS: i64 = 3;
+const TERM_CMD_SYSINFO: i64 = 4;
+const TERM_CMD_CLEAR: i64 = 5;
+
+const TERM_ERR_EMPTY: i64 = -1;
+const TERM_ERR_UNKNOWN_CMD: i64 = -2;
+const TERM_ERR_NO_AMBIENT_ROOT: i64 = -10;
+const TERM_ERR_UNKNOWN_CAP: i64 = -11;
+const TERM_ERR_NO_SUDO: i64 = -12;
+const TERM_ERR_DENIED: i64 = -13;
+const TERM_ERR_BAD_VIEWPORT: i64 = -14;
+
+// Viewport descriptor supporting both maximized and floating window modes.
+pub resilient struct FbTermViewport {
+    mode: i64,
+    win_x: i64,
+    win_y: i64,
+    win_w: i64,
+    win_h: i64,
+    titlebar_h: i64,
+    scale: i64,
+    client_x: i64,
+    client_y: i64,
+    client_w: i64,
+    client_h: i64,
+    cols: i64,
+    rows: i64,
+}
+
+// Fixed-size UTF-8 line / capability name transfer buffer.
+pub resilient struct TermTextBuf {
+    bytes: [u8; 128],
+    len: i64,
+}
+
+// Pure-Fermix windowed UTF-8 capability terminal state.
+pub resilient struct TerminalState {
+    vp: FbTermViewport,
+    // 64-line ring buffer scrollback history
+    ring_head: i64,
+    ring_count: i64,
+    total_lines_written: i64,
+    scroll_offset: i64,
+    line_len: [i64; 64],
+    line_kind: [u8; 64],
+    chars: [u8; 8192],
+    // Interactive UTF-8 input line & cursor state
+    input_buf: [u8; 128],
+    input_len: i64,
+    cursor_col: i64,
+    cursor_row: i64,
+    wrap_count: i64,
+    // Explicit capability table (zero ambient `/`)
+    cap_used: [u32; 8],
+    cap_rights: [u32; 8],
+    cap_name_len: [i64; 8],
+    cap_names: [u8; 128],
+    // Command telemetry
+    cmd_executed: i64,
+    last_cmd_rc: i64,
+    dirty: i64,
+}
+
+@no_recursion
+fn recompute_grid(inout vp: FbTermViewport) -> i64 {
+    if vp.client_w < 128 || vp.client_h < 64 {
+        return TERM_ERR_BAD_VIEWPORT;
+    }
+    var sc: i64 = vp.scale;
+    if sc < 1 {
+        sc = 1;
+    }
+    let cell_w: i64 = 8 * sc;
+    let cell_h: i64 = 16 * sc;
+    var cols: i64 = vp.client_w / cell_w;
+    var rows: i64 = vp.client_h / cell_h;
+    if cols < 16 {
+        cols = 16;
+    }
+    if cols > TERM_LINE_BYTES {
+        cols = TERM_LINE_BYTES;
+    }
+    if rows < 4 {
+        rows = 4;
+    }
+    if rows > TERM_HISTORY_LINES {
+        rows = TERM_HISTORY_LINES;
+    }
+    vp.cols = cols;
+    vp.rows = rows;
+    return 0;
+}
+
+@no_recursion
+export "C" fn fermix_term_viewport_maximized(
+    inout vp: FbTermViewport,
+    screen_w: i64,
+    screen_h: i64,
+    topbar_h: i64,
+    scale: i64,
+) -> i64 {
+    if screen_w < 320 || screen_h < 240 || topbar_h < 0 || topbar_h >= screen_h {
+        return TERM_ERR_BAD_VIEWPORT;
+    }
+    var sc: i64 = scale;
+    if sc < 1 {
+        sc = 1;
+    }
+    vp.mode = TERM_MODE_MAXIMIZED;
+    vp.win_x = 0;
+    vp.win_y = topbar_h;
+    vp.win_w = screen_w;
+    vp.win_h = screen_h - topbar_h;
+    vp.titlebar_h = 0;
+    vp.scale = sc;
+    vp.client_x = 0;
+    vp.client_y = topbar_h;
+    vp.client_w = screen_w;
+    vp.client_h = screen_h - topbar_h;
+    return recompute_grid(inout vp);
+}
+
+@no_recursion
+export "C" fn fermix_term_viewport_floating(
+    inout vp: FbTermViewport,
+    win_x: i64,
+    win_y: i64,
+    win_w: i64,
+    win_h: i64,
+    titlebar_h: i64,
+    scale: i64,
+) -> i64 {
+    if win_w < 200 || win_h < 120 || titlebar_h < 16 || titlebar_h >= win_h {
+        return TERM_ERR_BAD_VIEWPORT;
+    }
+    var sc: i64 = scale;
+    if sc < 1 {
+        sc = 1;
+    }
+    let pad: i64 = 4 * sc;
+    vp.mode = TERM_MODE_FLOATING;
+    vp.win_x = win_x;
+    vp.win_y = win_y;
+    vp.win_w = win_w;
+    vp.win_h = win_h;
+    vp.titlebar_h = titlebar_h;
+    vp.scale = sc;
+    vp.client_x = win_x + pad;
+    vp.client_y = win_y + titlebar_h;
+    vp.client_w = win_w - (2 * pad);
+    vp.client_h = win_h - titlebar_h - pad;
+    return recompute_grid(inout vp);
+}
+
+@no_recursion
+export "C" fn fermix_term_init(
+    inout t: TerminalState,
+    screen_w: i64,
+    screen_h: i64,
+    topbar_h: i64,
+    scale: i64,
+) -> i64 {
+    let rc: i64 = fermix_term_viewport_maximized(inout t.vp, screen_w, screen_h, topbar_h, scale);
+    if rc != 0 {
+        return rc;
+    }
+    t.ring_head = 0;
+    t.ring_count = 0;
+    t.total_lines_written = 0;
+    t.scroll_offset = 0;
+    t.input_len = 0;
+    t.cursor_col = 0;
+    t.cursor_row = 0;
+    t.wrap_count = 0;
+    t.cmd_executed = 0;
+    t.last_cmd_rc = TERM_CMD_NONE;
+    t.dirty = 1;
+
+    var i: i64 = 0;
+    loop(max = 64) {
+        if i >= TERM_HISTORY_LINES {
+            break;
+        }
+        t.line_len[i] = 0;
+        t.line_kind[i] = TERM_KIND_NORMAL;
+        i = i + 1;
+    }
+    var b: i64 = 0;
+    loop(max = 128) {
+        if b >= TERM_LINE_BYTES {
+            break;
+        }
+        t.input_buf[b] = 0;
+        t.cap_names[b] = 0;
+        b = b + 1;
+    }
+    var c: i64 = 0;
+    loop(max = 8) {
+        if c >= TERM_MAX_CAPS {
+            break;
+        }
+        t.cap_used[c] = 0;
+        t.cap_rights[c] = 0;
+        t.cap_name_len[c] = 0;
+        c = c + 1;
+    }
+    return 0;
+}
+
+@no_recursion
+export "C" fn fermix_term_set_viewport(inout t: TerminalState, inout vp: FbTermViewport) -> i64 {
+    if vp.cols < 16 || vp.rows < 4 {
+        return TERM_ERR_BAD_VIEWPORT;
+    }
+    t.vp = vp;
+    if t.cursor_col >= t.vp.cols {
+        t.cursor_col = t.vp.cols - 1;
+    }
+    if t.cursor_row >= t.vp.rows {
+        t.cursor_row = t.vp.rows - 1;
+    }
+    let max_scroll: i64 = t.ring_count - t.vp.rows;
+    if max_scroll <= 0 {
+        t.scroll_offset = 0;
+    } else if t.scroll_offset > max_scroll {
+        t.scroll_offset = max_scroll;
+    }
+    t.dirty = 1;
+    return 0;
+}
+
+@no_recursion
+export "C" fn fermix_term_bind_cap(
+    inout t: TerminalState,
+    inout name: TermTextBuf,
+    rights: u32,
+) -> i64 {
+    if name.len <= 0 || name.len > TERM_CAP_NAME_MAX {
+        return -1;
+    }
+    var slot: i64 = -1;
+    var i: i64 = 0;
+    loop(max = 8) {
+        if i >= TERM_MAX_CAPS {
+            break;
+        }
+        if t.cap_used[i] == 0 {
+            slot = i;
+            break;
+        }
+        i = i + 1;
+    }
+    if slot < 0 {
+        return -2;
+    }
+    t.cap_used[slot] = 1;
+    t.cap_rights[slot] = rights;
+    t.cap_name_len[slot] = name.len;
+    let base: i64 = slot * TERM_CAP_NAME_MAX;
+    var k: i64 = 0;
+    loop(max = 16) {
+        if k >= TERM_CAP_NAME_MAX {
+            break;
+        }
+        if k < name.len {
+            t.cap_names[base + k] = name.bytes[k];
+        } else {
+            t.cap_names[base + k] = 0;
+        }
+        k = k + 1;
+    }
+    t.dirty = 1;
+    return slot;
+}
+
+// Allocate the next line slot in the 64-line scrollback ring buffer.
+@no_recursion
+fn alloc_ring_slot(inout t: TerminalState, kind: u8) -> i64 {
+    var slot: i64 = 0;
+    if t.ring_count < TERM_HISTORY_LINES {
+        slot = (t.ring_head + t.ring_count) % TERM_HISTORY_LINES;
+        t.ring_count = t.ring_count + 1;
+    } else {
+        slot = t.ring_head;
+        t.ring_head = (t.ring_head + 1) % TERM_HISTORY_LINES;
+    }
+    t.line_len[slot] = 0;
+    t.line_kind[slot] = kind;
+    t.total_lines_written = t.total_lines_written + 1;
+    t.scroll_offset = 0;
+    if t.cursor_row + 1 < t.vp.rows {
+        t.cursor_row = t.cursor_row + 1;
+    } else {
+        t.cursor_row = t.vp.rows - 1;
+    }
+    t.dirty = 1;
+    return slot;
+}
+
+@no_recursion
+export "C" fn fermix_term_push_line(
+    inout t: TerminalState,
+    inout txt: TermTextBuf,
+    kind: u8,
+) -> i64 {
+    let slot: i64 = alloc_ring_slot(inout t, kind);
+    var n: i64 = txt.len;
+    if n < 0 {
+        n = 0;
+    }
+    if n > TERM_LINE_BYTES {
+        n = TERM_LINE_BYTES;
+    }
+    let base: i64 = slot * TERM_LINE_BYTES;
+    var i: i64 = 0;
+    loop(max = 128) {
+        if i >= n {
+            break;
+        }
+        t.chars[base + i] = txt.bytes[i];
+        i = i + 1;
+    }
+    t.line_len[slot] = n;
+    return slot;
+}
+
+// Compute logical line index (0 = oldest in ring) for scrollback inspection.
+@no_recursion
+export "C" fn fermix_term_ring_slot_at(inout t: TerminalState, logical_idx: i64) -> i64 {
+    if logical_idx < 0 || logical_idx >= t.ring_count {
+        return -1;
+    }
+    return (t.ring_head + logical_idx) % TERM_HISTORY_LINES;
+}
+
+@no_recursion
+export "C" fn fermix_term_scroll_up(inout t: TerminalState, lines: i64) -> i64 {
+    if lines <= 0 {
+        return t.scroll_offset;
+    }
+    let max_scroll: i64 = t.ring_count - t.vp.rows;
+    if max_scroll <= 0 {
+        t.scroll_offset = 0;
+        return 0;
+    }
+    var next_off: i64 = t.scroll_offset + lines;
+    if next_off > max_scroll {
+        next_off = max_scroll;
+    }
+    t.scroll_offset = next_off;
+    t.dirty = 1;
+    return t.scroll_offset;
+}
+
+@no_recursion
+export "C" fn fermix_term_scroll_down(inout t: TerminalState, lines: i64) -> i64 {
+    if lines <= 0 {
+        return t.scroll_offset;
+    }
+    var next_off: i64 = t.scroll_offset - lines;
+    if next_off < 0 {
+        next_off = 0;
+    }
+    t.scroll_offset = next_off;
+    t.dirty = 1;
+    return t.scroll_offset;
+}
+
+@no_recursion
+fn utf8_cell_width_for_lead(b: u8) -> i64 {
+    if b < 0x80 {
+        return 1;
+    }
+    // Continuation byte 0x80..0xBF consumes 0 additional display columns.
+    if (b & 0xC0) == 0x80 {
+        return 0;
+    }
+    // 3-byte / 4-byte UTF-8 (CJK & wide symbols) occupy 2 display columns.
+    if b >= 0xE0 {
+        return 2;
+    }
+    return 1;
+}
+
+@no_recursion
+fn recompute_input_cursor(inout t: TerminalState) {
+    var col: i64 = 0;
+    var wraps: i64 = 0;
+    var i: i64 = 0;
+    loop(max = 128) {
+        if i >= t.input_len {
+            break;
+        }
+        let w: i64 = utf8_cell_width_for_lead(t.input_buf[i]);
+        if w > 0 {
+            if col + w > t.vp.cols {
+                col = w;
+                wraps = wraps + 1;
+            } else {
+                col = col + w;
+                if col == t.vp.cols {
+                    col = 0;
+                    wraps = wraps + 1;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    t.cursor_col = col;
+    t.wrap_count = wraps;
+}
+
+// Feed one UTF-8 byte into the interactive line editor (supports Backspace & wrapping).
+@no_recursion
+export "C" fn fermix_term_input_byte(inout t: TerminalState, ch: u8) -> i64 {
+    // Backspace (0x08 or 0x7F): erase one complete UTF-8 codepoint.
+    if ch == 8 || ch == 127 {
+        if t.input_len <= 0 {
+            return 0;
+        }
+        var popped: i64 = 0;
+        loop(max = 4) {
+            if t.input_len <= 0 {
+                break;
+            }
+            let last_b: u8 = t.input_buf[t.input_len - 1];
+            t.input_buf[t.input_len - 1] = 0;
+            t.input_len = t.input_len - 1;
+            popped = popped + 1;
+            // Stop once we have removed the UTF-8 lead byte or ASCII byte.
+            if (last_b & 0xC0) != 0x80 {
+                break;
+            }
+        }
+        recompute_input_cursor(inout t);
+        t.dirty = 1;
+        return popped;
+    }
+
+    // Printable ASCII or UTF-8 multibyte sequence byte
+    if ch >= 32 {
+        if t.input_len >= TERM_MAX_INPUT {
+            return -1;
+        }
+        t.input_buf[t.input_len] = ch;
+        t.input_len = t.input_len + 1;
+        recompute_input_cursor(inout t);
+        t.dirty = 1;
+        return t.input_len;
+    }
+    return 0;
+}
+
+@no_recursion
+fn eq_input_token(inout t: TerminalState, start: i64, len: i64, b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8, b6: u8, expected_len: i64) -> i64 {
+    if len != expected_len {
+        return 0;
+    }
+    if expected_len >= 1 && t.input_buf[start] != b0 { return 0; }
+    if expected_len >= 2 && t.input_buf[start + 1] != b1 { return 0; }
+    if expected_len >= 3 && t.input_buf[start + 2] != b2 { return 0; }
+    if expected_len >= 4 && t.input_buf[start + 3] != b3 { return 0; }
+    if expected_len >= 5 && t.input_buf[start + 4] != b4 { return 0; }
+    if expected_len >= 6 && t.input_buf[start + 5] != b5 { return 0; }
+    if expected_len >= 7 && t.input_buf[start + 6] != b6 { return 0; }
+    return 1;
+}
+
+@no_recursion
+fn find_term_cap(inout t: TerminalState, start: i64, len: i64) -> i64 {
+    if len <= 0 || len > TERM_CAP_NAME_MAX {
+        return -1;
+    }
+    var i: i64 = 0;
+    loop(max = 8) {
+        if i >= TERM_MAX_CAPS {
+            break;
+        }
+        if t.cap_used[i] != 0 && t.cap_name_len[i] == len {
+            let base: i64 = i * TERM_CAP_NAME_MAX;
+            var ok: i64 = 1;
+            var k: i64 = 0;
+            loop(max = 16) {
+                if k >= len {
+                    break;
+                }
+                if t.cap_names[base + k] != t.input_buf[start + k] {
+                    ok = 0;
+                    break;
+                }
+                k = k + 1;
+            }
+            if ok == 1 {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+@no_recursion
+fn push_short_tag(inout t: TerminalState, kind: u8, b0: u8, b1: u8, b2: u8, b3: u8, b4: u8, b5: u8, b6: u8, b7: u8, n: i64) {
+    var msg: TermTextBuf = @zeroed();
+    msg.bytes[0] = b0;
+    msg.bytes[1] = b1;
+    msg.bytes[2] = b2;
+    msg.bytes[3] = b3;
+    msg.bytes[4] = b4;
+    msg.bytes[5] = b5;
+    msg.bytes[6] = b6;
+    msg.bytes[7] = b7;
+    msg.len = n;
+    fermix_term_push_line(inout t, inout msg, kind);
+}
+
+// Dispatch the current input buffer as a capability-scoped terminal command.
+// Supports: `help`, `caps`, `ls @<cap>`, `sysinfo`, `clear`.
+// Physically rejects ambient root (`/`) and `sudo`.
+@no_recursion
+export "C" fn fermix_term_dispatch_cmd(inout t: TerminalState) -> i64 {
+    // Skip leading spaces
+    var pos: i64 = 0;
+    loop(max = 128) {
+        if pos >= t.input_len || t.input_buf[pos] != 32 {
+            break;
+        }
+        pos = pos + 1;
+    }
+    if pos >= t.input_len {
+        t.last_cmd_rc = TERM_ERR_EMPTY;
+        return TERM_ERR_EMPTY;
+    }
+
+    // Echo command line into scrollback ring
+    var echo: TermTextBuf = @zeroed();
+    var ei: i64 = 0;
+    loop(max = 128) {
+        if ei >= t.input_len {
+            break;
+        }
+        echo.bytes[ei] = t.input_buf[ei];
+        ei = ei + 1;
+    }
+    echo.len = t.input_len;
+    fermix_term_push_line(inout t, inout echo, TERM_KIND_PROMPT);
+
+    // Parse command verb
+    let cmd_start: i64 = pos;
+    loop(max = 128) {
+        if pos >= t.input_len || t.input_buf[pos] == 32 {
+            break;
+        }
+        pos = pos + 1;
+    }
+    let cmd_len: i64 = pos - cmd_start;
+
+    // Skip spaces before optional argument
+    loop(max = 128) {
+        if pos >= t.input_len || t.input_buf[pos] != 32 {
+            break;
+        }
+        pos = pos + 1;
+    }
+    let arg_start: i64 = pos;
+    loop(max = 128) {
+        if pos >= t.input_len || t.input_buf[pos] == 32 {
+            break;
+        }
+        pos = pos + 1;
+    }
+    let arg_len: i64 = pos - arg_start;
+
+    var rc: i64 = TERM_ERR_UNKNOWN_CMD;
+
+    // Reject `sudo` physically (115, 117, 100, 111)
+    if eq_input_token(inout t, cmd_start, cmd_len, 115, 117, 100, 111, 0, 0, 0, 4) == 1 {
+        push_short_tag(inout t, TERM_KIND_ERR, 78, 79, 95, 83, 85, 68, 79, 0, 7);
+        rc = TERM_ERR_NO_SUDO;
+    } else if eq_input_token(inout t, cmd_start, cmd_len, 104, 101, 108, 112, 0, 0, 0, 4) == 1 {
+        // `help`
+        push_short_tag(inout t, TERM_KIND_ACCENT, 72, 69, 76, 80, 95, 79, 75, 0, 7);
+        t.cmd_executed = t.cmd_executed + 1;
+        rc = TERM_CMD_HELP;
+    } else if eq_input_token(inout t, cmd_start, cmd_len, 99, 97, 112, 115, 0, 0, 0, 4) == 1 {
+        // `caps`
+        push_short_tag(inout t, TERM_KIND_OK, 67, 65, 80, 83, 95, 79, 75, 0, 7);
+        t.cmd_executed = t.cmd_executed + 1;
+        rc = TERM_CMD_CAPS;
+    } else if eq_input_token(inout t, cmd_start, cmd_len, 115, 121, 115, 105, 110, 102, 111, 7) == 1 {
+        // `sysinfo`
+        push_short_tag(inout t, TERM_KIND_ACCENT, 83, 89, 83, 73, 78, 70, 79, 0, 7);
+        t.cmd_executed = t.cmd_executed + 1;
+        rc = TERM_CMD_SYSINFO;
+    } else if eq_input_token(inout t, cmd_start, cmd_len, 99, 108, 101, 97, 114, 0, 0, 5) == 1 {
+        // `clear`
+        t.ring_head = 0;
+        t.ring_count = 0;
+        t.scroll_offset = 0;
+        t.cursor_row = 0;
+        t.cmd_executed = t.cmd_executed + 1;
+        rc = TERM_CMD_CLEAR;
+    } else if eq_input_token(inout t, cmd_start, cmd_len, 108, 115, 0, 0, 0, 0, 0, 2) == 1 {
+        // `ls @<cap>` — zero ambient root `/`
+        if arg_len <= 0 || t.input_buf[arg_start] == 47 {
+            // Missing target or starts with '/' (ASCII 47) -> reject ambient root
+            push_short_tag(inout t, TERM_KIND_ERR, 78, 79, 95, 82, 79, 79, 84, 0, 7);
+            rc = TERM_ERR_NO_AMBIENT_ROOT;
+        } else if t.input_buf[arg_start] != 64 || arg_len < 2 {
+            // Must start with '@' (ASCII 64)
+            push_short_tag(inout t, TERM_KIND_ERR, 78, 69, 69, 68, 95, 67, 65, 80, 8);
+            rc = TERM_ERR_UNKNOWN_CAP;
+        } else {
+            let cap_idx: i64 = find_term_cap(inout t, arg_start + 1, arg_len - 1);
+            if cap_idx < 0 {
+                push_short_tag(inout t, TERM_KIND_ERR, 66, 65, 68, 95, 67, 65, 80, 0, 7);
+                rc = TERM_ERR_UNKNOWN_CAP;
+            } else if (t.cap_rights[cap_idx] & TERM_CAP_READ) == 0 {
+                push_short_tag(inout t, TERM_KIND_ERR, 68, 69, 78, 73, 69, 68, 0, 0, 6);
+                rc = TERM_ERR_DENIED;
+            } else {
+                push_short_tag(inout t, TERM_KIND_OK, 76, 83, 95, 68, 79, 67, 83, 0, 7);
+                t.cmd_executed = t.cmd_executed + 1;
+                rc = TERM_CMD_LS;
+            }
+        }
+    } else {
+        push_short_tag(inout t, TERM_KIND_ERR, 85, 78, 75, 95, 67, 77, 68, 0, 7);
+        rc = TERM_ERR_UNKNOWN_CMD;
+    }
+
+    // Clear input buffer after dispatch
+    var k: i64 = 0;
+    loop(max = 128) {
+        if k >= t.input_len {
+            break;
+        }
+        t.input_buf[k] = 0;
+        k = k + 1;
+    }
+    t.input_len = 0;
+    t.cursor_col = 0;
+    t.wrap_count = 0;
+    t.last_cmd_rc = rc;
+    t.dirty = 1;
+    return rc;
+}
+
+@no_recursion
+fn feed_cmd_4(inout t: TerminalState, b0: u8, b1: u8, b2: u8, b3: u8) -> i64 {
+    fermix_term_input_byte(inout t, b0);
+    fermix_term_input_byte(inout t, b1);
+    fermix_term_input_byte(inout t, b2);
+    fermix_term_input_byte(inout t, b3);
+    return fermix_term_dispatch_cmd(inout t);
+}
+
+// Deterministic pure-Fermix self-test for Mini-Xfce D2 windowed capability terminal.
+@no_recursion
+export "C" fn fermix_terminal_self_test() -> i64 {
+    // 1. Maximized viewport on 2880x1800 @ 2x scale (60px topbar)
+    var term: TerminalState = @zeroed();
+    if fermix_term_init(inout term, 2880, 1800, 60, 2) != 0 {
+        return -10;
+    }
+    if term.vp.mode != TERM_MODE_MAXIMIZED || term.vp.client_y != 60 || term.vp.client_h != 1740 {
+        return -11;
+    }
+    if term.vp.cols != 128 || term.vp.rows != 54 {
+        return -12;
+    }
+
+    // 2. Switch to floating window viewport (640x400 at (80, 100), titlebar 32px, scale 1)
+    var flt: FbTermViewport = @zeroed();
+    if fermix_term_viewport_floating(inout flt, 80, 100, 640, 400, 32, 1) != 0 {
+        return -13;
+    }
+    if flt.mode != TERM_MODE_FLOATING || flt.client_x != 84 || flt.client_y != 132 || flt.cols != 79 || flt.rows != 22 {
+        return -14;
+    }
+    if fermix_term_set_viewport(inout term, inout flt) != 0 {
+        return -15;
+    }
+
+    // 3. Bind explicit capabilities: @docs (R) and @tmp (RW)
+    var docs_name: TermTextBuf = @zeroed();
+    docs_name.bytes[0] = 100; // d
+    docs_name.bytes[1] = 111; // o
+    docs_name.bytes[2] = 99;  // c
+    docs_name.bytes[3] = 115; // s
+    docs_name.len = 4;
+    if fermix_term_bind_cap(inout term, inout docs_name, TERM_CAP_READ) != 0 {
+        return -16;
+    }
+    var tmp_name: TermTextBuf = @zeroed();
+    tmp_name.bytes[0] = 116; // t
+    tmp_name.bytes[1] = 109; // m
+    tmp_name.bytes[2] = 112; // p
+    tmp_name.len = 3;
+    if fermix_term_bind_cap(inout term, inout tmp_name, TERM_CAP_READ | TERM_CAP_WRITE) != 1 {
+        return -17;
+    }
+
+    // 4. UTF-8 line editing + 3-byte CJK char ("中" = 0xE4 0xB8 0xAD) + multibyte Backspace
+    fermix_term_input_byte(inout term, 65);   // 'A' -> col 1
+    fermix_term_input_byte(inout term, 0xE4); // CJK lead -> col 3
+    fermix_term_input_byte(inout term, 0xB8); // continuation
+    fermix_term_input_byte(inout term, 0xAD); // continuation
+    if term.input_len != 4 || term.cursor_col != 3 {
+        return -18;
+    }
+    // Single Backspace must erase all 3 bytes of "中" and return cursor to col 1
+    if fermix_term_input_byte(inout term, 8) != 3 || term.input_len != 1 || term.cursor_col != 1 {
+        return -19;
+    }
+    // Erase 'A'
+    if fermix_term_input_byte(inout term, 127) != 1 || term.input_len != 0 || term.cursor_col != 0 {
+        return -20;
+    }
+
+    // 5. Cursor wrapping across viewport cols (79 cols -> 85 ASCII chars wraps once)
+    var wi: i64 = 0;
+    loop(max = 85) {
+        if wi >= 85 {
+            break;
+        }
+        fermix_term_input_byte(inout term, 120); // 'x'
+        wi = wi + 1;
+    }
+    if term.wrap_count != 1 || term.cursor_col != 6 {
+        return -21;
+    }
+    // Clear input by dispatching unknown command
+    if fermix_term_dispatch_cmd(inout term) != TERM_ERR_UNKNOWN_CMD || term.input_len != 0 {
+        return -22;
+    }
+
+    // 6. Capability-scoped command dispatch: help, caps, ls @docs, sysinfo
+    if feed_cmd_4(inout term, 104, 101, 108, 112) != TERM_CMD_HELP {
+        return -23;
+    }
+    if feed_cmd_4(inout term, 99, 97, 112, 115) != TERM_CMD_CAPS {
+        return -24;
+    }
+    // `ls @docs`
+    fermix_term_input_byte(inout term, 108); // l
+    fermix_term_input_byte(inout term, 115); // s
+    fermix_term_input_byte(inout term, 32);  // ' '
+    fermix_term_input_byte(inout term, 64);  // '@'
+    fermix_term_input_byte(inout term, 100); // d
+    fermix_term_input_byte(inout term, 111); // o
+    fermix_term_input_byte(inout term, 99);  // c
+    fermix_term_input_byte(inout term, 115); // s
+    if fermix_term_dispatch_cmd(inout term) != TERM_CMD_LS {
+        return -25;
+    }
+    // `sysinfo`
+    fermix_term_input_byte(inout term, 115);
+    fermix_term_input_byte(inout term, 121);
+    fermix_term_input_byte(inout term, 115);
+    fermix_term_input_byte(inout term, 105);
+    fermix_term_input_byte(inout term, 110);
+    fermix_term_input_byte(inout term, 102);
+    fermix_term_input_byte(inout term, 111);
+    if fermix_term_dispatch_cmd(inout term) != TERM_CMD_SYSINFO {
+        return -26;
+    }
+
+    // 7. Zero ambient root `/` and zero `sudo` enforcement
+    // `ls /` -> TERM_ERR_NO_AMBIENT_ROOT
+    fermix_term_input_byte(inout term, 108);
+    fermix_term_input_byte(inout term, 115);
+    fermix_term_input_byte(inout term, 32);
+    fermix_term_input_byte(inout term, 47); // '/'
+    if fermix_term_dispatch_cmd(inout term) != TERM_ERR_NO_AMBIENT_ROOT {
+        return -27;
+    }
+    // `sudo` -> TERM_ERR_NO_SUDO
+    if feed_cmd_4(inout term, 115, 117, 100, 111) != TERM_ERR_NO_SUDO {
+        return -28;
+    }
+    // `ls @etc` (unbound cap) -> TERM_ERR_UNKNOWN_CAP
+    fermix_term_input_byte(inout term, 108);
+    fermix_term_input_byte(inout term, 115);
+    fermix_term_input_byte(inout term, 32);
+    fermix_term_input_byte(inout term, 64);
+    fermix_term_input_byte(inout term, 101);
+    fermix_term_input_byte(inout term, 116);
+    fermix_term_input_byte(inout term, 99);
+    if fermix_term_dispatch_cmd(inout term) != TERM_ERR_UNKNOWN_CAP {
+        return -29;
+    }
+
+    // 8. Ring-buffer scrollback wrap (>64 lines) + scroll_up / scroll_down clamping
+    var line_msg: TermTextBuf = @zeroed();
+    line_msg.bytes[0] = 76;
+    line_msg.len = 1;
+    var li: i64 = 0;
+    loop(max = 70) {
+        if li >= 70 {
+            break;
+        }
+        fermix_term_push_line(inout term, inout line_msg, TERM_KIND_NORMAL);
+        li = li + 1;
+    }
+    if term.ring_count != TERM_HISTORY_LINES {
+        return -30;
+    }
+    // 64 history lines, 22 visible rows -> max scroll offset = 42
+    if fermix_term_scroll_up(inout term, 100) != 42 {
+        return -31;
+    }
+    if fermix_term_scroll_down(inout term, 12) != 30 {
+        return -32;
+    }
+    if fermix_term_scroll_down(inout term, 50) != 0 {
+        return -33;
+    }
+
+    // 9. `clear` resets scrollback ring
+    fermix_term_input_byte(inout term, 99);
+    fermix_term_input_byte(inout term, 108);
+    fermix_term_input_byte(inout term, 101);
+    fermix_term_input_byte(inout term, 97);
+    fermix_term_input_byte(inout term, 114);
+    if fermix_term_dispatch_cmd(inout term) != TERM_CMD_CLEAR || term.ring_count != 0 || term.scroll_offset != 0 {
+        return -34;
+    }
+    if term.cmd_executed != 5 {
+        return -35;
+    }
+    return 0;
+}

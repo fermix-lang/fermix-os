@@ -25,6 +25,8 @@
 #include "smp.h"
 #include "vfs.h"
 #include "fmxpkg.h"
+#include "panel.h"
+#include "terminal.h"
 #include "virtio.h"
 #include "virtio_net.h"
 #include "vmm.h"
@@ -3085,6 +3087,26 @@ void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
         fermix_os_panic("P1 FMXPKG zero-copy parser self-test failed");
     }
     fermix_os_serial_write("[fermix-os] P1 FMXPKG ok | self_test=1 PASS\n");
+
+    /* Issue #20 · D2: Pure-Fermix top-bar panel service self-test */
+    int64_t panel_rc = fermix_panel_self_test();
+    if (panel_rc != 0) {
+        fermix_os_serial_write("[fermix-os] D2 PANEL self_test FAILED rc=");
+        serial_write_i64(panel_rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("D2 PANEL self-test failed");
+    }
+    fermix_os_serial_write("[fermix-os] D2 PANEL ok | tabs=8 launchers=4 hit_test=1 telemetry=4P4LPE PASS\n");
+
+    /* Issue #20 · D2: Pure-Fermix windowed UTF-8 capability terminal self-test */
+    int64_t term_rc = fermix_terminal_self_test();
+    if (term_rc != 0) {
+        fermix_os_serial_write("[fermix-os] D2 TERMINAL self_test FAILED rc=");
+        serial_write_i64(term_rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("D2 TERMINAL self-test failed");
+    }
+    fermix_os_serial_write("[fermix-os] D2 TERMINAL ok | viewports=2 utf8_bs=1 scrollback=64 cap_cmds=5 no_root=1 PASS\n");
 
     /* M0 baseline pure-Fermix entry point verification */
     int64_t total_frames = fermix_os_total_frames();

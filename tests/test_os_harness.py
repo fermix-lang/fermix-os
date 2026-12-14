@@ -33,6 +33,7 @@ class FermixOsHarnessTests(unittest.TestCase):
         self.assertIn("sched", qemu_build.KERNEL_MODULES)
         self.assertIn("spsc", qemu_build.KERNEL_MODULES)
         self.assertIn("virtio", qemu_build.KERNEL_MODULES)
+        self.assertIn("proc", qemu_build.KERNEL_MODULES)
         self.assertFalse((ROOT / "boot" / "freestanding_shim").exists())
         for mod in qemu_build.KERNEL_MODULES:
             self.assertTrue((ROOT / "kernel" / "src" / f"{mod}.fmx").is_file())

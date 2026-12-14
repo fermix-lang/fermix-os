@@ -1,8 +1,9 @@
 module fermix_os_vmm;
 
-// Fermix OS (K3) — Pure-Fermix 4-Level x86_64 Page Table Manager (VMM).
+// Fermix OS (K3 / K10) — Pure-Fermix 4-Level x86_64 Page Table Manager (VMM).
 // Zero raw(FFI), zero extern "C", zero libc.
-// Manages PML4 -> PDPT -> PD -> PT with strict W^X enforcement:
+// Manages PML4 -> PDPT -> PD -> PT with strict W^X enforcement and per-process
+// independent CR3/PML4 address spaces sharing supervisor-only kernel mappings:
 //   PERM_RX    (1): .text          -> Present (R + X, Writable=0, NX=0)
 //   PERM_RO_NX (2): .rodata        -> Present | NX (R, Writable=0, NX=1)
 //   PERM_RW_NX (3): .data/stack    -> Present | Writable | NX (R + W, NX=1)
@@ -145,6 +146,50 @@ export "C" fn fermix_vmm_init(inout vmm: VmmPageTables, phys_base: i64) -> i64 {
     }
     vmm.pool_phys_base = phys_base;
     vmm.used_tables = 1; // Table 0 is PML4
+    return 0;
+}
+
+export "C" fn fermix_vmm_cr3(inout vmm: VmmPageTables) -> i64 {
+    return vmm.pool_phys_base;
+}
+
+// K10: Allocate an independent per-process PML4 + PDPT that shares the kernel
+// [0, 1 GiB) page directory as supervisor-only (USER=0), while keeping all
+// user-space page tables (PDPT[1..511], e.g. 0x40000000+) completely isolated.
+export "C" fn fermix_vmm_clone_kernel(
+    inout dst: VmmPageTables,
+    inout kernel_vmm: VmmPageTables,
+    dst_phys_base: i64
+) -> i64 {
+    if dst_phys_base == kernel_vmm.pool_phys_base {
+        return -1;
+    }
+    if fermix_vmm_init(inout dst, dst_phys_base) != 0 {
+        return -1;
+    }
+    let k_pdpt_t: i64 = child_table_index(kernel_vmm.pool_phys_base, kernel_vmm.entries[0]);
+    if k_pdpt_t < 0 {
+        return -2;
+    }
+    let k_pdpt0: u64 = kernel_vmm.entries[k_pdpt_t * ENTRIES_PER_TABLE];
+    if (k_pdpt0 & pte_present()) == 0 {
+        return -3;
+    }
+
+    let dst_pdpt_t: i64 = alloc_table(inout dst);
+    if dst_pdpt_t < 0 {
+        return -4;
+    }
+    let dst_pdpt_phys: u64 = (dst.pool_phys_base + dst_pdpt_t * PAGE_SIZE) as u64;
+    // PML4[0] allows user traversal into PDPT[1..511]; PDPT[0] strips USER so
+    // Ring-3 cannot access [0, 1 GiB) kernel space while Ring-0 syscalls can.
+    dst.entries[0] = dst_pdpt_phys | pte_present() | pte_writable() | pte_user();
+
+    var shared_kernel_pd: u64 = k_pdpt0;
+    if (shared_kernel_pd & pte_user()) != 0 {
+        shared_kernel_pd = shared_kernel_pd ^ pte_user();
+    }
+    dst.entries[dst_pdpt_t * ENTRIES_PER_TABLE] = shared_kernel_pd;
     return 0;
 }
 
@@ -317,6 +362,49 @@ export "C" fn fermix_vmm_get_pte(inout vmm: VmmPageTables, virt: i64) -> u64 {
         return 0;
     }
     return vmm.entries[pt_t * ENTRIES_PER_TABLE + pt_i];
+}
+
+export "C" fn fermix_vmm_verify_isolated(
+    inout proc_a: VmmPageTables,
+    inout proc_b: VmmPageTables,
+    inout kernel_vmm: VmmPageTables,
+    user_va: i64
+) -> i64 {
+    let cr3_a: i64 = proc_a.pool_phys_base;
+    let cr3_b: i64 = proc_b.pool_phys_base;
+    let cr3_k: i64 = kernel_vmm.pool_phys_base;
+    if cr3_a <= 0 || cr3_b <= 0 || cr3_k <= 0 {
+        return -1;
+    }
+    if cr3_a == cr3_b || cr3_a == cr3_k || cr3_b == cr3_k {
+        return -2;
+    }
+    let pa_a: i64 = fermix_vmm_translate(inout proc_a, user_va);
+    let pa_b: i64 = fermix_vmm_translate(inout proc_b, user_va);
+    if pa_a < 0 || pa_b < 0 {
+        return -3;
+    }
+    if pa_a == pa_b {
+        return -4;
+    }
+    let p: u64 = pte_present();
+    let w: u64 = pte_writable();
+    let u: u64 = pte_user();
+    let nx: u64 = pte_nx();
+    let pte_a: u64 = fermix_vmm_get_pte(inout proc_a, user_va);
+    let pte_b: u64 = fermix_vmm_get_pte(inout proc_b, user_va);
+    if (pte_a & p) == 0 || (pte_a & u) == 0 || (pte_b & p) == 0 || (pte_b & u) == 0 {
+        return -5;
+    }
+    // Strict W^X check on both process mappings: forbid Writable && !NX.
+    if ((pte_a & w) != 0 && (pte_a & nx) == 0) || ((pte_b & w) != 0 && (pte_b & nx) == 0) {
+        return -6;
+    }
+    // Kernel address space must not map this isolated user VA.
+    if fermix_vmm_translate(inout kernel_vmm, user_va) >= 0 {
+        return -7;
+    }
+    return 0;
 }
 
 export "C" fn fermix_vmm_verify_wx(inout vmm: VmmPageTables, text_va: i64, rodata_va: i64, data_va: i64, test_va: i64, test_pa: i64) -> i64 {

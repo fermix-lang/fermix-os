@@ -13,6 +13,7 @@
 #include "heap.h"
 #include "kmain.h"
 #include "pmm.h"
+#include "proc.h"
 #include "sched.h"
 #include "spsc.h"
 #include "cap.h"
@@ -143,6 +144,18 @@ static volatile uint64_t g_syscall_count = 0;
 static CapTable g_ring3_caps __attribute__((aligned(64)));
 static NetDriverV2 g_ring3_drv __attribute__((aligned(64)));
 static Elf64Image g_ring3_elf_img __attribute__((aligned(64)));
+
+/* K10 per-process isolated CR3/PML4 + pure-Fermix ProcessManager state. */
+static ProcessManager g_proc_mgr __attribute__((aligned(64)));
+static VmmPageTables g_proc_vmm_a __attribute__((aligned(4096)));
+static VmmPageTables g_proc_vmm_b __attribute__((aligned(4096)));
+static uint8_t g_kthread_syscall_stacks[K5_MAX_THREADS][K5_STACK_SIZE] __attribute__((aligned(16)));
+static uint64_t g_kthread_r3_krsp[K5_MAX_THREADS];
+static uint64_t g_kthread_r3_ursp[K5_MAX_THREADS];
+static int64_t g_kthread_r3_exit[K5_MAX_THREADS];
+static bool g_k10_ring3_sched_active = false;
+static uint64_t g_k10_proc_entry_va[K5_MAX_THREADS];
+static uint64_t g_k10_proc_user_rsp[K5_MAX_THREADS];
 static volatile uint64_t g_k6_prod_csum = 0;
 static volatile uint64_t g_k6_cons_csum = 0;
 static volatile uint64_t g_k6_produced = 0;
@@ -705,11 +718,34 @@ static void init_and_verify_k4_heap(void) {
     fermix_os_serial_write("[fermix-os] K4 HEAP ok | slab+coalesce+oob+double_free PASS\n");
 }
 
-/* K5: Kernel thread context-switch & PIT-driven round-robin scheduler helpers. */
+/* K5/K10: Kernel thread & per-process CR3 context-switch helpers. */
+static void kthread_prepare_switch_state(int64_t prev, int64_t next) {
+    if (g_k10_ring3_sched_active) {
+        g_kthread_r3_krsp[prev] = g_ring3_kernel_rsp;
+        g_kthread_r3_ursp[prev] = g_ring3_user_rsp;
+        g_kthread_r3_exit[prev] = g_ring3_exit_code;
+
+        g_ring3_kernel_rsp = g_kthread_r3_krsp[next];
+        g_ring3_user_rsp = g_kthread_r3_ursp[next];
+        g_ring3_exit_code = g_kthread_r3_exit[next];
+        g_syscall_stack_top = (uint64_t)(uintptr_t)(&g_kthread_syscall_stacks[next][K5_STACK_SIZE]);
+
+        int64_t next_pid = (next == 0) ? 0 : fermix_proc_find_by_tid(&g_proc_mgr, next);
+        if (next_pid >= 0) {
+            (void)fermix_proc_switch(&g_proc_mgr, next_pid);
+        }
+    }
+    int64_t next_cr3 = fermix_sched_get_cr3(&g_sched, next);
+    if (next_cr3 > 0) {
+        write_cr3((uint64_t)next_cr3);
+    }
+}
+
 static void kthread_yield_locked(void) {
     int64_t prev = fermix_sched_current(&g_sched);
     int64_t next = fermix_sched_yield(&g_sched);
     if (next >= 0 && next < K5_MAX_THREADS && prev >= 0 && prev < K5_MAX_THREADS && next != prev) {
+        kthread_prepare_switch_state(prev, next);
         fmx_context_switch(&g_kthread_rsp[prev], g_kthread_rsp[next]);
     }
 }
@@ -721,6 +757,7 @@ static void kthread_yield_locked(void) {
     if (next < 0 || next >= K5_MAX_THREADS || prev < 0 || prev >= K5_MAX_THREADS || next == prev) {
         fermix_os_panic("K5 SCHED exited with no runnable thread");
     }
+    kthread_prepare_switch_state(prev, next);
     fmx_context_switch(&g_kthread_rsp[prev], g_kthread_rsp[next]);
     fermix_os_panic("K5 SCHED resumed an exited thread");
 }
@@ -1210,6 +1247,26 @@ int64_t x86_64_syscall_dispatch(uint64_t num, uint64_t arg0, uint64_t arg1, uint
         }
         return (int64_t)msg.result;
     }
+    if (num == 2ULL) {
+        /* SYS_YIELD: cooperative yield with hardware CR3 address-space switch. */
+        kthread_yield_locked();
+        return 0;
+    }
+    if (num == 3ULL) {
+        /* SYS_IPC_SEND(cap_slot=arg0, cap_gen=arg1, payload=arg2). */
+        int64_t pid = fermix_proc_current(&g_proc_mgr);
+        return fermix_proc_ipc_send(&g_proc_mgr, pid, (int64_t)arg0, (uint32_t)arg1, arg2);
+    }
+    if (num == 4ULL) {
+        /* SYS_IPC_RECV(cap_slot=arg0, cap_gen=arg1) -> payload or negative error. */
+        int64_t pid = fermix_proc_current(&g_proc_mgr);
+        uint64_t payload = 0ULL;
+        int64_t sender = fermix_proc_ipc_recv(&g_proc_mgr, pid, (int64_t)arg0, (uint32_t)arg1, &payload);
+        if (sender < 0) {
+            return sender;
+        }
+        return (int64_t)payload;
+    }
     if (num == 60ULL) {
         /* SYS_EXIT: exit code already recorded by syscall_entry. */
         return (int64_t)arg0;
@@ -1377,6 +1434,298 @@ static void init_and_verify_k9_hot_upgrade(void) {
     );
 }
 
+static void build_custom_elf64_image(
+    Elf64Image *img,
+    uint64_t vaddr,
+    uint32_t p_flags,
+    const uint8_t *code,
+    size_t code_len
+) {
+    memset(img, 0, sizeof(*img));
+    uint8_t *b = img->bytes;
+    b[0] = 0x7F; b[1] = 'E'; b[2] = 'L'; b[3] = 'F';
+    b[4] = 2; /* ELFCLASS64 */
+    b[5] = 1; /* ELFDATA2LSB */
+    b[6] = 1; /* EV_CURRENT */
+    write_le16(b, 16, 2U);      /* e_type = ET_EXEC */
+    write_le16(b, 18, 62U);     /* e_machine = EM_X86_64 */
+    write_le32(b, 20, 1U);      /* e_version = 1 */
+    write_le64(b, 24, vaddr);   /* e_entry */
+    write_le64(b, 32, 64ULL);   /* e_phoff */
+    write_le16(b, 52, 64U);     /* e_ehsize */
+    write_le16(b, 54, 56U);     /* e_phentsize */
+    write_le16(b, 56, 1U);      /* e_phnum */
+
+    write_le32(b, 64, 1U);              /* p_type = PT_LOAD */
+    write_le32(b, 68, p_flags);         /* p_flags */
+    write_le64(b, 72, 128ULL);          /* p_offset */
+    write_le64(b, 80, vaddr);           /* p_vaddr */
+    write_le64(b, 88, vaddr);           /* p_paddr */
+    write_le64(b, 96, (uint64_t)code_len); /* p_filesz */
+    write_le64(b, 104, 4096ULL);        /* p_memsz */
+    write_le64(b, 112, 4096ULL);        /* p_align */
+
+    memcpy(b + 128U, code, code_len);
+    img->len = (int64_t)(128U + code_len);
+}
+
+static void k10_copy_to_phys_frame(int64_t phys_addr, const uint8_t *src_data, size_t len) {
+    const int64_t tmp_va = 0x00443000LL;
+    if (fermix_vmm_map_4k(&g_vmm, tmp_va, phys_addr, 3) != 0) {
+        fermix_os_panic("K10 temp frame map failed");
+    }
+    invlpg_addr((uint64_t)tmp_va);
+    memset((void *)(uintptr_t)tmp_va, 0, 4096U);
+    if (src_data != nullptr && len > 0U) {
+        memcpy((void *)(uintptr_t)tmp_va, src_data, len);
+    }
+    (void)fermix_vmm_unmap_4k(&g_vmm, tmp_va);
+    invlpg_addr((uint64_t)tmp_va);
+}
+
+static uint64_t k10_read_u64_phys_frame(int64_t phys_addr) {
+    const int64_t tmp_va = 0x00443000LL;
+    if (fermix_vmm_map_4k(&g_vmm, tmp_va, phys_addr, 3) != 0) {
+        fermix_os_panic("K10 temp frame read map failed");
+    }
+    invlpg_addr((uint64_t)tmp_va);
+    uint64_t val = *(const volatile uint64_t *)(const void *)(uintptr_t)tmp_va;
+    (void)fermix_vmm_unmap_4k(&g_vmm, tmp_va);
+    invlpg_addr((uint64_t)tmp_va);
+    return val;
+}
+
+static void k10_proc_thread_entry(int64_t tid) {
+    int64_t pid = fermix_proc_find_by_tid(&g_proc_mgr, tid);
+    if (pid <= 0) {
+        fermix_os_panic("K10 proc thread missing PID");
+    }
+    int64_t code = hal_enter_ring3(g_k10_proc_entry_va[tid], g_k10_proc_user_rsp[tid]);
+    if (fermix_proc_exit(&g_proc_mgr, pid, code) != 0) {
+        fermix_os_panic("K10 fermix_proc_exit failed");
+    }
+}
+
+static void init_and_verify_k10_proc(void) {
+    /* 1. Pure-Fermix K10 ProcessManager unit self-test. */
+    int64_t unit_rc = fermix_proc_self_test();
+    if (unit_rc != 0) {
+        fermix_os_serial_write("[fermix-os] K10 PROC unit self-test failed rc=");
+        serial_write_i64(unit_rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("K10 PROC unit self-test failed");
+    }
+
+    const uint64_t user_code_va = 0x40000000ULL;
+    const uint64_t user_data_va = 0x40001000ULL;
+    const uint64_t user_stack_va = 0x40002000ULL;
+    const uint64_t user_rsp_top = user_stack_va + 4080ULL;
+
+    /* Real x86_64 Ring-3 ELF64 Proc A:
+     *   writes 0xCAFE0001 to 0x40001000 -> SYS_YIELD -> reads back 0xCAFE0001 ->
+     *   proves ungranted slot 1 returns -4 (REVOKED) -> proves WRITE-only slot 0 rejects
+     *   SYS_IPC_RECV with -6 (DENIED) -> SYS_IPC_SEND(0, 1, 0xCAFE0001) -> SYS_EXIT(41).
+     */
+    static const uint8_t k_proc_a_code[142] = {
+        0x41, 0xBC, 0x00, 0x10, 0x00, 0x40, 0x41, 0xBD, 0x01, 0x00, 0xFE, 0xCA,
+        0x4D, 0x89, 0x2C, 0x24, 0xB8, 0x02, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x4D,
+        0x8B, 0x34, 0x24, 0x4D, 0x39, 0xEE, 0x75, 0x52, 0xB8, 0x03, 0x00, 0x00,
+        0x00, 0xBF, 0x01, 0x00, 0x00, 0x00, 0xBE, 0x01, 0x00, 0x00, 0x00, 0x4C,
+        0x89, 0xF2, 0x0F, 0x05, 0x48, 0x83, 0xF8, 0xFC, 0x75, 0x46, 0xB8, 0x04,
+        0x00, 0x00, 0x00, 0x31, 0xFF, 0xBE, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x05,
+        0x48, 0x83, 0xF8, 0xFA, 0x75, 0x32, 0xB8, 0x03, 0x00, 0x00, 0x00, 0x31,
+        0xFF, 0xBE, 0x01, 0x00, 0x00, 0x00, 0x4C, 0x89, 0xF2, 0x0F, 0x05, 0x48,
+        0x85, 0xC0, 0x75, 0x1C, 0xBF, 0x29, 0x00, 0x00, 0x00, 0xB8, 0x3C, 0x00,
+        0x00, 0x00, 0x0F, 0x05, 0x0F, 0x0B, 0xBF, 0x65, 0x00, 0x00, 0x00, 0xB8,
+        0x3C, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x0F, 0x0B, 0xBF, 0x66, 0x00, 0x00,
+        0x00, 0xB8, 0x3C, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x0F, 0x0B,
+    };
+
+    /* Real x86_64 Ring-3 ELF64 Proc B (mapped at the EXACT SAME virtual addresses!):
+     *   verifies *(0x40001000) == 0 -> writes 0xBEEF0002 to 0x40001000 -> SYS_YIELD ->
+     *   reads back 0xBEEF0002 -> proves ungranted slot 1 returns -4 (REVOKED) ->
+     *   proves READ-only slot 0 rejects SYS_IPC_SEND with -6 (DENIED) ->
+     *   SYS_IPC_RECV(0, 1) == 0xCAFE0001 -> SYS_EXIT(42).
+     */
+    static const uint8_t k_proc_b_code[168] = {
+        0x41, 0xBC, 0x00, 0x10, 0x00, 0x40, 0x49, 0x8B, 0x04, 0x24, 0x48, 0x85,
+        0xC0, 0x75, 0x6F, 0x41, 0xBD, 0x02, 0x00, 0xEF, 0xBE, 0x4D, 0x89, 0x2C,
+        0x24, 0xB8, 0x02, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x4D, 0x8B, 0x34, 0x24,
+        0x4D, 0x39, 0xEE, 0x75, 0x63, 0xB8, 0x04, 0x00, 0x00, 0x00, 0xBF, 0x01,
+        0x00, 0x00, 0x00, 0xBE, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x48, 0x83,
+        0xF8, 0xFC, 0x75, 0x5A, 0xB8, 0x03, 0x00, 0x00, 0x00, 0x31, 0xFF, 0xBE,
+        0x01, 0x00, 0x00, 0x00, 0x4C, 0x89, 0xEA, 0x0F, 0x05, 0x48, 0x83, 0xF8,
+        0xFA, 0x75, 0x43, 0xB8, 0x04, 0x00, 0x00, 0x00, 0x31, 0xFF, 0xBE, 0x01,
+        0x00, 0x00, 0x00, 0x0F, 0x05, 0x41, 0xBE, 0x01, 0x00, 0xFE, 0xCA, 0x4C,
+        0x39, 0xF0, 0x75, 0x2A, 0xBF, 0x2A, 0x00, 0x00, 0x00, 0xB8, 0x3C, 0x00,
+        0x00, 0x00, 0x0F, 0x05, 0x0F, 0x0B, 0xBF, 0x6F, 0x00, 0x00, 0x00, 0xB8,
+        0x3C, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x0F, 0x0B, 0xBF, 0x70, 0x00, 0x00,
+        0x00, 0xB8, 0x3C, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x0F, 0x0B, 0xBF, 0x71,
+        0x00, 0x00, 0x00, 0xB8, 0x3C, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x0F, 0x0B,
+    };
+
+    /* 2. Clone two independent per-process CR3/PML4s sharing supervisor-only kernel mappings. */
+    int64_t kernel_cr3 = fermix_vmm_cr3(&g_vmm);
+    int64_t cr3_a = (int64_t)(uintptr_t)&g_proc_vmm_a.entries[0];
+    int64_t cr3_b = (int64_t)(uintptr_t)&g_proc_vmm_b.entries[0];
+    if (fermix_vmm_clone_kernel(&g_proc_vmm_a, &g_vmm, cr3_a) != 0 ||
+        fermix_vmm_clone_kernel(&g_proc_vmm_b, &g_vmm, cr3_b) != 0) {
+        fermix_os_panic("K10 VMM per-process PML4 clone failed");
+    }
+
+    /* 3. Parse both Ring-3 ELF64 executables with strict W^X enforcement. */
+    Elf64LoadPlan plan_a;
+    Elf64LoadPlan plan_b;
+    build_custom_elf64_image(&g_ring3_elf_img, user_code_va, 5U, k_proc_a_code, sizeof(k_proc_a_code));
+    if (fermix_elf64_parse(&g_ring3_elf_img, &plan_a) != 0 || plan_a.vmm_perm != 5) {
+        fermix_os_panic("K10 ELF64 parse Proc A failed");
+    }
+    int64_t code_pa_a = fermix_pmm_alloc(&g_pmm);
+    int64_t data_pa_a = fermix_pmm_alloc(&g_pmm);
+    int64_t stack_pa_a = fermix_pmm_alloc(&g_pmm);
+    if (code_pa_a <= 0 || data_pa_a <= 0 || stack_pa_a <= 0) {
+        fermix_os_panic("K10 PMM alloc Proc A failed");
+    }
+    k10_copy_to_phys_frame(code_pa_a, g_ring3_elf_img.bytes + plan_a.seg_offset, (size_t)plan_a.seg_filesz);
+    k10_copy_to_phys_frame(data_pa_a, nullptr, 0U);
+    k10_copy_to_phys_frame(stack_pa_a, nullptr, 0U);
+
+    build_custom_elf64_image(&g_ring3_elf_img, user_code_va, 5U, k_proc_b_code, sizeof(k_proc_b_code));
+    if (fermix_elf64_parse(&g_ring3_elf_img, &plan_b) != 0 || plan_b.vmm_perm != 5) {
+        fermix_os_panic("K10 ELF64 parse Proc B failed");
+    }
+    int64_t code_pa_b = fermix_pmm_alloc(&g_pmm);
+    int64_t data_pa_b = fermix_pmm_alloc(&g_pmm);
+    int64_t stack_pa_b = fermix_pmm_alloc(&g_pmm);
+    if (code_pa_b <= 0 || data_pa_b <= 0 || stack_pa_b <= 0) {
+        fermix_os_panic("K10 PMM alloc Proc B failed");
+    }
+    k10_copy_to_phys_frame(code_pa_b, g_ring3_elf_img.bytes + plan_b.seg_offset, (size_t)plan_b.seg_filesz);
+    k10_copy_to_phys_frame(data_pa_b, nullptr, 0U);
+    k10_copy_to_phys_frame(stack_pa_b, nullptr, 0U);
+
+    /* 4. Map identical user VAs in isolated PML4s with strict W^X (RX code, RW+NX data/stack). */
+    if (fermix_vmm_map_4k(&g_proc_vmm_a, (int64_t)user_code_va, code_pa_a, 5) != 0 ||
+        fermix_vmm_map_4k(&g_proc_vmm_a, (int64_t)user_data_va, data_pa_a, 7) != 0 ||
+        fermix_vmm_map_4k(&g_proc_vmm_a, (int64_t)user_stack_va, stack_pa_a, 7) != 0 ||
+        fermix_vmm_map_4k(&g_proc_vmm_b, (int64_t)user_code_va, code_pa_b, 5) != 0 ||
+        fermix_vmm_map_4k(&g_proc_vmm_b, (int64_t)user_data_va, data_pa_b, 7) != 0 ||
+        fermix_vmm_map_4k(&g_proc_vmm_b, (int64_t)user_stack_va, stack_pa_b, 7) != 0) {
+        fermix_os_panic("K10 VMM map isolated user pages failed");
+    }
+    if (fermix_vmm_verify_isolated(&g_proc_vmm_a, &g_proc_vmm_b, &g_vmm, (int64_t)user_code_va) != 0 ||
+        fermix_vmm_verify_isolated(&g_proc_vmm_a, &g_proc_vmm_b, &g_vmm, (int64_t)user_data_va) != 0) {
+        fermix_os_panic("K10 VMM isolation verification failed");
+    }
+
+    /* 5. Initialize ProcessManager + KernelScheduler; parent holds 2 caps, grants ONLY attenuated IPC0. */
+    if (fermix_proc_init(&g_proc_mgr, kernel_cr3) != 0) {
+        fermix_os_panic("K10 ProcessManager init failed");
+    }
+    int64_t p_ipc0 = fermix_proc_cap_mint(&g_proc_mgr, 0, 5U, 0ULL, 1U | 2U | 8U);
+    int64_t p_ipc1 = fermix_proc_cap_mint(&g_proc_mgr, 0, 5U, 1ULL, 1U | 2U | 8U);
+    if (p_ipc0 != 0 || p_ipc1 != 1) {
+        fermix_os_panic("K10 parent cap mint failed");
+    }
+    uint32_t p_gen0 = fermix_proc_cap_gen(&g_proc_mgr, 0, p_ipc0);
+
+    if (fermix_sched_init(&g_sched, 1) != 0 || fermix_sched_set_cr3(&g_sched, 0, kernel_cr3) != 0) {
+        fermix_os_panic("K10 scheduler init failed");
+    }
+    int64_t tid_a = fermix_sched_spawn(&g_sched, 1);
+    int64_t tid_b = fermix_sched_spawn(&g_sched, 1);
+    if (tid_a != 1 || tid_b != 2 ||
+        fermix_sched_set_cr3(&g_sched, tid_a, cr3_a) != 0 ||
+        fermix_sched_set_cr3(&g_sched, tid_b, cr3_b) != 0) {
+        fermix_os_panic("K10 scheduler thread spawn/CR3 bind failed");
+    }
+
+    int64_t pid_a = fermix_proc_spawn(&g_proc_mgr, 0, tid_a, cr3_a, plan_a.entry_va, user_rsp_top, 1);
+    int64_t pid_b = fermix_proc_spawn(&g_proc_mgr, 0, tid_b, cr3_b, plan_b.entry_va, user_rsp_top, 1);
+    if (pid_a != 1 || pid_b != 2) {
+        fermix_os_panic("K10 fermix_proc_spawn failed");
+    }
+    /* Strict zero-ambient-inheritance check: newly spawned children start with 0 caps. */
+    if (fermix_proc_cap_count(&g_proc_mgr, pid_a) != 0 ||
+        fermix_proc_cap_count(&g_proc_mgr, pid_b) != 0) {
+        fermix_os_panic("K10 child inherited ambient capabilities");
+    }
+    /* Explicitly grant attenuated IPC0 handles (Proc A = WRITE-only, Proc B = READ-only). */
+    if (fermix_proc_cap_grant(&g_proc_mgr, 0, p_ipc0, p_gen0, pid_a, 2U) != 0 ||
+        fermix_proc_cap_grant(&g_proc_mgr, 0, p_ipc0, p_gen0, pid_b, 1U) != 0) {
+        fermix_os_panic("K10 attenuated cap grant failed");
+    }
+
+    g_k10_proc_entry_va[tid_a] = plan_a.entry_va;
+    g_k10_proc_user_rsp[tid_a] = user_rsp_top;
+    g_k10_proc_entry_va[tid_b] = plan_b.entry_va;
+    g_k10_proc_user_rsp[tid_b] = user_rsp_top;
+    kthread_prepare_stack(tid_a, k10_proc_thread_entry);
+    kthread_prepare_stack(tid_b, k10_proc_thread_entry);
+
+    /* 6. Run both Ring-3 ELF64 processes concurrently across hardware CR3 switches. */
+    g_syscall_stack_top = (uint64_t)(uintptr_t)(&g_kthread_syscall_stacks[0][K5_STACK_SIZE]);
+    g_k10_ring3_sched_active = true;
+    for (;;) {
+        __asm__ volatile("cli" : : : "memory");
+        if (fermix_sched_pending_workers(&g_sched) == 0) {
+            break;
+        }
+        kthread_yield_locked();
+    }
+    g_k10_ring3_sched_active = false;
+    write_cr3((uint64_t)kernel_cr3);
+
+    int64_t sched_reaped = fermix_sched_reap(&g_sched);
+    if (sched_reaped != 2) {
+        fermix_os_panic("K10 scheduler reap mismatch");
+    }
+
+    /* 7. Reap both exited Ring-3 processes via wait() and verify physical page isolation. */
+    int64_t status_a = -1;
+    int64_t status_b = -1;
+    if (fermix_proc_wait(&g_proc_mgr, 0, pid_a, &status_a) != 0 ||
+        fermix_proc_wait(&g_proc_mgr, 0, pid_b, &status_b) != 0) {
+        fermix_os_panic("K10 fermix_proc_wait failed");
+    }
+    if (status_a != 41 || status_b != 42) {
+        fermix_os_serial_write("[fermix-os] K10 PROC unexpected exit codes a=");
+        serial_write_i64(status_a);
+        fermix_os_serial_write(" b=");
+        serial_write_i64(status_b);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("K10 Ring-3 process verification failed");
+    }
+    if (fermix_proc_wait(&g_proc_mgr, 0, pid_a, &status_a) == 0) {
+        fermix_os_panic("K10 double wait unexpectedly succeeded");
+    }
+
+    uint64_t phys_val_a = k10_read_u64_phys_frame(data_pa_a);
+    uint64_t phys_val_b = k10_read_u64_phys_frame(data_pa_b);
+    if (phys_val_a != 0xCAFE0001ULL || phys_val_b != 0xBEEF0002ULL) {
+        fermix_os_panic("K10 physical memory isolation readback mismatch");
+    }
+
+    (void)fermix_pmm_free(&g_pmm, code_pa_a);
+    (void)fermix_pmm_free(&g_pmm, data_pa_a);
+    (void)fermix_pmm_free(&g_pmm, stack_pa_a);
+    (void)fermix_pmm_free(&g_pmm, code_pa_b);
+    (void)fermix_pmm_free(&g_pmm, data_pa_b);
+    (void)fermix_pmm_free(&g_pmm, stack_pa_b);
+
+    fermix_os_serial_write("[fermix-os] K10 PROC ok | procs=2 cr3_isolated=1 no_ambient_cap=1 cr3_switches=");
+    serial_write_i64(fermix_sched_cr3_switches(&g_sched));
+    fermix_os_serial_write(" ipc_cap=");
+    serial_write_hex64(phys_val_a);
+    fermix_os_serial_write(" wait_rc=");
+    serial_write_i64(status_a);
+    fermix_os_serial_write("/");
+    serial_write_i64(status_b);
+    fermix_os_serial_write(" reaped=");
+    serial_write_i64(fermix_proc_reaped(&g_proc_mgr));
+    fermix_os_serial_write(" PASS\n");
+}
+
 void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
     serial_init();
     fermix_os_serial_write("[fermix-os] x86_64 long mode active\n");
@@ -1412,6 +1761,9 @@ void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
 
     /* K9 + #11 D1-D3: "FMX1" Resilient ABI Live Driver Hot-Upgrade + 3-Domain IsolationDomain */
     init_and_verify_k9_hot_upgrade();
+
+    /* M4 · K10: Per-process independent CR3/PML4 + pure-Fermix multi-process lifecycle */
+    init_and_verify_k10_proc();
 
     /* M0 baseline pure-Fermix entry point verification */
     int64_t total_frames = fermix_os_total_frames();

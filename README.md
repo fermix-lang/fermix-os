@@ -40,6 +40,7 @@ Following the classic GNU architectural split, `fermix-lang` separates the compi
 | [`kernel/src/cap.fmx`](kernel/src/cap.fmx) | M3 · #11 C1–C4 | Pure capability-based security kernel (`CapTable`, monotonic attenuation, `sink` delegation, O(1) generational revocation, `DirCap` confinement, ephemeral burn; zero `uid`/`root`) |
 | [`kernel/src/elf64.fmx`](kernel/src/elf64.fmx) | M3 · K8 | Minimal ELF64 `x86_64` executable validator and W^X `PT_LOAD` loader |
 | [`kernel/src/domain_drv.fmx`](kernel/src/domain_drv.fmx) | M3 · K9 & #11 D1–D3 | Pluggable `IsolationDomain` (`BareMetal` / `Hardware` / `Language`) and `"FMX1"` resilient ABI live kernel driver hot-upgrade |
+| [`kernel/src/proc.fmx`](kernel/src/proc.fmx) | M4 · K10 | Per-process independent `CR3`/PML4 multi-process lifecycle (`spawn`, `exit`, `wait`), zero-ambient-inheritance `CapTable`, attenuated parent-to-child grants, and capability-gated IPC |
 
 ## Quick Start (Linux / WSL with GCC & QEMU)
 

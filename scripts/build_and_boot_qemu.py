@@ -22,6 +22,7 @@ KERNEL_MODULES: tuple[str, ...] = (
     "cap",
     "elf64",
     "domain_drv",
+    "proc",
     "kmain",
 )
 
@@ -41,6 +42,8 @@ EXPECTED_SERIAL_LINES: tuple[str, ...] = (
     "[fermix-os] M1 ok | K1=IDT K2=PMM K3=VMM K4=HEAP PASS",
     "[fermix-os] K8 RING3 ok | elf64_wx=1 cpl=3 syscalls=2 cap_ping=0x54790e79 PASS",
     "[fermix-os] K9 HOT-UPGRADE ok | fmx1_vwt=1 v1->v2_pkts=16->32 domains=bare/hw/lang PASS",
+    "[fermix-os] K10 PROC ok | procs=2 cr3_isolated=1 no_ambient_cap=1 cr3_switches=",
+    "ipc_cap=0xcafe0001 wait_rc=41/42 reaped=2 PASS",
     "[fermix-os] M2 ok | K5=SCHED K6=SPSC+VIRTIO K7=FREESTANDING PASS",
     "[fermix-os] M3 ok | K8=RING3+SYSCALL+ELF64 K9=FMX1_HOT_UPGRADE CAP=PURE_CAP+DOMAINS PASS",
     "[fermix-os] boot ok | fermix_kmain=0x464d5830 | frames=256 PASS",

@@ -1,10 +1,11 @@
 module fermix_os_sched;
 
-// Fermix OS (K5) — Pure-Fermix Kernel Thread Control Block & Round-Robin Scheduler.
+// Fermix OS (K5 / K10) — Pure-Fermix Kernel Thread Control Block & Round-Robin Scheduler.
 // Zero raw(FFI), zero extern "C", zero libc.
-// Manages fixed-capacity kernel threads (slot 0 = bootstrap/driver thread,
-// slots 1..7 = kernel worker threads) with deterministic round-robin scheduling,
-// PIT tick accounting, quantum tracking, work interleaving trace, and thread reaping.
+// Manages fixed-capacity kernel/process threads (slot 0 = bootstrap/driver thread,
+// slots 1..7 = worker/process threads) with deterministic round-robin scheduling,
+// PIT tick accounting, quantum tracking, per-thread CR3 address-space tracking,
+// work interleaving trace, and thread reaping.
 
 const MAX_THREADS: i64 = 8;
 const MAX_TRACE: i64 = 64;
@@ -35,9 +36,12 @@ pub resilient struct KernelScheduler {
     is_worker: [i64; 8],
     work_done: [i64; 8],
     run_slices: [i64; 8],
+    cr3: [i64; 8],
     trace: [i64; 64],
     trace_len: i64,
     current_tid: i64,
+    active_cr3: i64,
+    cr3_switch_count: i64,
     tick_count: i64,
     quantum_limit: i64,
     quantum_elapsed: i64,
@@ -76,6 +80,14 @@ fn build_summary(inout s: KernelScheduler) -> SchedSummary {
     };
 }
 
+fn apply_next_cr3(inout s: KernelScheduler, next_tid: i64) {
+    let next_cr3: i64 = s.cr3[next_tid];
+    if next_cr3 > 0 && next_cr3 != s.active_cr3 {
+        s.active_cr3 = next_cr3;
+        s.cr3_switch_count = s.cr3_switch_count + 1;
+    }
+}
+
 export "C" fn fermix_sched_init(inout s: KernelScheduler, quantum: i64) -> i64 {
     if quantum <= 0 {
         return -1;
@@ -86,6 +98,7 @@ export "C" fn fermix_sched_init(inout s: KernelScheduler, quantum: i64) -> i64 {
         s.is_worker[i] = 0;
         s.work_done[i] = 0;
         s.run_slices[i] = 0;
+        s.cr3[i] = 0;
         i = i + 1;
     }
     var t: i64 = 0;
@@ -99,6 +112,8 @@ export "C" fn fermix_sched_init(inout s: KernelScheduler, quantum: i64) -> i64 {
     s.run_slices[0] = 1;
     s.trace_len = 0;
     s.current_tid = 0;
+    s.active_cr3 = 0;
+    s.cr3_switch_count = 0;
     s.tick_count = 0;
     s.quantum_limit = quantum;
     s.quantum_elapsed = 0;
@@ -118,6 +133,7 @@ export "C" fn fermix_sched_spawn(inout s: KernelScheduler, worker_flag: i64) -> 
             s.is_worker[tid] = worker_flag;
             s.work_done[tid] = 0;
             s.run_slices[tid] = 0;
+            s.cr3[tid] = 0;
             if worker_flag != 0 {
                 s.pending_workers = s.pending_workers + 1;
             }
@@ -126,6 +142,35 @@ export "C" fn fermix_sched_spawn(inout s: KernelScheduler, worker_flag: i64) -> 
         tid = tid + 1;
     }
     return -1;
+}
+
+export "C" fn fermix_sched_set_cr3(inout s: KernelScheduler, tid: i64, cr3_phys: i64) -> i64 {
+    if tid < 0 || tid >= MAX_THREADS || cr3_phys <= 0 || (cr3_phys & 4095) != 0 {
+        return -1;
+    }
+    if s.state[tid] == STATE_UNUSED {
+        return -2;
+    }
+    s.cr3[tid] = cr3_phys;
+    if tid == s.current_tid {
+        s.active_cr3 = cr3_phys;
+    }
+    return 0;
+}
+
+export "C" fn fermix_sched_get_cr3(inout s: KernelScheduler, tid: i64) -> i64 {
+    if tid < 0 || tid >= MAX_THREADS {
+        return 0;
+    }
+    return s.cr3[tid];
+}
+
+export "C" fn fermix_sched_active_cr3(inout s: KernelScheduler) -> i64 {
+    return s.active_cr3;
+}
+
+export "C" fn fermix_sched_cr3_switches(inout s: KernelScheduler) -> i64 {
+    return s.cr3_switch_count;
 }
 
 export "C" fn fermix_sched_on_tick(inout s: KernelScheduler) -> i64 {
@@ -171,6 +216,7 @@ export "C" fn fermix_sched_yield(inout s: KernelScheduler) -> i64 {
     s.current_tid = next;
     s.quantum_elapsed = 0;
     s.switch_count = s.switch_count + 1;
+    apply_next_cr3(inout s, next);
     return next;
 }
 
@@ -195,6 +241,7 @@ export "C" fn fermix_sched_exit_current(inout s: KernelScheduler) -> i64 {
     s.current_tid = next;
     s.quantum_elapsed = 0;
     s.switch_count = s.switch_count + 1;
+    apply_next_cr3(inout s, next);
     return next;
 }
 
@@ -205,6 +252,7 @@ export "C" fn fermix_sched_reap(inout s: KernelScheduler) -> i64 {
         if s.state[tid] == STATE_DONE {
             s.state[tid] = STATE_UNUSED;
             s.is_worker[tid] = 0;
+            s.cr3[tid] = 0;
             reaped = reaped + 1;
             s.reaped_count = s.reaped_count + 1;
         }
@@ -301,6 +349,13 @@ export "C" fn fermix_sched_self_test() -> i64 {
     if t1 != 1 || t2 != 2 {
         return -11;
     }
+    // Verify per-thread CR3 tracking across round-robin switches
+    if fermix_sched_set_cr3(inout s, 0, 0x100000) != 0 {
+        return -24;
+    }
+    if fermix_sched_set_cr3(inout s, t1, 0x200000) != 0 || fermix_sched_set_cr3(inout s, t2, 0x300000) != 0 {
+        return -25;
+    }
     // Verify quantum tracking: tick 1 -> 0, tick 2 -> 1 (quantum expired)
     if fermix_sched_on_tick(inout s) != 0 {
         return -12;
@@ -309,7 +364,7 @@ export "C" fn fermix_sched_self_test() -> i64 {
         return -13;
     }
     // Round-robin: 0 -> 1 -> 2 -> 0
-    if fermix_sched_yield(inout s) != 1 {
+    if fermix_sched_yield(inout s) != 1 || fermix_sched_active_cr3(inout s) != 0x200000 {
         return -14;
     }
     if fermix_sched_record_work(inout s, 1) != 1 {
@@ -319,21 +374,24 @@ export "C" fn fermix_sched_self_test() -> i64 {
     if snap1.tid != 1 || snap1.state != STATE_RUNNING || snap1.work_done != 1 {
         return -16;
     }
-    if fermix_sched_yield(inout s) != 2 {
+    if fermix_sched_yield(inout s) != 2 || fermix_sched_active_cr3(inout s) != 0x300000 {
         return -17;
     }
     if fermix_sched_record_work(inout s, 2) != 1 {
         return -18;
     }
     // Exit thread 2 -> switches to 0, then yield -> 1, exit 1 -> switches to 0
-    if fermix_sched_exit_current(inout s) != 0 {
+    if fermix_sched_exit_current(inout s) != 0 || fermix_sched_active_cr3(inout s) != 0x100000 {
         return -19;
     }
-    if fermix_sched_yield(inout s) != 1 {
+    if fermix_sched_yield(inout s) != 1 || fermix_sched_active_cr3(inout s) != 0x200000 {
         return -20;
     }
-    if fermix_sched_exit_current(inout s) != 0 {
+    if fermix_sched_exit_current(inout s) != 0 || fermix_sched_active_cr3(inout s) != 0x100000 {
         return -21;
+    }
+    if fermix_sched_cr3_switches(inout s) != 5 {
+        return -26;
     }
     if fermix_sched_reap(inout s) != 2 {
         return -22;

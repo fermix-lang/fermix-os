@@ -40,6 +40,7 @@
 | [`kernel/src/cap.fmx`](kernel/src/cap.fmx) | M3 · #11 C1–C4 | 纯能力安全内核（无 `uid`/`root`、`CapTable` 单调衰减、`sink` 显式移交、O(1) 代际吊销、`DirCap` 逃逸截断、一次性提权即焚） |
 | [`kernel/src/elf64.fmx`](kernel/src/elf64.fmx) | M3 · K8 | 最小 ELF64 `x86_64` 可执行文件校验与 W^X `PT_LOAD` 加载器 |
 | [`kernel/src/domain_drv.fmx`](kernel/src/domain_drv.fmx) | M3 · K9 & #11 D1–D3 | 可插拔 `IsolationDomain`（`BareMetal` / `Hardware` / `Language`）与 `"FMX1"` 弹性 ABI 驱动在线热升级 |
+| [`kernel/src/proc.fmx`](kernel/src/proc.fmx) | M4 · K10 | 每进程独立 `CR3`/PML4 多进程生命周期（`spawn` / `exit` / `wait`）、零环境继承 `CapTable`、单调衰减显式授权与能力门控跨进程 IPC |
 
 ## 快速开始（Linux / WSL，需 GCC 与 QEMU）
 

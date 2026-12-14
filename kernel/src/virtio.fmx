@@ -249,11 +249,16 @@ export "C" fn fermix_virtio_blk_probe_and_read_sector0(
     let doorbell: usize = notify_va + ((notify_off as usize) * (notify_off_mul as usize));
     mmio_w16(doorbell, 0);
 
-    // 10. Poll used.idx in a bounded loop until device completes descriptor chain.
+    // 10. Poll used.idx in bounded loops until device completes descriptor chain.
     var completed: i64 = 0;
-    loop(max = 65536) {
-        if mmio_r16(used_addr + 2) >= 1 {
-            completed = 1;
+    loop(max = 4096) {
+        loop(max = 4096) {
+            if mmio_r16(used_addr + 2) >= 1 {
+                completed = 1;
+                break;
+            }
+        }
+        if completed == 1 {
             break;
         }
     }

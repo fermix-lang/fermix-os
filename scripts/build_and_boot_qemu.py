@@ -5,13 +5,14 @@ from __future__ import annotations
 
 import argparse
 import shutil
+import struct
 import subprocess
 import sys
 from pathlib import Path
 
 from bootstrap_compiler import ROOT, bootstrap_fermix1
 
-KERNEL_MODULES: tuple[str, ...] = ("pmm", "vmm", "heap", "sched", "spsc", "kmain")
+KERNEL_MODULES: tuple[str, ...] = ("pmm", "vmm", "heap", "sched", "spsc", "virtio", "kmain")
 
 EXPECTED_SERIAL_LINES: tuple[str, ...] = (
     "[fermix-os] x86_64 long mode active",
@@ -24,7 +25,9 @@ EXPECTED_SERIAL_LINES: tuple[str, ...] = (
     "reaped=3 PASS",
     "[fermix-os] K6 SPSC ok | cap=64 msgs=96 wrap=1 dropped=2 empty_ok=1 csum=0x9f8a7a711d2352e5",
     "reaped=2 PASS",
+    "[fermix-os] K6 VIRTIO ok | pci=1af4:1042 v1=1 sectors=128 qsize=16 rd_status=0 magic=0x464d585649525430 spsc_words=64 PASS",
     "[fermix-os] M1 ok | K1=IDT K2=PMM K3=VMM K4=HEAP PASS",
+    "[fermix-os] M2 ok | K5=SCHED K6=SPSC+VIRTIO K7=FREESTANDING PASS",
     "[fermix-os] boot ok | fermix_kmain=0x464d5830 | frames=256 PASS",
 )
 EXPECTED_QEMU_EXIT_CODE = 33  # isa-debug-exit: ((0x10 << 1) | 1)
@@ -161,6 +164,13 @@ def boot_in_qemu(kernel_elf: Path) -> None:
     if not qemu_bin:
         raise RuntimeError("`qemu-system-x86_64` not found on PATH.")
 
+    virtio_img = kernel_elf.parent / "virtio_blk.img"
+    sector0_words = [0x464D585649525430, 0x000000004B364F4B] + [
+        0x464D583600000000 + idx for idx in range(2, 64)
+    ]
+    sector0 = struct.pack("<64Q", *sector0_words)
+    virtio_img.write_bytes(sector0 + bytes(127 * 512))
+
     qemu_log = kernel_elf.parent / "qemu.log"
     cmd = [
         qemu_bin,
@@ -179,6 +189,10 @@ def boot_in_qemu(kernel_elf: Path) -> None:
         "int,cpu_reset",
         "-D",
         str(qemu_log),
+        "-drive",
+        f"file={virtio_img},format=raw,if=none,id=fmxblk0",
+        "-device",
+        "virtio-blk-pci,drive=fmxblk0,disable-legacy=on,disable-modern=off",
         "-device",
         "isa-debug-exit,iobase=0xf4,iosize=0x04",
     ]

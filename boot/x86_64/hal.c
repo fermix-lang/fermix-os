@@ -15,6 +15,7 @@
 #include "pmm.h"
 #include "sched.h"
 #include "spsc.h"
+#include "virtio.h"
 #include "vmm.h"
 
 /* Linker-exported page-aligned kernel section symbols. */
@@ -124,6 +125,8 @@ static VmmPageTables g_vmm __attribute__((aligned(4096)));
 static KernelHeap g_heap __attribute__((aligned(64)));
 static KernelScheduler g_sched __attribute__((aligned(64)));
 static SpscRing64 g_k6_ring __attribute__((aligned(64)));
+static uint8_t g_virtio_vq_page[4096] __attribute__((aligned(4096)));
+static uint8_t g_virtio_dma_page[4096] __attribute__((aligned(4096)));
 static volatile uint64_t g_k6_prod_csum = 0;
 static volatile uint64_t g_k6_cons_csum = 0;
 static volatile uint64_t g_k6_produced = 0;
@@ -154,6 +157,47 @@ static inline uint8_t inb(uint16_t port) {
     uint8_t ret = 0;
     __asm__ volatile("inb %1, %0" : "=a"(ret) : "Nd"(port));
     return ret;
+}
+
+static inline void outl(uint16_t port, uint32_t val) {
+    __asm__ volatile("outl %0, %1" : : "a"(val), "Nd"(port));
+}
+
+static inline uint32_t inl(uint16_t port) {
+    uint32_t ret = 0;
+    __asm__ volatile("inl %1, %0" : "=a"(ret) : "Nd"(port));
+    return ret;
+}
+
+static uint32_t pci_cfg_addr(uint8_t bus, uint8_t dev, uint8_t func, uint8_t off) {
+    return (1U << 31)
+         | ((uint32_t)bus << 16)
+         | ((uint32_t)(dev & 0x1FU) << 11)
+         | ((uint32_t)(func & 0x07U) << 8)
+         | ((uint32_t)(off & 0xFCU));
+}
+
+static uint32_t pci_read32(uint8_t bus, uint8_t dev, uint8_t func, uint8_t off) {
+    outl(0xCF8, pci_cfg_addr(bus, dev, func, off));
+    return inl(0xCFC);
+}
+
+static uint16_t pci_read16(uint8_t bus, uint8_t dev, uint8_t func, uint8_t off) {
+    uint32_t val = pci_read32(bus, dev, func, off);
+    return (uint16_t)((val >> ((off & 2U) * 8U)) & 0xFFFFU);
+}
+
+static uint8_t pci_read8(uint8_t bus, uint8_t dev, uint8_t func, uint8_t off) {
+    uint32_t val = pci_read32(bus, dev, func, off);
+    return (uint8_t)((val >> ((off & 3U) * 8U)) & 0xFFU);
+}
+
+static void pci_write16(uint8_t bus, uint8_t dev, uint8_t func, uint8_t off, uint16_t val) {
+    uint32_t cur = pci_read32(bus, dev, func, off);
+    uint32_t shift = (off & 2U) * 8U;
+    cur = (cur & ~(0xFFFFU << shift)) | ((uint32_t)val << shift);
+    outl(0xCF8, pci_cfg_addr(bus, dev, func, off));
+    outl(0xCFC, cur);
 }
 
 static inline void io_wait(void) {
@@ -945,6 +989,167 @@ static void init_and_verify_k6_spsc(void) {
     fermix_os_serial_write(" PASS\n");
 }
 
+/* K6: Minimal PCI discovery + VMM MMIO mapping handing control to pure-Fermix
+ * VirtIO 1.0 modern block driver (`kernel/src/virtio.fmx`) + SPSC ring handoff.
+ */
+static uint64_t pci_read_bar_phys(uint8_t bus, uint8_t dev, uint8_t func, uint8_t bar_idx) {
+    uint8_t reg = (uint8_t)(0x10U + bar_idx * 4U);
+    uint32_t lo = pci_read32(bus, dev, func, reg);
+    if ((lo & 1U) != 0U) {
+        return 0ULL; /* I/O BAR, not MMIO */
+    }
+    uint64_t phys = (uint64_t)(lo & ~0xFU);
+    if (((lo >> 1) & 3U) == 2U) {
+        uint32_t hi = pci_read32(bus, dev, func, (uint8_t)(reg + 4U));
+        phys |= ((uint64_t)hi << 32);
+    }
+    return phys;
+}
+
+static void init_and_verify_k6_virtio(void) {
+    int64_t bf_rc = fermix_virtio_bitfield_self_test();
+    if (bf_rc != 0) {
+        fermix_os_serial_write("[fermix-os] K6 VIRTIO bitfield self-test failed rc=");
+        serial_write_i64(bf_rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("K6 VIRTIO bitfield self-test failed");
+    }
+
+    bool found = false;
+    uint8_t vdev = 0;
+    for (uint8_t dev = 0; dev < 32U; dev++) {
+        uint16_t vendor = pci_read16(0U, dev, 0U, 0x00U);
+        uint16_t device = pci_read16(0U, dev, 0U, 0x02U);
+        if (vendor == 0x1AF4U && device == 0x1042U) {
+            found = true;
+            vdev = dev;
+            break;
+        }
+    }
+    if (!found) {
+        fermix_os_panic("K6 VIRTIO modern virtio-blk-pci (1af4:1042) not found on PCI bus 0");
+    }
+
+    /* Enable PCI Memory Space (bit 1) and Bus Master (bit 2). */
+    uint16_t pci_cmd = pci_read16(0U, vdev, 0U, 0x04U);
+    pci_write16(0U, vdev, 0U, 0x04U, (uint16_t)(pci_cmd | 0x0006U));
+
+    uint8_t common_bar = 0xFFU;
+    uint32_t common_off = 0U;
+    uint8_t notify_bar = 0xFFU;
+    uint32_t notify_off = 0U;
+    uint32_t notify_off_mul = 0U;
+    uint8_t device_bar = 0xFFU;
+    uint32_t device_off = 0U;
+
+    uint8_t cap = pci_read8(0U, vdev, 0U, 0x34U);
+    for (uint32_t step = 0; step < 64U && cap >= 0x40U; step++) {
+        uint8_t cap_vndr = pci_read8(0U, vdev, 0U, cap);
+        uint8_t cap_next = pci_read8(0U, vdev, 0U, (uint8_t)(cap + 1U));
+        if (cap_vndr == 0x09U) {
+            uint8_t cfg_type = pci_read8(0U, vdev, 0U, (uint8_t)(cap + 3U));
+            uint8_t bar = pci_read8(0U, vdev, 0U, (uint8_t)(cap + 4U));
+            uint32_t off = pci_read32(0U, vdev, 0U, (uint8_t)(cap + 8U));
+            if (cfg_type == 1U && common_bar == 0xFFU) {
+                common_bar = bar;
+                common_off = off;
+            } else if (cfg_type == 2U && notify_bar == 0xFFU) {
+                notify_bar = bar;
+                notify_off = off;
+                notify_off_mul = pci_read32(0U, vdev, 0U, (uint8_t)(cap + 16U));
+            } else if (cfg_type == 4U && device_bar == 0xFFU) {
+                device_bar = bar;
+                device_off = off;
+            }
+        }
+        cap = cap_next;
+    }
+
+    if (common_bar == 0xFFU || notify_bar == 0xFFU || device_bar == 0xFFU ||
+        common_bar != notify_bar || common_bar != device_bar) {
+        fermix_os_panic("K6 VIRTIO PCI capabilities incomplete or split across BARs");
+    }
+
+    uint64_t bar_pa = pci_read_bar_phys(0U, vdev, 0U, common_bar);
+    if (bar_pa == 0ULL || (bar_pa & 0xFFFULL) != 0ULL) {
+        fermix_os_panic("K6 VIRTIO invalid MMIO BAR physical address");
+    }
+
+    uint32_t max_off = common_off;
+    if (notify_off > max_off) {
+        max_off = notify_off;
+    }
+    if (device_off > max_off) {
+        max_off = device_off;
+    }
+    uint32_t mmio_pages = (max_off / 4096U) + 1U;
+    if (mmio_pages > 8U) {
+        fermix_os_panic("K6 VIRTIO MMIO span exceeds 8-page mapping window");
+    }
+
+    /* Map VirtIO PCI MMIO BAR into K3 VMM dynamic window [0x00420000, 0x00428000). */
+    const int64_t mmio_va_base = 0x00420000LL;
+    for (uint32_t p = 0; p < mmio_pages; p++) {
+        int64_t va = mmio_va_base + (int64_t)p * 4096LL;
+        int64_t pa = (int64_t)(bar_pa + (uint64_t)p * 4096ULL);
+        if (fermix_vmm_map_4k(&g_vmm, va, pa, 3) != 0) {
+            fermix_os_panic("K6 VIRTIO VMM MMIO map failed");
+        }
+        invlpg_addr((uint64_t)va);
+    }
+
+    memset(g_virtio_vq_page, 0, sizeof(g_virtio_vq_page));
+    memset(g_virtio_dma_page, 0, sizeof(g_virtio_dma_page));
+
+    size_t common_va = (size_t)(mmio_va_base + (int64_t)common_off);
+    size_t notify_va = (size_t)(mmio_va_base + (int64_t)notify_off);
+    size_t device_va = (size_t)(mmio_va_base + (int64_t)device_off);
+
+    int64_t sectors = fermix_virtio_blk_probe_and_read_sector0(
+        common_va,
+        notify_va,
+        notify_off_mul,
+        device_va,
+        (size_t)(uintptr_t)g_virtio_vq_page,
+        (size_t)(uintptr_t)g_virtio_dma_page
+    );
+    if (sectors != 128LL) {
+        fermix_os_serial_write("[fermix-os] K6 VIRTIO driver failed rc=");
+        serial_write_i64(sectors);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("K6 VIRTIO probe/read failed");
+    }
+
+    /* Stream the 64 u64 words of sector 0 through pure-Fermix SPSC ring and verify checksum. */
+    const uint64_t *sec_words = (const uint64_t *)(const void *)(g_virtio_dma_page + 256U);
+    spsc_init(&g_k6_ring);
+    uint64_t in_csum = 0xCBF29CE484222325ULL;
+    for (uint64_t i = 0; i < 64ULL; i++) {
+        uint64_t w = sec_words[i];
+        if (spsc_push(&g_k6_ring, w) != 0) {
+            fermix_os_panic("K6 VIRTIO->SPSC push failed");
+        }
+        in_csum = k6_mix_checksum(in_csum, w);
+    }
+    uint64_t out_csum = 0xCBF29CE484222325ULL;
+    for (uint64_t i = 0; i < 64ULL; i++) {
+        uint64_t w = 0;
+        if (spsc_try_pop(&g_k6_ring, &w) != 0 || w != sec_words[i]) {
+            fermix_os_panic("K6 VIRTIO->SPSC pop/verify failed");
+        }
+        out_csum = k6_mix_checksum(out_csum, w);
+    }
+    if (in_csum != out_csum || spsc_is_empty(&g_k6_ring) != 1) {
+        fermix_os_panic("K6 VIRTIO->SPSC checksum mismatch");
+    }
+
+    fermix_os_serial_write("[fermix-os] K6 VIRTIO ok | pci=1af4:1042 v1=1 sectors=");
+    serial_write_i64(sectors);
+    fermix_os_serial_write(" qsize=16 rd_status=0 magic=");
+    serial_write_hex64(sec_words[0]);
+    fermix_os_serial_write(" spsc_words=64 PASS\n");
+}
+
 void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
     serial_init();
     fermix_os_serial_write("[fermix-os] x86_64 long mode active\n");
@@ -972,12 +1177,16 @@ void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
     /* K6: Pure-Fermix lock-free SPSC ring buffer across K5 PIT producer/consumer threads */
     init_and_verify_k6_spsc();
 
+    /* K6: Pure-Fermix VirtIO 1.0 modern block driver (bitfields + typed MMIO + SPSC) */
+    init_and_verify_k6_virtio();
+
     /* M0 baseline pure-Fermix entry point verification */
     int64_t total_frames = fermix_os_total_frames();
     int64_t result = fermix_kmain();
 
     if (result == 0x464D5830LL) {
         fermix_os_serial_write("[fermix-os] M1 ok | K1=IDT K2=PMM K3=VMM K4=HEAP PASS\n");
+        fermix_os_serial_write("[fermix-os] M2 ok | K5=SCHED K6=SPSC+VIRTIO K7=FREESTANDING PASS\n");
         fermix_os_serial_write("[fermix-os] boot ok | fermix_kmain=");
         serial_write_hex64((uint64_t)result);
         fermix_os_serial_write(" | frames=");

@@ -15,6 +15,9 @@
 #include "pmm.h"
 #include "sched.h"
 #include "spsc.h"
+#include "cap.h"
+#include "domain_drv.h"
+#include "elf64.h"
 #include "virtio.h"
 #include "vmm.h"
 
@@ -43,6 +46,8 @@ extern void hal_test_trigger_ud(void);
 extern char hal_test_ud_fault_rip[];
 extern char hal_test_ud_resume_rip[];
 extern void hal_test_trigger_pf(uint64_t unmapped_addr);
+extern int64_t hal_enter_ring3(uint64_t user_rip, uint64_t user_rsp);
+extern void syscall_entry(void);
 extern char hal_test_pf_fault_rip[];
 extern char hal_test_pf_resume_rip[];
 
@@ -127,6 +132,17 @@ static KernelScheduler g_sched __attribute__((aligned(64)));
 static SpscRing64 g_k6_ring __attribute__((aligned(64)));
 static uint8_t g_virtio_vq_page[4096] __attribute__((aligned(4096)));
 static uint8_t g_virtio_dma_page[4096] __attribute__((aligned(4096)));
+
+/* K8/K9 Ring-3 syscall/sysret & pure-capability HardwareDomain state. */
+static uint8_t g_syscall_stack[8192] __attribute__((aligned(16)));
+uint64_t g_ring3_kernel_rsp = 0;
+uint64_t g_ring3_user_rsp = 0;
+uint64_t g_syscall_stack_top = 0;
+int64_t g_ring3_exit_code = 0;
+static volatile uint64_t g_syscall_count = 0;
+static CapTable g_ring3_caps __attribute__((aligned(64)));
+static NetDriverV2 g_ring3_drv __attribute__((aligned(64)));
+static Elf64Image g_ring3_elf_img __attribute__((aligned(64)));
 static volatile uint64_t g_k6_prod_csum = 0;
 static volatile uint64_t g_k6_cons_csum = 0;
 static volatile uint64_t g_k6_produced = 0;
@@ -1150,6 +1166,217 @@ static void init_and_verify_k6_virtio(void) {
     fermix_os_serial_write(" spsc_words=64 PASS\n");
 }
 
+
+static inline uint64_t rdmsr(uint32_t msr) {
+    uint32_t lo = 0, hi = 0;
+    __asm__ volatile("rdmsr" : "=a"(lo), "=d"(hi) : "c"(msr));
+    return ((uint64_t)hi << 32) | (uint64_t)lo;
+}
+
+static inline void wrmsr(uint32_t msr, uint64_t val) {
+    uint32_t lo = (uint32_t)(val & 0xFFFFFFFFULL);
+    uint32_t hi = (uint32_t)(val >> 32);
+    __asm__ volatile("wrmsr" : : "c"(msr), "a"(lo), "d"(hi));
+}
+
+static void write_le16(uint8_t *buf, size_t off, uint16_t v) {
+    buf[off] = (uint8_t)(v & 0xFFU);
+    buf[off + 1U] = (uint8_t)((v >> 8) & 0xFFU);
+}
+
+static void write_le32(uint8_t *buf, size_t off, uint32_t v) {
+    write_le16(buf, off, (uint16_t)(v & 0xFFFFU));
+    write_le16(buf, off + 2U, (uint16_t)((v >> 16) & 0xFFFFU));
+}
+
+static void write_le64(uint8_t *buf, size_t off, uint64_t v) {
+    write_le32(buf, off, (uint32_t)(v & 0xFFFFFFFFULL));
+    write_le32(buf, off + 4U, (uint32_t)((v >> 32) & 0xFFFFFFFFULL));
+}
+
+int64_t x86_64_syscall_dispatch(uint64_t num, uint64_t arg0, uint64_t arg1, uint64_t arg2) {
+    g_syscall_count++;
+    if (num == 1ULL) {
+        /* SYS_CAP_PING: verify Ring-3 caller's CapHandle(slot=arg0, gen=arg1) via pure-Fermix CapTable. */
+        int64_t cap_rc = fermix_cap_check(&g_ring3_caps, (int64_t)arg0, (uint32_t)arg1, 2U, 1U);
+        DomainMessage msg;
+        memset(&msg, 0, sizeof(msg));
+        msg.domain_kind = 1; /* DOMAIN_HARDWARE */
+        msg.op = 1ULL;       /* SVC_OP_PING */
+        msg.cap_authorized = (cap_rc == 0) ? 1 : 0;
+        msg.payload = arg2;
+        if (fermix_domain_dispatch(&msg, &g_ring3_drv) != 0) {
+            return -3;
+        }
+        return (int64_t)msg.result;
+    }
+    if (num == 60ULL) {
+        /* SYS_EXIT: exit code already recorded by syscall_entry. */
+        return (int64_t)arg0;
+    }
+    return -1;
+}
+
+static void build_ring3_elf64_image(Elf64Image *img, uint64_t vaddr, uint32_t p_flags) {
+    /* Real x86_64 Ring-3 payload:
+     *   mov eax, 1            ; SYS_CAP_PING
+     *   xor edi, edi          ; cap slot = 0
+     *   mov esi, 1            ; cap gen  = 1
+     *   mov edx, 0x12345678   ; payload
+     *   syscall               ; Ring-3 -> Ring-0 -> sysretq -> Ring-3
+     *   mov rdi, rax          ; exit_code = ping result
+     *   mov eax, 60           ; SYS_EXIT
+     *   syscall               ; clean return to Ring-0
+     *   ud2
+     */
+    static const uint8_t k_user_code[31] = {
+        0xB8, 0x01, 0x00, 0x00, 0x00,
+        0x31, 0xFF,
+        0xBE, 0x01, 0x00, 0x00, 0x00,
+        0xBA, 0x78, 0x56, 0x34, 0x12,
+        0x0F, 0x05,
+        0x48, 0x89, 0xC7,
+        0xB8, 0x3C, 0x00, 0x00, 0x00,
+        0x0F, 0x05,
+        0x0F, 0x0B,
+    };
+    memset(img, 0, sizeof(*img));
+    uint8_t *b = img->bytes;
+    /* ELF64 header (64 bytes) */
+    b[0] = 0x7F; b[1] = 'E'; b[2] = 'L'; b[3] = 'F';
+    b[4] = 2; /* ELFCLASS64 */
+    b[5] = 1; /* ELFDATA2LSB */
+    b[6] = 1; /* EV_CURRENT */
+    write_le16(b, 16, 2U);      /* e_type = ET_EXEC */
+    write_le16(b, 18, 62U);     /* e_machine = EM_X86_64 */
+    write_le32(b, 20, 1U);      /* e_version = 1 */
+    write_le64(b, 24, vaddr);   /* e_entry */
+    write_le64(b, 32, 64ULL);   /* e_phoff */
+    write_le16(b, 52, 64U);     /* e_ehsize */
+    write_le16(b, 54, 56U);     /* e_phentsize */
+    write_le16(b, 56, 1U);      /* e_phnum */
+
+    /* Program header PT_LOAD (56 bytes at offset 64) */
+    write_le32(b, 64, 1U);                  /* p_type = PT_LOAD */
+    write_le32(b, 68, p_flags);             /* p_flags */
+    write_le64(b, 72, 128ULL);              /* p_offset */
+    write_le64(b, 80, vaddr);               /* p_vaddr */
+    write_le64(b, 88, vaddr);               /* p_paddr */
+    write_le64(b, 96, sizeof(k_user_code)); /* p_filesz */
+    write_le64(b, 104, 4096ULL);            /* p_memsz */
+    write_le64(b, 112, 4096ULL);            /* p_align */
+
+    memcpy(b + 128U, k_user_code, sizeof(k_user_code));
+    img->len = (int64_t)(128U + sizeof(k_user_code));
+}
+
+static void init_and_verify_k8_ring3_and_caps(void) {
+    /* 1. Pure Capability Model (#11 C1-C4) self-test: zero uid/root, attenuation, sink delegation, revocation, ephemeral burn. */
+    int64_t cap_rc = fermix_cap_self_test();
+    if (cap_rc != 0) {
+        fermix_os_serial_write("[fermix-os] CAP self-test failed rc=");
+        serial_write_i64(cap_rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("CAP self-test failed");
+    }
+
+    /* 2. K8 ELF64 W^X negative test: PF_R | PF_W | PF_X (7) MUST be rejected with -7. */
+    const uint64_t user_code_va = 0x00440000ULL;
+    const uint64_t user_stack_va = 0x00441000ULL;
+    Elf64LoadPlan plan;
+    build_ring3_elf64_image(&g_ring3_elf_img, user_code_va, 7U);
+    if (fermix_elf64_parse(&g_ring3_elf_img, &plan) != -7) {
+        fermix_os_panic("K8 ELF64 failed to reject W^X RWX segment");
+    }
+
+    /* 3. Valid ELF64 RX image (PF_R | PF_X = 5) parsed by pure-Fermix elf64.fmx. */
+    build_ring3_elf64_image(&g_ring3_elf_img, user_code_va, 5U);
+    int64_t elf_rc = fermix_elf64_parse(&g_ring3_elf_img, &plan);
+    if (elf_rc != 0 || plan.valid != 1 || plan.entry_va != user_code_va || plan.vmm_perm != 5) {
+        fermix_os_panic("K8 ELF64 parse failed");
+    }
+
+    /* 4. Allocate real PMM frames and map user code (PERM_USER_RX=5) + user stack (PERM_USER_RW_NX=7). */
+    int64_t code_pa = fermix_pmm_alloc(&g_pmm);
+    int64_t stack_pa = fermix_pmm_alloc(&g_pmm);
+    if (code_pa <= 0 || stack_pa <= 0) {
+        fermix_os_panic("K8 PMM user frame alloc failed");
+    }
+    /* Verify VMM also rejects userland RWX (PERM_USER_RWX_FORBIDDEN=8). */
+    if (fermix_vmm_map_4k(&g_vmm, (int64_t)user_code_va, code_pa, 8) != -3) {
+        fermix_os_panic("K8 VMM failed to reject userland RWX");
+    }
+    if (fermix_vmm_map_4k(&g_vmm, (int64_t)user_code_va, code_pa, plan.vmm_perm) != 0) {
+        fermix_os_panic("K8 VMM map user code failed");
+    }
+    if (fermix_vmm_map_4k(&g_vmm, (int64_t)user_stack_va, stack_pa, 7) != 0) {
+        fermix_os_panic("K8 VMM map user stack failed");
+    }
+    /* Copy ELF PT_LOAD payload via kernel-mapped temporary RW alias or identity map, then flush TLB. */
+    if (fermix_vmm_map_4k(&g_vmm, 0x00442000LL, code_pa, 3) != 0) {
+        fermix_os_panic("K8 VMM map temp code copy failed");
+    }
+    invlpg_addr(0x00442000ULL);
+    memset((void *)(uintptr_t)0x00442000ULL, 0, 4096U);
+    memcpy(
+        (void *)(uintptr_t)0x00442000ULL,
+        g_ring3_elf_img.bytes + plan.seg_offset,
+        (size_t)plan.seg_filesz
+    );
+    (void)fermix_vmm_unmap_4k(&g_vmm, 0x00442000LL);
+    invlpg_addr(0x00442000ULL);
+    invlpg_addr(user_code_va);
+    invlpg_addr(user_stack_va);
+
+    /* 5. Provision narrow NetCap(READ) to Ring-3 HardwareDomain task (zero uid/root). */
+    fermix_cap_table_init(&g_ring3_caps, 42, 1);
+    int64_t net_slot = fermix_cap_mint(&g_ring3_caps, 2U, 0x4E455401ULL, 1U);
+    if (net_slot != 0) {
+        fermix_os_panic("K8 cap mint failed");
+    }
+
+    /* 6. Enable x86_64 SYSCALL/SYSRET MSRs: EFER.SCE, STAR, LSTAR, SFMASK. */
+    g_syscall_stack_top = (uint64_t)(uintptr_t)(g_syscall_stack + sizeof(g_syscall_stack));
+    g_syscall_count = 0;
+    uint64_t efer = rdmsr(0xC0000080U);
+    wrmsr(0xC0000080U, efer | 1ULL); /* IA32_EFER.SCE */
+    /* STAR[47:32] = 0x0008 (Kernel CS=0x08, SS=0x10); STAR[63:48] = 0x0010 (User SS=0x1B, CS=0x23). */
+    wrmsr(0xC0000081U, (0x0010ULL << 48) | (0x0008ULL << 32));
+    wrmsr(0xC0000082U, (uint64_t)(uintptr_t)syscall_entry);
+    wrmsr(0xC0000084U, 0x200ULL); /* Mask IF on syscall entry */
+
+    /* 7. Execute real Ring-3 ELF64 binary (CPL=3 -> syscall -> sysretq -> syscall SYS_EXIT). */
+    int64_t exit_code = hal_enter_ring3(plan.entry_va, user_stack_va + 4080ULL);
+    int64_t expected = (int64_t)((0x12345678ULL ^ 0x464D5800ULL) + 1ULL);
+    if (exit_code != expected || g_syscall_count != 2ULL) {
+        fermix_os_serial_write("[fermix-os] K8 RING3 mismatch exit=");
+        serial_write_hex64((uint64_t)exit_code);
+        fermix_os_serial_write(" syscalls=");
+        serial_write_i64((int64_t)g_syscall_count);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("K8 Ring-3 syscall/sysret verification failed");
+    }
+
+    fermix_os_serial_write("[fermix-os] K8 RING3 ok | elf64_wx=1 cpl=3 syscalls=");
+    serial_write_i64((int64_t)g_syscall_count);
+    fermix_os_serial_write(" cap_ping=");
+    serial_write_hex64((uint64_t)exit_code);
+    fermix_os_serial_write(" PASS\n");
+}
+
+static void init_and_verify_k9_hot_upgrade(void) {
+    int64_t rc = fermix_k9_hot_upgrade_self_test();
+    if (rc != 0) {
+        fermix_os_serial_write("[fermix-os] K9 HOT-UPGRADE failed rc=");
+        serial_write_i64(rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("K9 FMX1 hot-upgrade self-test failed");
+    }
+    fermix_os_serial_write(
+        "[fermix-os] K9 HOT-UPGRADE ok | fmx1_vwt=1 v1->v2_pkts=16->32 domains=bare/hw/lang PASS\n"
+    );
+}
+
 void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
     serial_init();
     fermix_os_serial_write("[fermix-os] x86_64 long mode active\n");
@@ -1180,6 +1407,12 @@ void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
     /* K6: Pure-Fermix VirtIO 1.0 modern block driver (bitfields + typed MMIO + SPSC) */
     init_and_verify_k6_virtio();
 
+    /* K8 + #11 C1-C4: Pure Capability Kernel + ELF64 W^X Loader + Ring-3 syscall/sysret */
+    init_and_verify_k8_ring3_and_caps();
+
+    /* K9 + #11 D1-D3: "FMX1" Resilient ABI Live Driver Hot-Upgrade + 3-Domain IsolationDomain */
+    init_and_verify_k9_hot_upgrade();
+
     /* M0 baseline pure-Fermix entry point verification */
     int64_t total_frames = fermix_os_total_frames();
     int64_t result = fermix_kmain();
@@ -1187,6 +1420,7 @@ void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
     if (result == 0x464D5830LL) {
         fermix_os_serial_write("[fermix-os] M1 ok | K1=IDT K2=PMM K3=VMM K4=HEAP PASS\n");
         fermix_os_serial_write("[fermix-os] M2 ok | K5=SCHED K6=SPSC+VIRTIO K7=FREESTANDING PASS\n");
+        fermix_os_serial_write("[fermix-os] M3 ok | K8=RING3+SYSCALL+ELF64 K9=FMX1_HOT_UPGRADE CAP=PURE_CAP+DOMAINS PASS\n");
         fermix_os_serial_write("[fermix-os] boot ok | fermix_kmain=");
         serial_write_hex64((uint64_t)result);
         fermix_os_serial_write(" | frames=");

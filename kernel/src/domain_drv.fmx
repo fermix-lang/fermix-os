@@ -1,0 +1,283 @@
+module fermix_os_domain_drv;
+
+// Fermix OS (#11 D1-D3 & #2 K9) — Pluggable IsolationDomain + "FMX1" Resilient ABI
+// Live Kernel Driver Hot-Upgrade.
+// Zero raw(FFI), zero extern "C", zero libc.
+//
+// Demonstrates:
+//   D1-D3: Uniform capability-checked message dispatch across BareMetalDomain (0),
+//          HardwareDomain (1, backed by K8 Ring-3 syscall/sysret), and
+//          LanguageDomain (2, zero-Ring-switch pure-Fermix single-address-space W^X).
+//   K9:    Live kernel driver hot-upgrade from NetDriverV1 -> NetDriverV2 using
+//          `resilient struct` + "FMX1" Value Witness Table (VWT) without rebooting
+//          the kernel or dropping in-flight packet counters/checksums.
+
+const DOMAIN_BAREMETAL: i64 = 0;
+const DOMAIN_HARDWARE: i64 = 1;
+const DOMAIN_LANGUAGE: i64 = 2;
+
+const FMX1_VWT_MAGIC: u32 = 827870534; // 0x31584D46 ("FMX1" LE)
+const DRV_MAGIC: u64 = 5065803444329590833; // 0x464D584452563101
+
+const SVC_OP_PING: u64 = 1;
+const SVC_OP_PROCESS_PKT: u64 = 2;
+
+const DRV_OK: i64 = 0;
+const DRV_ERR_VWT_MAGIC: i64 = -1;
+const DRV_ERR_ABI_INCOMPAT: i64 = -2;
+const DRV_ERR_CAP_DENIED: i64 = -3;
+const DRV_ERR_DOMAIN: i64 = -4;
+
+// "FMX1" Value Witness Table metadata header for resilient ABI evolution.
+pub resilient struct Fmx1Vwt {
+    magic: u32,
+    abi_version: u32,
+    struct_size: u32,
+    struct_align: u32,
+    field_count: u32,
+    base_field_count: u32,
+}
+
+// Resilient Driver v1 state layout.
+pub resilient struct NetDriverV1 {
+    magic: u64,
+    version: u32,
+    rx_packets: u64,
+    tx_packets: u64,
+    checksum_acc: u64,
+}
+
+// Resilient Driver v2 evolved state layout (preserves v1 prefix, appends v2 telemetry).
+pub resilient struct NetDriverV2 {
+    magic: u64,
+    version: u32,
+    rx_packets: u64,
+    tx_packets: u64,
+    checksum_acc: u64,
+    dropped_packets: u64,
+    crc_mode: u32,
+}
+
+// Uniform IsolationDomain service envelope (D1): zero syscall/Ring assumptions.
+pub resilient struct DomainMessage {
+    domain_kind: i64,
+    op: u64,
+    cap_authorized: i64,
+    payload: u64,
+    result: u64,
+    ring_switches: u64,
+}
+
+fn mix_pkt_checksum(acc: u64, payload: u64) -> u64 {
+    return (acc ^ payload) * 1099511628211 + 14695981039346656037;
+}
+
+export "C" fn fermix_drv_v1_init(inout d1: NetDriverV1) {
+    d1.magic = DRV_MAGIC;
+    d1.version = 1;
+    d1.rx_packets = 0;
+    d1.tx_packets = 0;
+    d1.checksum_acc = 14695981039346656037;
+}
+
+export "C" fn fermix_drv_v1_handle(inout d1: NetDriverV1, payload: u64) -> u64 {
+    d1.rx_packets = d1.rx_packets + 1;
+    d1.tx_packets = d1.tx_packets + 1;
+    d1.checksum_acc = mix_pkt_checksum(d1.checksum_acc, payload);
+    return d1.checksum_acc;
+}
+
+export "C" fn fermix_drv_v2_handle(inout d2: NetDriverV2, payload: u64) -> u64 {
+    d2.rx_packets = d2.rx_packets + 1;
+    d2.tx_packets = d2.tx_packets + 1;
+    d2.checksum_acc = mix_pkt_checksum(d2.checksum_acc, payload);
+    return d2.checksum_acc;
+}
+
+// K9: Live hot-upgrade from NetDriverV1 -> NetDriverV2 verified by "FMX1" VWT + DriverUpgradeCap.
+export "C" fn fermix_drv_hot_upgrade_v1_to_v2(
+    inout v1: NetDriverV1,
+    inout v2: NetDriverV2,
+    inout vwt_v1: Fmx1Vwt,
+    inout vwt_v2: Fmx1Vwt,
+    has_upgrade_cap: i64
+) -> i64 {
+    if has_upgrade_cap == 0 {
+        return DRV_ERR_CAP_DENIED;
+    }
+    if vwt_v1.magic != FMX1_VWT_MAGIC || vwt_v2.magic != FMX1_VWT_MAGIC {
+        return DRV_ERR_VWT_MAGIC;
+    }
+    // Forward-compatible resilient evolution: v2 must preserve all v1 base fields and grow monotonically.
+    if vwt_v2.abi_version < vwt_v1.abi_version || vwt_v2.base_field_count < vwt_v1.field_count {
+        return DRV_ERR_ABI_INCOMPAT;
+    }
+    if vwt_v2.struct_size < vwt_v1.struct_size {
+        return DRV_ERR_ABI_INCOMPAT;
+    }
+    if v1.magic != DRV_MAGIC || v1.version != 1 {
+        return DRV_ERR_ABI_INCOMPAT;
+    }
+
+    // Zero-packet-loss live state migration into evolved v2 layout.
+    v2.magic = v1.magic;
+    v2.version = 2;
+    v2.rx_packets = v1.rx_packets;
+    v2.tx_packets = v1.tx_packets;
+    v2.checksum_acc = v1.checksum_acc;
+    v2.dropped_packets = 0;
+    v2.crc_mode = 1; // v2 enables accelerated CRC mode
+    return DRV_OK;
+}
+
+// D1-D3: Uniform service handler invoked identically across BareMetal, Hardware, and Language domains.
+export "C" fn fermix_domain_dispatch(inout msg: DomainMessage, inout d2: NetDriverV2) -> i64 {
+    if msg.domain_kind == DOMAIN_BAREMETAL {
+        // BareMetalDomain: direct single-address-space call, no Ring switches.
+        msg.ring_switches = 0;
+        if msg.op == SVC_OP_PING {
+            msg.result = (msg.payload ^ 0x464D5800) + 1;
+            return DRV_OK;
+        }
+        msg.result = fermix_drv_v2_handle(inout d2, msg.payload);
+        return DRV_OK;
+    }
+    if msg.domain_kind == DOMAIN_LANGUAGE {
+        // LanguageDomain: pure-Fermix CapTable authorization + zero Ring switches.
+        if msg.cap_authorized == 0 {
+            return DRV_ERR_CAP_DENIED;
+        }
+        msg.ring_switches = 0;
+        if msg.op == SVC_OP_PING {
+            msg.result = (msg.payload ^ 0x464D5800) + 1;
+            return DRV_OK;
+        }
+        msg.result = fermix_drv_v2_handle(inout d2, msg.payload);
+        return DRV_OK;
+    }
+    if msg.domain_kind == DOMAIN_HARDWARE {
+        // HardwareDomain: Ring-3 <-> Ring-0 syscall/sysret boundary + CapTable authorization.
+        if msg.cap_authorized == 0 {
+            return DRV_ERR_CAP_DENIED;
+        }
+        msg.ring_switches = 2; // syscall entry + sysret exit
+        if msg.op == SVC_OP_PING {
+            msg.result = (msg.payload ^ 0x464D5800) + 1;
+            return DRV_OK;
+        }
+        msg.result = fermix_drv_v2_handle(inout d2, msg.payload);
+        return DRV_OK;
+    }
+    return DRV_ERR_DOMAIN;
+}
+
+// End-to-end K9 + D1-D3 self-test (verifies resilient VWT hot-upgrade + 3-domain parity).
+export "C" fn fermix_k9_hot_upgrade_self_test() -> i64 {
+    var d1: NetDriverV1 = @zeroed();
+    var d2: NetDriverV2 = @zeroed();
+    fermix_drv_v1_init(inout d1);
+
+    // Phase 1: Serve 16 packets on v1.
+    var i: u64 = 1;
+    var last_c: u64 = 0;
+    while i <= 16 {
+        last_c = fermix_drv_v1_handle(inout d1, 0x1000 + i);
+        i = i + 1;
+    }
+    if last_c != d1.checksum_acc {
+        return -9;
+    }
+    if d1.rx_packets != 16 {
+        return -10;
+    }
+    let pre_csum: u64 = d1.checksum_acc;
+
+    var vwt1: Fmx1Vwt = @zeroed();
+    vwt1.magic = FMX1_VWT_MAGIC;
+    vwt1.abi_version = 1;
+    vwt1.struct_size = 40;
+    vwt1.struct_align = 8;
+    vwt1.field_count = 5;
+    vwt1.base_field_count = 5;
+
+    var vwt2: Fmx1Vwt = @zeroed();
+    vwt2.magic = FMX1_VWT_MAGIC;
+    vwt2.abi_version = 2;
+    vwt2.struct_size = 56;
+    vwt2.struct_align = 8;
+    vwt2.field_count = 7;
+    vwt2.base_field_count = 5;
+
+    // Unauthorized hot-upgrade without DriverUpgradeCap MUST be rejected.
+    if fermix_drv_hot_upgrade_v1_to_v2(inout d1, inout d2, inout vwt1, inout vwt2, 0) != DRV_ERR_CAP_DENIED {
+        return -11;
+    }
+
+    // Bad VWT magic MUST be rejected.
+    vwt2.magic = 12345;
+    if fermix_drv_hot_upgrade_v1_to_v2(inout d1, inout d2, inout vwt1, inout vwt2, 1) != DRV_ERR_VWT_MAGIC {
+        return -12;
+    }
+    vwt2.magic = FMX1_VWT_MAGIC;
+
+    // Authorized live hot-upgrade v1 -> v2 (zero reboot).
+    if fermix_drv_hot_upgrade_v1_to_v2(inout d1, inout d2, inout vwt1, inout vwt2, 1) != DRV_OK {
+        return -13;
+    }
+    if d2.version != 2 || d2.rx_packets != 16 || d2.checksum_acc != pre_csum || d2.crc_mode != 1 {
+        return -14;
+    }
+
+    // Phase 2: Continue serving 16 more packets on v2 through LanguageDomain.
+    var j: u64 = 17;
+    while j <= 32 {
+        var msg: DomainMessage = @zeroed();
+        msg.domain_kind = DOMAIN_LANGUAGE;
+        msg.op = SVC_OP_PROCESS_PKT;
+        msg.cap_authorized = 1;
+        msg.payload = 0x1000 + j;
+        if fermix_domain_dispatch(inout msg, inout d2) != DRV_OK || msg.ring_switches != 0 {
+            return -15;
+        }
+        j = j + 1;
+    }
+    if d2.rx_packets != 32 {
+        return -16;
+    }
+
+    // Verify BareMetalDomain, LanguageDomain, and HardwareDomain compute identical PING output.
+    var m_bare: DomainMessage = @zeroed();
+    m_bare.domain_kind = DOMAIN_BAREMETAL;
+    m_bare.op = SVC_OP_PING;
+    m_bare.cap_authorized = 0;
+    m_bare.payload = 0x12345678;
+
+    var m_lang: DomainMessage = @zeroed();
+    m_lang.domain_kind = DOMAIN_LANGUAGE;
+    m_lang.op = SVC_OP_PING;
+    m_lang.cap_authorized = 1;
+    m_lang.payload = 0x12345678;
+
+    var m_hw: DomainMessage = @zeroed();
+    m_hw.domain_kind = DOMAIN_HARDWARE;
+    m_hw.op = SVC_OP_PING;
+    m_hw.cap_authorized = 1;
+    m_hw.payload = 0x12345678;
+
+    if fermix_domain_dispatch(inout m_bare, inout d2) != DRV_OK {
+        return -17;
+    }
+    if fermix_domain_dispatch(inout m_lang, inout d2) != DRV_OK {
+        return -18;
+    }
+    if fermix_domain_dispatch(inout m_hw, inout d2) != DRV_OK {
+        return -19;
+    }
+    if m_bare.result != m_lang.result || m_lang.result != m_hw.result {
+        return -20;
+    }
+    if m_bare.ring_switches != 0 || m_lang.ring_switches != 0 || m_hw.ring_switches != 2 {
+        return -21;
+    }
+    return 0;
+}

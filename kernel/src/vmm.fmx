@@ -18,6 +18,10 @@ const PERM_RX: i64 = 1;
 const PERM_RO_NX: i64 = 2;
 const PERM_RW_NX: i64 = 3;
 const PERM_RWX_FORBIDDEN: i64 = 4;
+const PERM_USER_RX: i64 = 5;
+const PERM_USER_RO_NX: i64 = 6;
+const PERM_USER_RW_NX: i64 = 7;
+const PERM_USER_RWX_FORBIDDEN: i64 = 8;
 
 pub resilient struct VmmPageTables {
     entries: [u64; 4096],
@@ -31,6 +35,10 @@ fn pte_present() -> u64 {
 
 fn pte_writable() -> u64 {
     return 2;
+}
+
+fn pte_user() -> u64 {
+    return 4;
 }
 
 fn pte_ps_2m() -> u64 {
@@ -58,6 +66,15 @@ fn pte_flags_for_perm(perm_mode: i64) -> u64 {
     }
     if perm_mode == PERM_RW_NX {
         return pte_present() | pte_writable() | pte_nx();
+    }
+    if perm_mode == PERM_USER_RX {
+        return pte_present() | pte_user();
+    }
+    if perm_mode == PERM_USER_RO_NX {
+        return pte_present() | pte_user() | pte_nx();
+    }
+    if perm_mode == PERM_USER_RW_NX {
+        return pte_present() | pte_user() | pte_writable() | pte_nx();
     }
     return 0;
 }
@@ -92,12 +109,15 @@ fn child_table_index(pool_phys_base: i64, pte: u64) -> i64 {
     return idx;
 }
 
-fn ensure_child_table(inout vmm: VmmPageTables, parent_table: i64, slot: i64) -> i64 {
+fn ensure_child_table(inout vmm: VmmPageTables, parent_table: i64, slot: i64, allow_user: i64) -> i64 {
     let entry_pos: i64 = parent_table * ENTRIES_PER_TABLE + slot;
     let existing: u64 = vmm.entries[entry_pos];
     if (existing & pte_present()) != 0 {
         if (existing & pte_ps_2m()) != 0 {
             return -2; // Large page already occupies this PD slot
+        }
+        if allow_user != 0 {
+            vmm.entries[entry_pos] = existing | pte_user();
         }
         return child_table_index(vmm.pool_phys_base, existing);
     }
@@ -106,7 +126,11 @@ fn ensure_child_table(inout vmm: VmmPageTables, parent_table: i64, slot: i64) ->
         return -1;
     }
     let child_phys: u64 = (vmm.pool_phys_base + child_idx * PAGE_SIZE) as u64;
-    vmm.entries[entry_pos] = child_phys | pte_present() | pte_writable();
+    var flags: u64 = pte_present() | pte_writable();
+    if allow_user != 0 {
+        flags = flags | pte_user();
+    }
+    vmm.entries[entry_pos] = child_phys | flags;
     return child_idx;
 }
 
@@ -125,7 +149,7 @@ export "C" fn fermix_vmm_init(inout vmm: VmmPageTables, phys_base: i64) -> i64 {
 }
 
 export "C" fn fermix_vmm_map_4k(inout vmm: VmmPageTables, virt: i64, phys: i64, perm_mode: i64) -> i64 {
-    if perm_mode == PERM_RWX_FORBIDDEN {
+    if perm_mode == PERM_RWX_FORBIDDEN || perm_mode == PERM_USER_RWX_FORBIDDEN {
         return -3; // W^X violation rejected
     }
     let leaf_flags: u64 = pte_flags_for_perm(perm_mode);
@@ -135,21 +159,25 @@ export "C" fn fermix_vmm_map_4k(inout vmm: VmmPageTables, virt: i64, phys: i64, 
     if (virt & 4095) != 0 || (phys & 4095) != 0 || virt < 0 || phys < 0 {
         return -1;
     }
+    var allow_user: i64 = 0;
+    if perm_mode >= PERM_USER_RX {
+        allow_user = 1;
+    }
 
     let pml4_i: i64 = (virt >> 39) & 511;
     let pdpt_i: i64 = (virt >> 30) & 511;
     let pd_i: i64 = (virt >> 21) & 511;
     let pt_i: i64 = (virt >> 12) & 511;
 
-    let pdpt_t: i64 = ensure_child_table(inout vmm, 0, pml4_i);
+    let pdpt_t: i64 = ensure_child_table(inout vmm, 0, pml4_i, allow_user);
     if pdpt_t < 0 {
         return -5;
     }
-    let pd_t: i64 = ensure_child_table(inout vmm, pdpt_t, pdpt_i);
+    let pd_t: i64 = ensure_child_table(inout vmm, pdpt_t, pdpt_i, allow_user);
     if pd_t < 0 {
         return -6;
     }
-    let pt_t: i64 = ensure_child_table(inout vmm, pd_t, pd_i);
+    let pt_t: i64 = ensure_child_table(inout vmm, pd_t, pd_i, allow_user);
     if pt_t < 0 {
         return -7;
     }
@@ -175,11 +203,11 @@ export "C" fn fermix_vmm_map_2m(inout vmm: VmmPageTables, virt: i64, phys: i64, 
     let pdpt_i: i64 = (virt >> 30) & 511;
     let pd_i: i64 = (virt >> 21) & 511;
 
-    let pdpt_t: i64 = ensure_child_table(inout vmm, 0, pml4_i);
+    let pdpt_t: i64 = ensure_child_table(inout vmm, 0, pml4_i, 0);
     if pdpt_t < 0 {
         return -5;
     }
-    let pd_t: i64 = ensure_child_table(inout vmm, pdpt_t, pdpt_i);
+    let pd_t: i64 = ensure_child_table(inout vmm, pdpt_t, pdpt_i, 0);
     if pd_t < 0 {
         return -6;
     }

@@ -18,7 +18,7 @@ Following the classic GNU architectural split, `fermix-lang` separates the compi
 | **OS Kernel (This Repo)** | **`fermix-lang/fermix-os`** | OS Kernel | Bare-metal `x86_64` kernel booted & regression-tested under QEMU |
 | **Formal Proofs** | [`fermix-lang/fermix-formal`](https://github.com/fermix-lang/fermix-formal) | Metatheory | Lean 4 memory-safety & MVS soundness proofs |
 
-## Current Milestone · M1 (K1–K4) & M2 (K5–K7) Complete
+## Current Milestone · M1–M3 (K1–K9) & Pure Capability / IsolationDomain Complete
 
 - **Zero-Rust toolchain integration**: Bootstraps the Stage-1 `fermix1` compiler directly from the auditable ISO C23 seed pinned by a 40-char (SHA-1) or 64-char (SHA-256) commit SHA in [`TOOLCHAIN.toml`](TOOLCHAIN.toml).
 - **Real `x86_64` long-mode boot & IDT (`M0` / `K1`)**: Minimal Multiboot1 trampoline (`boot/x86_64/multiboot.S`, `isr.S`, `hal.c`, `linker.ld`) enters 64-bit Long Mode, sets up GDT/TSS + IDT exception handlers (`#DE`/`#UD`/`#DF`/`#GP`/`#PF`), initializes COM1 serial (`0x3F8`), and hands control to pure-Fermix kernel subsystems.
@@ -37,6 +37,9 @@ Following the classic GNU architectural split, `fermix-lang` separates the compi
 | [`kernel/src/sched.fmx`](kernel/src/sched.fmx) | M2 · K5 | PIT timer tick accounting and deterministic round-robin kernel thread scheduler |
 | [`kernel/src/spsc.fmx`](kernel/src/spsc.fmx) | M2 · K6 | Lock-free SPSC ring buffer (`CAP = 64`) integrated from `fermix-wheels` (`fmx_spsc`) |
 | [`kernel/src/virtio.fmx`](kernel/src/virtio.fmx) | M2 · K6 | VirtIO 1.0 modern block driver (`virtio-blk-pci`, `@bitfield`, typed `@mmio`, bounded loops, SPSC DMA handoff) |
+| [`kernel/src/cap.fmx`](kernel/src/cap.fmx) | M3 · #11 C1–C4 | Pure capability-based security kernel (`CapTable`, monotonic attenuation, `sink` delegation, O(1) generational revocation, `DirCap` confinement, ephemeral burn; zero `uid`/`root`) |
+| [`kernel/src/elf64.fmx`](kernel/src/elf64.fmx) | M3 · K8 | Minimal ELF64 `x86_64` executable validator and W^X `PT_LOAD` loader |
+| [`kernel/src/domain_drv.fmx`](kernel/src/domain_drv.fmx) | M3 · K9 & #11 D1–D3 | Pluggable `IsolationDomain` (`BareMetal` / `Hardware` / `Language`) and `"FMX1"` resilient ABI live kernel driver hot-upgrade |
 
 ## Quick Start (Linux / WSL with GCC & QEMU)
 

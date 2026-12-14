@@ -1,10 +1,11 @@
 module fermix_os_wm_comp;
 
-// Fermix OS — Pure-Fermix Mini-Xfce Dirty-Rect Window Compositor (Issue #20 D1).
+// Fermix OS — Pure-Fermix Mint Cinnamon Dirty-Rect Window Compositor (Issue #20).
 // Manages up to 8 overlapping windows (WM_MAX_WINDOWS = 8) with Z-order focus
-// promotion, titlebar drag clamping, minimize/close hit-testing, rectangle
-// clipping/intersection, and minimal 2px-aligned dirty-rect accumulation for
-// 64-bit `rep movsq` flush to PAT/WC GOP VRAM.
+// promotion, titlebar drag clamping (supporting top or bottom panel),
+// minimize/maximize/close hit-testing, rectangle clipping/intersection, and
+// minimal 2px-aligned dirty-rect accumulation for 64-bit `rep movsq` flush to
+// PAT/WC GOP VRAM.
 // Zero raw(FFI), zero using(FFI), zero extern "C", zero as *void, zero libc.
 
 const WM_MAX_WINDOWS: i64 = 8;
@@ -19,6 +20,7 @@ const WM_EVT_DRAG_END: i64 = 4;
 const WM_EVT_MINIMIZE: i64 = 5;
 const WM_EVT_CLOSE: i64 = 6;
 const WM_EVT_RESTORE: i64 = 7;
+const WM_EVT_MAXIMIZE: i64 = 8;
 
 // Window hit-test region codes
 const WM_HIT_NONE: i64 = 0;
@@ -26,6 +28,7 @@ const WM_HIT_CLIENT: i64 = 1;
 const WM_HIT_TITLEBAR: i64 = 2;
 const WM_HIT_MIN_BTN: i64 = 3;
 const WM_HIT_CLOSE_BTN: i64 = 4;
+const WM_HIT_MAX_BTN: i64 = 5;
 
 // Dirty / clipped rectangle descriptor aligned with `FbDirtyRect`.
 pub resilient struct WmRect {
@@ -48,11 +51,12 @@ pub resilient struct WmSurfaceMeta {
     dirty: i64,
 }
 
-// Pure-Fermix Mini-Xfce multi-window compositor state (SoA layout, max 8 windows).
+// Pure-Fermix multi-window compositor state (SoA layout, max 8 windows).
 pub resilient struct WmCompositor {
     screen_w: i64,
     screen_h: i64,
     topbar_h: i64,
+    bottom_panel_h: i64,
     scale: i64,
     window_count: i64,
     next_z: i64,
@@ -75,6 +79,11 @@ pub resilient struct WmCompositor {
     win_z: [i64; 8],
     win_visible: [i64; 8],
     win_minimized: [i64; 8],
+    win_maximized: [i64; 8],
+    win_saved_x: [i64; 8],
+    win_saved_y: [i64; 8],
+    win_saved_w: [i64; 8],
+    win_saved_h: [i64; 8],
     win_focused: [i64; 8],
     win_titlebar_h: [i64; 8],
     win_dirty: [i64; 8],
@@ -287,6 +296,7 @@ export "C" fn fermix_wm_init(
     wm.screen_w = screen_w;
     wm.screen_h = screen_h;
     wm.topbar_h = topbar_h;
+    wm.bottom_panel_h = 0;
     wm.scale = sc;
     wm.window_count = 0;
     wm.next_z = 1;
@@ -314,12 +324,26 @@ export "C" fn fermix_wm_init(
         wm.win_z[i] = 0;
         wm.win_visible[i] = 0;
         wm.win_minimized[i] = 0;
+        wm.win_maximized[i] = 0;
+        wm.win_saved_x[i] = 0;
+        wm.win_saved_y[i] = 0;
+        wm.win_saved_w[i] = 0;
+        wm.win_saved_h[i] = 0;
         wm.win_focused[i] = 0;
         wm.win_titlebar_h[i] = 0;
         wm.win_dirty[i] = 0;
         i = i + 1;
     }
     fermix_wm_dirty_clear(inout wm);
+    return 0;
+}
+
+@no_recursion
+export "C" fn fermix_wm_set_bottom_panel(inout wm: WmCompositor, panel_h: i64) -> i64 {
+    if panel_h < 0 || wm.topbar_h + panel_h >= wm.screen_h {
+        return -1;
+    }
+    wm.bottom_panel_h = panel_h;
     return 0;
 }
 
@@ -341,19 +365,27 @@ fn clamp_win_x(wm_w: i64, win_w: i64, x: i64) -> i64 {
 }
 
 @no_recursion
-fn clamp_win_y(wm_h: i64, topbar_h: i64, win_h: i64, titlebar_h: i64, y: i64) -> i64 {
+fn clamp_win_y(
+    wm_h: i64,
+    topbar_h: i64,
+    bottom_panel_h: i64,
+    win_h: i64,
+    titlebar_h: i64,
+    y: i64,
+) -> i64 {
+    let work_bottom: i64 = wm_h - bottom_panel_h;
     var ny: i64 = y;
     if ny < topbar_h {
         ny = topbar_h;
     }
-    let avail_h: i64 = wm_h - topbar_h;
+    let avail_h: i64 = work_bottom - topbar_h;
     if win_h <= avail_h {
-        let max_y: i64 = wm_h - win_h;
+        let max_y: i64 = work_bottom - win_h;
         if ny > max_y {
             ny = max_y;
         }
     } else {
-        let max_y: i64 = wm_h - titlebar_h;
+        let max_y: i64 = work_bottom - titlebar_h;
         if ny > max_y {
             ny = max_y;
         }
@@ -467,12 +499,19 @@ export "C" fn fermix_wm_create_window(
         cw = wm.screen_w;
     }
     var ch: i64 = h;
-    let max_h: i64 = wm.screen_h - wm.topbar_h;
+    let max_h: i64 = wm.screen_h - wm.topbar_h - wm.bottom_panel_h;
     if ch > max_h {
         ch = max_h;
     }
     let cx: i64 = clamp_win_x(wm.screen_w, cw, x);
-    let cy: i64 = clamp_win_y(wm.screen_h, wm.topbar_h, ch, titlebar_h, y);
+    let cy: i64 = clamp_win_y(
+        wm.screen_h,
+        wm.topbar_h,
+        wm.bottom_panel_h,
+        ch,
+        titlebar_h,
+        y,
+    );
 
     wm.win_used[slot] = 1;
     wm.win_id[slot] = id;
@@ -483,6 +522,11 @@ export "C" fn fermix_wm_create_window(
     wm.win_titlebar_h[slot] = titlebar_h;
     wm.win_visible[slot] = 1;
     wm.win_minimized[slot] = 0;
+    wm.win_maximized[slot] = 0;
+    wm.win_saved_x[slot] = cx;
+    wm.win_saved_y[slot] = cy;
+    wm.win_saved_w[slot] = cw;
+    wm.win_saved_h[slot] = ch;
     wm.win_dirty[slot] = 1;
     wm.window_count = wm.window_count + 1;
 
@@ -523,6 +567,42 @@ export "C" fn fermix_wm_restore_window(inout wm: WmCompositor, slot: i64) -> i64
 }
 
 @no_recursion
+export "C" fn fermix_wm_toggle_maximize(inout wm: WmCompositor, slot: i64) -> i64 {
+    if slot < 0 || slot >= WM_MAX_WINDOWS || wm.win_used[slot] == 0 {
+        return -1;
+    }
+    if wm.dragging != 0 && wm.drag_slot == slot {
+        wm.dragging = 0;
+        wm.drag_slot = -1;
+    }
+    let ox: i64 = wm.win_x[slot];
+    let oy: i64 = wm.win_y[slot];
+    let ow: i64 = wm.win_w[slot];
+    let oh: i64 = wm.win_h[slot];
+    fermix_wm_dirty_add(inout wm, ox, oy, ow, oh);
+
+    if wm.win_maximized[slot] == 0 {
+        wm.win_saved_x[slot] = ox;
+        wm.win_saved_y[slot] = oy;
+        wm.win_saved_w[slot] = ow;
+        wm.win_saved_h[slot] = oh;
+        wm.win_x[slot] = 0;
+        wm.win_y[slot] = wm.topbar_h;
+        wm.win_w[slot] = wm.screen_w;
+        wm.win_h[slot] = wm.screen_h - wm.topbar_h - wm.bottom_panel_h;
+        wm.win_maximized[slot] = 1;
+    } else {
+        wm.win_x[slot] = wm.win_saved_x[slot];
+        wm.win_y[slot] = wm.win_saved_y[slot];
+        wm.win_w[slot] = wm.win_saved_w[slot];
+        wm.win_h[slot] = wm.win_saved_h[slot];
+        wm.win_maximized[slot] = 0;
+    }
+    fermix_wm_focus_window(inout wm, slot);
+    return 0;
+}
+
+@no_recursion
 export "C" fn fermix_wm_close_window(inout wm: WmCompositor, slot: i64) -> i64 {
     if slot < 0 || slot >= WM_MAX_WINDOWS || wm.win_used[slot] == 0 {
         return -1;
@@ -539,6 +619,7 @@ export "C" fn fermix_wm_close_window(inout wm: WmCompositor, slot: i64) -> i64 {
     wm.win_used[slot] = 0;
     wm.win_visible[slot] = 0;
     wm.win_minimized[slot] = 0;
+    wm.win_maximized[slot] = 0;
     wm.win_focused[slot] = 0;
     wm.win_z[slot] = 0;
     wm.win_dirty[slot] = 0;
@@ -549,7 +630,7 @@ export "C" fn fermix_wm_close_window(inout wm: WmCompositor, slot: i64) -> i64 {
     return 0;
 }
 
-// Compute titlebar button geometry (close = rightmost, minimize = left of close).
+// Compute titlebar button geometry (close = rightmost, max = middle, min = left of max).
 @no_recursion
 export "C" fn fermix_wm_hit_test_window(
     inout wm: WmCompositor,
@@ -574,17 +655,24 @@ export "C" fn fermix_wm_hit_test_window(
     }
     if py < wy + tbh {
         let sc: i64 = wm.scale;
-        let pad: i64 = 4 * sc;
-        var btn_sz: i64 = tbh - 8 * sc;
+        let pad: i64 = 6 * sc;
+        var btn_sz: i64 = 18 * sc;
+        if btn_sz > tbh - 6 * sc {
+            btn_sz = tbh - 6 * sc;
+        }
         if btn_sz < 12 * sc {
             btn_sz = 12 * sc;
         }
         let btn_y: i64 = wy + (tbh - btn_sz) / 2;
         let close_x: i64 = wx + ww - pad - btn_sz;
-        let min_x: i64 = close_x - pad - btn_sz;
+        let max_x: i64 = close_x - pad - btn_sz;
+        let min_x: i64 = max_x - pad - btn_sz;
 
         if px >= close_x && px < close_x + btn_sz && py >= btn_y && py < btn_y + btn_sz {
             return WM_HIT_CLOSE_BTN;
+        }
+        if px >= max_x && px < max_x + btn_sz && py >= btn_y && py < btn_y + btn_sz {
+            return WM_HIT_MAX_BTN;
         }
         if px >= min_x && px < min_x + btn_sz && py >= btn_y && py < btn_y + btn_sz {
             return WM_HIT_MIN_BTN;
@@ -623,7 +711,7 @@ export "C" fn fermix_wm_pick_topmost(inout wm: WmCompositor, px: i64, py: i64) -
 @no_recursion
 export "C" fn fermix_wm_pointer_down(inout wm: WmCompositor, px: i64, py: i64) -> i64 {
     wm.last_event_slot = -1;
-    if py < wm.topbar_h {
+    if py < wm.topbar_h || py >= wm.screen_h - wm.bottom_panel_h {
         return WM_EVT_NONE;
     }
     let slot: i64 = fermix_wm_pick_topmost(inout wm, px, py);
@@ -636,12 +724,16 @@ export "C" fn fermix_wm_pointer_down(inout wm: WmCompositor, px: i64, py: i64) -
         fermix_wm_close_window(inout wm, slot);
         return WM_EVT_CLOSE;
     }
+    if hit == WM_HIT_MAX_BTN {
+        fermix_wm_toggle_maximize(inout wm, slot);
+        return WM_EVT_MAXIMIZE;
+    }
     if hit == WM_HIT_MIN_BTN {
         fermix_wm_minimize_window(inout wm, slot);
         return WM_EVT_MINIMIZE;
     }
     fermix_wm_focus_window(inout wm, slot);
-    if hit == WM_HIT_TITLEBAR {
+    if hit == WM_HIT_TITLEBAR && wm.win_maximized[slot] == 0 {
         wm.dragging = 1;
         wm.drag_slot = slot;
         wm.drag_off_x = px - wm.win_x[slot];
@@ -669,7 +761,14 @@ export "C" fn fermix_wm_pointer_move(inout wm: WmCompositor, px: i64, py: i64) -
     let tbh: i64 = wm.win_titlebar_h[slot];
 
     let nx: i64 = clamp_win_x(wm.screen_w, ww, px - wm.drag_off_x);
-    let ny: i64 = clamp_win_y(wm.screen_h, wm.topbar_h, wh, tbh, py - wm.drag_off_y);
+    let ny: i64 = clamp_win_y(
+        wm.screen_h,
+        wm.topbar_h,
+        wm.bottom_panel_h,
+        wh,
+        tbh,
+        py - wm.drag_off_y,
+    );
     if nx == old_x && ny == old_y {
         return WM_EVT_NONE;
     }
@@ -783,24 +882,26 @@ export "C" fn fermix_wm_get_surface_meta(
 }
 
 // Deterministic pure-Fermix self-test verifying Z-order promotion, drag + dirty-rect
-// union, minimize/close hit-testing, rectangle clipping, and bounds clamping.
+// union, minimize/maximize/close hit-testing, bottom-panel clamping, and clipping.
 @no_recursion
 export "C" fn fermix_wm_comp_self_test() -> i64 {
     var wm: WmCompositor = @zeroed();
-    if fermix_wm_init(inout wm, 1280, 800, 30, 1) != 0 {
+    if fermix_wm_init(inout wm, 1280, 800, 0, 1) != 0 {
         return -10;
     }
+    if fermix_wm_set_bottom_panel(inout wm, 40) != 0 {
+        return -9;
+    }
 
-    // 1. Create two overlapping windows + test bounds clamping (y=10 clamps to topbar_h=30)
-    let s0: i64 = fermix_wm_create_window(inout wm, 101, 20, 10, 640, 480, 26);
-    if s0 != 0 || wm.win_y[0] != 30 {
+    // 1. Create two overlapping windows + test bounds clamping (y=-10 clamps to 0)
+    let s0: i64 = fermix_wm_create_window(inout wm, 101, 20, -10, 640, 480, 32);
+    if s0 != 0 || wm.win_y[0] != 0 {
         return -11;
     }
-    let s1: i64 = fermix_wm_create_window(inout wm, 102, 400, 120, 480, 360, 26);
+    let s1: i64 = fermix_wm_create_window(inout wm, 102, 400, 120, 480, 360, 32);
     if s1 != 1 || wm.window_count != 2 {
         return -12;
     }
-    // Window 1 is on top of Window 0
     if fermix_wm_get_z_sorted_slot(inout wm, 0) != 0 || fermix_wm_get_z_sorted_slot(inout wm, 1) != 1 {
         return -13;
     }
@@ -821,16 +922,15 @@ export "C" fn fermix_wm_comp_self_test() -> i64 {
         return -16;
     }
 
-    // 4. Titlebar drag start + move + bounds clamping + dirty-rect union
+    // 4. Titlebar drag start + move + bottom-panel clamping + dirty-rect union
     fermix_wm_dirty_clear(inout wm);
-    // Click titlebar of Window 0 at (120, 42)
-    let ev_ds: i64 = fermix_wm_pointer_down(inout wm, 120, 42);
+    let ev_ds: i64 = fermix_wm_pointer_down(inout wm, 120, 16);
     if ev_ds != WM_EVT_DRAG_START || wm.dragging != 1 || wm.drag_slot != 0 {
         return -17;
     }
-    // Drag right by +35, try dragging above topbar_h (py=5 -> clamped to y=30)
-    let ev_dm: i64 = fermix_wm_pointer_move(inout wm, 155, 5);
-    if ev_dm != WM_EVT_DRAG_MOVE || wm.win_x[0] != 55 || wm.win_y[0] != 30 {
+    // Drag right by +35, try dragging below bottom panel (py=700 -> clamps y to 760-480=280)
+    let ev_dm: i64 = fermix_wm_pointer_move(inout wm, 155, 700);
+    if ev_dm != WM_EVT_DRAG_MOVE || wm.win_x[0] != 55 || wm.win_y[0] != 280 {
         return -18;
     }
     if fermix_wm_dirty_count(inout wm) != 1 {
@@ -840,8 +940,7 @@ export "C" fn fermix_wm_comp_self_test() -> i64 {
     if fermix_wm_dirty_get(inout wm, 0, inout dr) != 1 {
         return -20;
     }
-    // Old x=[20, 660], new x=[55, 695] -> coalesced 2px-aligned x0=20, x1=696
-    if dr.x0 != 20 || dr.x1 != 696 || dr.y0 != 30 || dr.y1 != 510 {
+    if dr.x0 != 20 || dr.x1 != 696 || dr.y0 != 0 || dr.y1 != 760 {
         return -21;
     }
     if fermix_wm_pointer_up(inout wm) != WM_EVT_DRAG_END || wm.dragging != 0 {
@@ -850,25 +949,36 @@ export "C" fn fermix_wm_comp_self_test() -> i64 {
 
     // 5. Rectangle clipping / intersection
     var clip: WmRect = @zeroed();
-    if fermix_wm_window_clip_to_rect(inout wm, 0, 500, 100, 800, 300, inout clip) != 1 {
+    if fermix_wm_window_clip_to_rect(inout wm, 0, 500, 300, 800, 500, inout clip) != 1 {
         return -23;
     }
-    if clip.x0 != 500 || clip.y0 != 100 || clip.x1 != 695 || clip.y1 != 300 {
+    if clip.x0 != 500 || clip.y0 != 300 || clip.x1 != 695 || clip.y1 != 500 {
         return -24;
     }
 
-    // 6. Titlebar minimize button hit-test on Window 0 (x=55, y=30, w=640, tbh=26, sc=1)
-    // btn_sz = 26 - 8 = 18, pad = 4 -> close_x = 55+640-4-18 = 673, min_x = 673-4-18 = 651
-    let ev_min: i64 = fermix_wm_pointer_down(inout wm, 655, 42);
+    // 6. Titlebar minimize / maximize / close button hit-tests on Window 0
+    // x=55, y=280, w=640, tbh=32, sc=1: btn_sz=18, pad=6, btn_y=287
+    // close_x = 55+640-6-18 = 671, max_x = 671-6-18 = 647, min_x = 647-6-18 = 623
+    let ev_min: i64 = fermix_wm_pointer_down(inout wm, 628, 294);
     if ev_min != WM_EVT_MINIMIZE || wm.win_minimized[0] != 1 || wm.win_visible[0] != 0 || wm.focused_slot != 1 {
         return -25;
     }
     if fermix_wm_restore_window(inout wm, 0) != 0 || wm.win_visible[0] != 1 || wm.focused_slot != 0 {
         return -26;
     }
+    // Maximize button click at x=652, y=294
+    let ev_max: i64 = fermix_wm_pointer_down(inout wm, 652, 294);
+    if ev_max != WM_EVT_MAXIMIZE || wm.win_maximized[0] != 1 || wm.win_w[0] != 1280 || wm.win_h[0] != 760 {
+        return -28;
+    }
+    // Unmaximize button click on maximized Window 0: close_x=1256, max_x=1232, btn_y=7
+    let ev_unmax: i64 = fermix_wm_pointer_down(inout wm, 1238, 14);
+    if ev_unmax != WM_EVT_MAXIMIZE || wm.win_maximized[0] != 0 || wm.win_w[0] != 640 || wm.win_y[0] != 280 {
+        return -29;
+    }
 
-    // 7. Titlebar close button hit-test on Window 0 (close_x = 673..691)
-    let ev_close: i64 = fermix_wm_pointer_down(inout wm, 680, 42);
+    // 7. Titlebar close button hit-test on Window 0 (close_x = 671..689)
+    let ev_close: i64 = fermix_wm_pointer_down(inout wm, 678, 294);
     if ev_close != WM_EVT_CLOSE || wm.win_used[0] != 0 || wm.window_count != 1 || wm.focused_slot != 1 {
         return -27;
     }

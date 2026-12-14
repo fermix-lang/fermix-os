@@ -38,8 +38,24 @@ FORBIDDEN_KERNEL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("as *void", re.compile(r"\bas\s+\*void\b")),
 )
 
-USES_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)")
-SHA_PIN_RE = re.compile(r"^[^@]+@(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+USES_RE = re.compile(r"^\s*-?\s*uses:\s*([^\s#]+)(?:\s*#\s*(.*))?$")
+SHA_PIN_RE = re.compile(r"^([^@]+)@([0-9a-f]{40}|[0-9a-f]{64})$")
+VERSION_TAG_RE = re.compile(r"\bv(\d+)(?:\.\d+)*\b")
+MIN_NODE24_ACTION_MAJOR: dict[str, int] = {
+    "actions/checkout": 6,
+    "actions/upload-artifact": 7,
+    "actions/download-artifact": 7,
+    "actions/setup-python": 6,
+    "actions/setup-node": 6,
+    "actions/cache": 5,
+    "actions/github-script": 8,
+    "astral-sh/setup-uv": 8,
+}
+FORBIDDEN_NODE20_SHAS: frozenset[str] = frozenset(
+    {
+        "ea165f8d65b6e75b540449e92b4886f43607fa02",  # actions/upload-artifact v4 (node20)
+    }
+)
 CONVENTIONAL_TITLE_RE = re.compile(
     r"^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: .+"
 )
@@ -107,13 +123,36 @@ def check_actions_sha_pinning(root: Path = ROOT) -> list[str]:
             if match is None:
                 continue
             target = match.group(1)
+            comment = (match.group(2) or "").strip()
             if target.startswith("./"):
                 continue
-            if not SHA_PIN_RE.match(target):
+            pin_match = SHA_PIN_RE.match(target)
+            if pin_match is None:
                 errors.append(
                     f"{rel}:{lineno}: GitHub Action `{target}` must be pinned to a "
                     "40-char (SHA-1) or 64-char (SHA-256) commit SHA"
                 )
+                continue
+            action_name, commit_sha = pin_match.group(1), pin_match.group(2)
+            if commit_sha in FORBIDDEN_NODE20_SHAS:
+                errors.append(
+                    f"{rel}:{lineno}: GitHub Action `{target}` uses a deprecated Node.js 20 "
+                    "commit SHA; upgrade to a Node.js 24+ release"
+                )
+            min_major = MIN_NODE24_ACTION_MAJOR.get(action_name)
+            if min_major is not None:
+                ver_match = VERSION_TAG_RE.search(comment)
+                if ver_match is None:
+                    errors.append(
+                        f"{rel}:{lineno}: GitHub Action `{action_name}` must include a "
+                        f"`# v<major>` version comment (>= v{min_major}, Node.js 24+)"
+                    )
+                elif int(ver_match.group(1)) < min_major:
+                    errors.append(
+                        f"{rel}:{lineno}: GitHub Action `{action_name}` is pinned to "
+                        f"`v{ver_match.group(1)}` (Node.js 20 deprecated); "
+                        f"require >= v{min_major} (Node.js 24+)"
+                    )
     return errors
 
 

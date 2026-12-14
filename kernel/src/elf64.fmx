@@ -1,26 +1,61 @@
 module fermix_os_elf64;
 
-// Fermix OS (K8) — Pure-Fermix Minimal ELF64 x86_64 Executable Validator & Loader.
-// Zero raw(FFI), zero extern "C", zero libc.
-// Parses an ELF64 image buffer, verifies ELF64/LE/ET_EXEC/EM_X86_64 headers and
-// PT_LOAD bounds, and enforces strict W^X (rejecting PF_W | PF_X segments).
+// Fermix OS (M3 K8 + Issue #23 L1) — Pure-Fermix Static ELF64 Validator & Segment Planner.
+// Zero libc, zero heap allocation, zero-copy `inout` validation, @no_recursion + bounded loops.
+//
+// Validates ELF64/LE/x86_64 headers (ET_EXEC and ET_DYN), parses bounded PT_LOAD program
+// headers with integer-overflow-safe offset/vaddr arithmetic, enforces canonical user-space
+// virtual address bounds (rejecting any kernel-half overlap), enforces non-overlapping
+// PT_LOAD segments, and enforces strict W^X (rejecting PF_W | PF_X).
 
 const ELF_MAX_BYTES: i64 = 512;
+const ELF_HDR_SIZE: i64 = 64;
+const ELF_PHDR_SIZE: i64 = 56;
+const ELF_MAX_PHDRS: i64 = 4;
+const ELF_MAX_SEG_MEMSZ: u64 = 65536; // 64 KiB per planned segment in bounded L1 planner
+
+const ET_EXEC: u64 = 2;
+const ET_DYN: u64 = 3;
+const EM_X86_64: u64 = 62;
+
 const PT_LOAD: u32 = 1;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
+
+// Canonical x86_64 user-space bounds: reject null page (< 0x1000) and kernel half (>= 0x8000_0000_0000).
+const USER_VA_MIN: u64 = 0x0000000000001000;
+const USER_VA_MAX: u64 = 0x00007FFFFFFFE000;
 
 // Matches kernel/src/vmm.fmx userland permission modes.
 const PERM_USER_RX: i64 = 5;
 const PERM_USER_RO_NX: i64 = 6;
 const PERM_USER_RW_NX: i64 = 7;
 
+// Deterministic error codes (preserving K8/K10 compatibility: -7 = W^X violation).
+const ELF_OK: i64 = 0;
+const ELF_ERR_SIZE: i64 = -1;
+const ELF_ERR_MAGIC: i64 = -2;
+const ELF_ERR_CLASS_DATA: i64 = -3;
+const ELF_ERR_TYPE_MACHINE: i64 = -4;
+const ELF_ERR_PHDR_META: i64 = -5;
+const ELF_ERR_PHDR_OOB: i64 = -6;
+const ELF_ERR_WX_VIOLATION: i64 = -7;
+const ELF_ERR_SEG_SIZE: i64 = -8;
+const ELF_ERR_SEG_OOB: i64 = -9;
+const ELF_ERR_VADDR_ALIGN: i64 = -10;
+const ELF_ERR_ENTRY_OOB: i64 = -11;
+const ELF_ERR_NO_READ: i64 = -12;
+const ELF_ERR_NO_LOAD: i64 = -13;
+const ELF_ERR_KERNEL_OVERLAP: i64 = -14;
+const ELF_ERR_SEG_OVERLAP: i64 = -15;
+
 pub resilient struct Elf64Image {
     bytes: [u8; 512],
     len: i64,
 }
 
+// Primary single-segment load plan (compatible with K8 Ring-3 & K10 multi-process boot).
 pub resilient struct Elf64LoadPlan {
     valid: i64,
     entry_va: u64,
@@ -31,24 +66,251 @@ pub resilient struct Elf64LoadPlan {
     vmm_perm: i64,
 }
 
+// Multi-segment L1 static ELF64 load plan (up to 4 non-overlapping W^X PT_LOAD segments).
+pub resilient struct Elf64MultiPlan {
+    valid: i64,
+    is_pie: i64,
+    entry_va: u64,
+    seg_count: i64,
+    min_vaddr: u64,
+    max_vaddr: u64,
+    seg_vaddr: [u64; 4],
+    seg_offset: [u64; 4],
+    seg_filesz: [u64; 4],
+    seg_memsz: [u64; 4],
+    seg_vmm_perm: [i64; 4],
+}
+
+@no_recursion
 fn read_u16_le(inout img: Elf64Image, off: i64) -> u64 {
     let b0: u64 = img.bytes[off] as u64;
     let b1: u64 = img.bytes[off + 1] as u64;
     return b0 | (b1 << 8);
 }
 
+@no_recursion
 fn read_u32_le(inout img: Elf64Image, off: i64) -> u64 {
     let lo: u64 = read_u16_le(inout img, off);
     let hi: u64 = read_u16_le(inout img, off + 2);
     return lo | (hi << 16);
 }
 
+@no_recursion
 fn read_u64_le(inout img: Elf64Image, off: i64) -> u64 {
     let lo: u64 = read_u32_le(inout img, off);
     let hi: u64 = read_u32_le(inout img, off + 4);
     return lo | (hi << 32);
 }
 
+@no_recursion
+fn write_u16_le(inout img: Elf64Image, off: i64, val: u64) {
+    img.bytes[off] = (val & 255) as u8;
+    img.bytes[off + 1] = ((val >> 8) & 255) as u8;
+}
+
+@no_recursion
+fn write_u32_le(inout img: Elf64Image, off: i64, val: u64) {
+    write_u16_le(inout img, off, val & 65535);
+    write_u16_le(inout img, off + 2, (val >> 16) & 65535);
+}
+
+@no_recursion
+fn write_u64_le(inout img: Elf64Image, off: i64, val: u64) {
+    write_u32_le(inout img, off, val & 4294967295);
+    write_u32_le(inout img, off + 4, (val >> 32) & 4294967295);
+}
+
+@no_recursion
+fn classify_wx_perm(p_flags: u32) -> i64 {
+    if (p_flags & PF_W) != 0 && (p_flags & PF_X) != 0 {
+        return ELF_ERR_WX_VIOLATION;
+    }
+    if (p_flags & PF_X) != 0 {
+        return PERM_USER_RX;
+    }
+    if (p_flags & PF_W) != 0 {
+        return PERM_USER_RW_NX;
+    }
+    if (p_flags & PF_R) != 0 {
+        return PERM_USER_RO_NX;
+    }
+    return ELF_ERR_NO_READ;
+}
+
+@no_recursion
+fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> i64 {
+    let a_end: u64 = a_start + a_len;
+    let b_end: u64 = b_start + b_len;
+    if a_start < b_end && b_start < a_end {
+        return 1;
+    }
+    return 0;
+}
+
+@no_recursion
+fn clear_multi_plan(inout multi: Elf64MultiPlan) {
+    multi.valid = 0;
+    multi.is_pie = 0;
+    multi.entry_va = 0;
+    multi.seg_count = 0;
+    multi.min_vaddr = 0;
+    multi.max_vaddr = 0;
+    var i: i64 = 0;
+    loop(max = 4) {
+        if i >= 4 {
+            break;
+        }
+        multi.seg_vaddr[i] = 0;
+        multi.seg_offset[i] = 0;
+        multi.seg_filesz[i] = 0;
+        multi.seg_memsz[i] = 0;
+        multi.seg_vmm_perm[i] = 0;
+        i = i + 1;
+    }
+}
+
+// L1 zero-copy static ELF64 validator & multi-segment PT_LOAD planner.
+export "C" fn fermix_elf64_plan_static(
+    inout img: Elf64Image,
+    inout multi: Elf64MultiPlan
+) -> i64 {
+    clear_multi_plan(inout multi);
+
+    let img_len: i64 = img.len;
+    if img_len < ELF_HDR_SIZE || img_len > ELF_MAX_BYTES {
+        return ELF_ERR_SIZE;
+    }
+    let img_len_u: u64 = img_len as u64;
+
+    // Magic: 0x7F 'E' 'L' 'F'
+    if img.bytes[0] != 127 || img.bytes[1] != 69 || img.bytes[2] != 76 || img.bytes[3] != 70 {
+        return ELF_ERR_MAGIC;
+    }
+    // EI_CLASS = 2 (ELFCLASS64), EI_DATA = 1 (ELFDATA2LSB), EI_VERSION = 1
+    if img.bytes[4] != 2 || img.bytes[5] != 1 || img.bytes[6] != 1 {
+        return ELF_ERR_CLASS_DATA;
+    }
+
+    let e_type: u64 = read_u16_le(inout img, 16);
+    let e_machine: u64 = read_u16_le(inout img, 18);
+    if (e_type != ET_EXEC && e_type != ET_DYN) || e_machine != EM_X86_64 {
+        return ELF_ERR_TYPE_MACHINE;
+    }
+
+    let e_entry: u64 = read_u64_le(inout img, 24);
+    let e_phoff: u64 = read_u64_le(inout img, 32);
+    let e_phentsize: u64 = read_u16_le(inout img, 54);
+    let e_phnum: u64 = read_u16_le(inout img, 56);
+
+    if e_phentsize != (ELF_PHDR_SIZE as u64) || e_phnum == 0 || e_phnum > (ELF_MAX_PHDRS as u64) {
+        return ELF_ERR_PHDR_META;
+    }
+
+    // Overflow-safe PHDR table bounds validation.
+    let ph_table_bytes: u64 = e_phnum * (ELF_PHDR_SIZE as u64);
+    if e_phoff < (ELF_HDR_SIZE as u64) || e_phoff > img_len_u || ph_table_bytes > img_len_u - e_phoff {
+        return ELF_ERR_PHDR_OOB;
+    }
+
+    let phoff_i: i64 = e_phoff as i64;
+    let phnum_i: i64 = e_phnum as i64;
+    var seg_count: i64 = 0;
+    var entry_in_exec: i64 = 0;
+    var min_va: u64 = USER_VA_MAX;
+    var max_va: u64 = 0;
+
+    var i: i64 = 0;
+    loop(max = 4) {
+        if i >= phnum_i {
+            break;
+        }
+        let base: i64 = phoff_i + i * ELF_PHDR_SIZE;
+        let p_type: u32 = read_u32_le(inout img, base) as u32;
+        if p_type == PT_LOAD {
+            let p_flags: u32 = read_u32_le(inout img, base + 4) as u32;
+            let p_offset: u64 = read_u64_le(inout img, base + 8);
+            let p_vaddr: u64 = read_u64_le(inout img, base + 16);
+            let p_filesz: u64 = read_u64_le(inout img, base + 32);
+            let p_memsz: u64 = read_u64_le(inout img, base + 40);
+
+            // Strict W^X enforcement: reject writable + executable ELF segments.
+            let perm: i64 = classify_wx_perm(p_flags);
+            if perm < 0 {
+                return perm;
+            }
+            if p_filesz > p_memsz || p_memsz == 0 || p_memsz > ELF_MAX_SEG_MEMSZ {
+                return ELF_ERR_SEG_SIZE;
+            }
+            // Overflow-safe file slice bounds check.
+            if p_offset > img_len_u || p_filesz > img_len_u - p_offset {
+                return ELF_ERR_SEG_OOB;
+            }
+            // Page-aligned non-null userland address check.
+            if (p_vaddr & 4095) != 0 || p_vaddr < USER_VA_MIN {
+                return ELF_ERR_VADDR_ALIGN;
+            }
+            // Overflow-safe canonical user-half ceiling check (no kernel-half overlap).
+            if p_vaddr > USER_VA_MAX || p_memsz > USER_VA_MAX - p_vaddr {
+                return ELF_ERR_KERNEL_OVERLAP;
+            }
+
+            // Reject overlapping PT_LOAD virtual address ranges.
+            var prev: i64 = 0;
+            loop(max = 4) {
+                if prev >= seg_count {
+                    break;
+                }
+                if ranges_overlap(p_vaddr, p_memsz, multi.seg_vaddr[prev], multi.seg_memsz[prev]) != 0 {
+                    return ELF_ERR_SEG_OVERLAP;
+                }
+                prev = prev + 1;
+            }
+
+            if e_entry >= p_vaddr && e_entry < p_vaddr + p_memsz {
+                if (p_flags & PF_X) != 0 {
+                    entry_in_exec = 1;
+                }
+            }
+
+            if p_vaddr < min_va {
+                min_va = p_vaddr;
+            }
+            let seg_end: u64 = p_vaddr + p_memsz;
+            if seg_end > max_va {
+                max_va = seg_end;
+            }
+
+            multi.seg_vaddr[seg_count] = p_vaddr;
+            multi.seg_offset[seg_count] = p_offset;
+            multi.seg_filesz[seg_count] = p_filesz;
+            multi.seg_memsz[seg_count] = p_memsz;
+            multi.seg_vmm_perm[seg_count] = perm;
+            seg_count = seg_count + 1;
+        }
+        i = i + 1;
+    }
+
+    if seg_count == 0 {
+        return ELF_ERR_NO_LOAD;
+    }
+    if entry_in_exec == 0 {
+        return ELF_ERR_ENTRY_OOB;
+    }
+
+    multi.valid = 1;
+    if e_type == ET_DYN {
+        multi.is_pie = 1;
+    } else {
+        multi.is_pie = 0;
+    }
+    multi.entry_va = e_entry;
+    multi.seg_count = seg_count;
+    multi.min_vaddr = min_va;
+    multi.max_vaddr = max_va;
+    return ELF_OK;
+}
+
+// K8/K10-compatible single-plan entry point delegating to the L1 multi-segment planner.
 export "C" fn fermix_elf64_parse(
     inout img: Elf64Image,
     inout plan: Elf64LoadPlan
@@ -61,99 +323,163 @@ export "C" fn fermix_elf64_parse(
     plan.seg_memsz = 0;
     plan.vmm_perm = 0;
 
-    let img_len: i64 = img.len;
-    if img_len < 64 || img_len > ELF_MAX_BYTES {
-        return -1;
+    var multi: Elf64MultiPlan = @zeroed();
+    let rc: i64 = fermix_elf64_plan_static(inout img, inout multi);
+    if rc != ELF_OK {
+        return rc;
     }
 
-    // Magic: 0x7F 'E' 'L' 'F'
-    if img.bytes[0] != 127 || img.bytes[1] != 69 || img.bytes[2] != 76 || img.bytes[3] != 70 {
-        return -2;
-    }
-    // EI_CLASS = 2 (ELFCLASS64), EI_DATA = 1 (ELFDATA2LSB), EI_VERSION = 1
-    if img.bytes[4] != 2 || img.bytes[5] != 1 || img.bytes[6] != 1 {
-        return -3;
-    }
-
-    let e_type: u64 = read_u16_le(inout img, 16);
-    let e_machine: u64 = read_u16_le(inout img, 18);
-    if e_type != 2 || e_machine != 62 { // ET_EXEC=2, EM_X86_64=62
-        return -4;
-    }
-
-    let e_entry: u64 = read_u64_le(inout img, 24);
-    let e_phoff: u64 = read_u64_le(inout img, 32);
-    let e_phentsize: u64 = read_u16_le(inout img, 54);
-    let e_phnum: u64 = read_u16_le(inout img, 56);
-
-    if e_phentsize != 56 || e_phnum == 0 || e_phnum > 4 {
-        return -5;
-    }
-    let phoff_i: i64 = e_phoff as i64;
-    let phnum_i: i64 = e_phnum as i64;
-    if phoff_i < 64 || phoff_i + phnum_i * 56 > img_len {
-        return -6;
-    }
-
-    var found: i64 = 0;
+    // Select the executable segment containing e_entry for the primary K8/K10 load plan.
+    var chosen: i64 = 0;
     var i: i64 = 0;
-    while i < phnum_i {
-        let base: i64 = phoff_i + i * 56;
-        let p_type: u32 = read_u32_le(inout img, base) as u32;
-        if p_type == PT_LOAD {
-            let p_flags: u32 = read_u32_le(inout img, base + 4) as u32;
-            let p_offset: u64 = read_u64_le(inout img, base + 8);
-            let p_vaddr: u64 = read_u64_le(inout img, base + 16);
-            let p_filesz: u64 = read_u64_le(inout img, base + 32);
-            let p_memsz: u64 = read_u64_le(inout img, base + 40);
-
-            // Strict W^X enforcement: reject writable + executable ELF segments.
-            if (p_flags & PF_W) != 0 && (p_flags & PF_X) != 0 {
-                return -7;
-            }
-            if p_filesz > p_memsz || p_memsz == 0 || p_memsz > 4096 {
-                return -8;
-            }
-            let off_i: i64 = p_offset as i64;
-            let fsz_i: i64 = p_filesz as i64;
-            if off_i < 0 || fsz_i < 0 || off_i + fsz_i > img_len {
-                return -9;
-            }
-            // Userland address must be page-aligned and non-zero.
-            if (p_vaddr & 4095) != 0 || p_vaddr == 0 {
-                return -10;
-            }
-            if e_entry < p_vaddr || e_entry >= p_vaddr + p_memsz {
-                return -11;
-            }
-
-            var perm: i64 = PERM_USER_RO_NX;
-            if (p_flags & PF_X) != 0 {
-                perm = PERM_USER_RX;
-            } else {
-                if (p_flags & PF_W) != 0 {
-                    perm = PERM_USER_RW_NX;
-                } else {
-                    if (p_flags & PF_R) == 0 {
-                        return -12;
-                    }
-                }
-            }
-
-            plan.valid = 1;
-            plan.entry_va = e_entry;
-            plan.seg_vaddr = p_vaddr;
-            plan.seg_offset = p_offset;
-            plan.seg_filesz = p_filesz;
-            plan.seg_memsz = p_memsz;
-            plan.vmm_perm = perm;
-            found = 1;
+    loop(max = 4) {
+        if i >= multi.seg_count {
+            break;
+        }
+        let va: u64 = multi.seg_vaddr[i];
+        let msz: u64 = multi.seg_memsz[i];
+        if multi.entry_va >= va && multi.entry_va < va + msz {
+            chosen = i;
+            break;
         }
         i = i + 1;
     }
 
-    if found == 0 {
-        return -13;
+    plan.valid = 1;
+    plan.entry_va = multi.entry_va;
+    plan.seg_vaddr = multi.seg_vaddr[chosen];
+    plan.seg_offset = multi.seg_offset[chosen];
+    plan.seg_filesz = multi.seg_filesz[chosen];
+    plan.seg_memsz = multi.seg_memsz[chosen];
+    plan.vmm_perm = multi.seg_vmm_perm[chosen];
+    return ELF_OK;
+}
+
+@no_recursion
+fn init_test_elf_header(
+    inout img: Elf64Image,
+    e_type: u64,
+    e_entry: u64,
+    e_phoff: u64,
+    e_phnum: u64,
+    total_len: i64
+) {
+    var k: i64 = 0;
+    loop(max = 512) {
+        if k >= ELF_MAX_BYTES {
+            break;
+        }
+        img.bytes[k] = 0;
+        k = k + 1;
     }
-    return 0;
+    img.len = total_len;
+    img.bytes[0] = 127; // 0x7F
+    img.bytes[1] = 69;  // 'E'
+    img.bytes[2] = 76;  // 'L'
+    img.bytes[3] = 70;  // 'F'
+    img.bytes[4] = 2;   // ELFCLASS64
+    img.bytes[5] = 1;   // ELFDATA2LSB
+    img.bytes[6] = 1;   // EV_CURRENT
+    write_u16_le(inout img, 16, e_type);
+    write_u16_le(inout img, 18, EM_X86_64);
+    write_u32_le(inout img, 20, 1);
+    write_u64_le(inout img, 24, e_entry);
+    write_u64_le(inout img, 32, e_phoff);
+    write_u16_le(inout img, 52, ELF_HDR_SIZE as u64);
+    write_u16_le(inout img, 54, ELF_PHDR_SIZE as u64);
+    write_u16_le(inout img, 56, e_phnum);
+}
+
+@no_recursion
+fn write_test_phdr(
+    inout img: Elf64Image,
+    ph_off: i64,
+    p_type: u32,
+    p_flags: u32,
+    p_offset: u64,
+    p_vaddr: u64,
+    p_filesz: u64,
+    p_memsz: u64
+) {
+    write_u32_le(inout img, ph_off, p_type as u64);
+    write_u32_le(inout img, ph_off + 4, p_flags as u64);
+    write_u64_le(inout img, ph_off + 8, p_offset);
+    write_u64_le(inout img, ph_off + 16, p_vaddr);
+    write_u64_le(inout img, ph_off + 24, p_vaddr);
+    write_u64_le(inout img, ph_off + 32, p_filesz);
+    write_u64_le(inout img, ph_off + 40, p_memsz);
+    write_u64_le(inout img, ph_off + 48, 4096);
+}
+
+// Deterministic bare-metal self-test for Issue #23 L1 static ELF64 validator & planner.
+export "C" fn fermix_elf64_self_test() -> i64 {
+    var img: Elf64Image = @zeroed();
+    var multi: Elf64MultiPlan = @zeroed();
+    var plan: Elf64LoadPlan = @zeroed();
+
+    // 1. Valid 2-segment static ET_EXEC ELF64 (RX .text + RW-NX .data).
+    init_test_elf_header(inout img, ET_EXEC, 0x00400000, 64, 2, 256);
+    write_test_phdr(inout img, 64, PT_LOAD, PF_R | PF_X, 192, 0x00400000, 32, 4096);
+    write_test_phdr(inout img, 120, PT_LOAD, PF_R | PF_W, 224, 0x00401000, 16, 4096);
+    if fermix_elf64_plan_static(inout img, inout multi) != ELF_OK {
+        return -101;
+    }
+    if multi.valid != 1 || multi.is_pie != 0 || multi.seg_count != 2 {
+        return -102;
+    }
+    if multi.seg_vmm_perm[0] != PERM_USER_RX || multi.seg_vmm_perm[1] != PERM_USER_RW_NX {
+        return -103;
+    }
+    if fermix_elf64_parse(inout img, inout plan) != ELF_OK {
+        return -104;
+    }
+    if plan.valid != 1 || plan.entry_va != 0x00400000 || plan.vmm_perm != PERM_USER_RX {
+        return -105;
+    }
+
+    // 2. Valid ET_DYN (PIE) ELF64 image.
+    init_test_elf_header(inout img, ET_DYN, 0x00500000, 64, 1, 192);
+    write_test_phdr(inout img, 64, PT_LOAD, PF_R | PF_X, 128, 0x00500000, 32, 4096);
+    if fermix_elf64_plan_static(inout img, inout multi) != ELF_OK || multi.is_pie != 1 {
+        return -106;
+    }
+
+    // 3. Bad magic rejection.
+    img.bytes[0] = 0;
+    if fermix_elf64_plan_static(inout img, inout multi) != ELF_ERR_MAGIC {
+        return -107;
+    }
+    img.bytes[0] = 127;
+
+    // 4. Strict W^X violation rejection (PF_W | PF_X).
+    write_test_phdr(inout img, 64, PT_LOAD, PF_R | PF_W | PF_X, 128, 0x00500000, 32, 4096);
+    if fermix_elf64_plan_static(inout img, inout multi) != ELF_ERR_WX_VIOLATION {
+        return -108;
+    }
+
+    // 5. Out-of-bounds PHDR table rejection (both > img.len and u64 wrap-around).
+    init_test_elf_header(inout img, ET_EXEC, 0x00400000, 200, 2, 256);
+    if fermix_elf64_plan_static(inout img, inout multi) != ELF_ERR_PHDR_OOB {
+        return -109;
+    }
+    init_test_elf_header(inout img, ET_EXEC, 0x00400000, 0xFFFFFFFFFFFFFFF0, 1, 256);
+    if fermix_elf64_plan_static(inout img, inout multi) != ELF_ERR_PHDR_OOB {
+        return -110;
+    }
+
+    // 6. Kernel-half address overlap rejection (>= 0x0000800000000000).
+    init_test_elf_header(inout img, ET_EXEC, 0xFFFF800000400000, 64, 1, 192);
+    write_test_phdr(inout img, 64, PT_LOAD, PF_R | PF_X, 128, 0xFFFF800000400000, 32, 4096);
+    if fermix_elf64_plan_static(inout img, inout multi) != ELF_ERR_KERNEL_OVERLAP {
+        return -111;
+    }
+
+    // 7. Segment file offset overflow rejection.
+    init_test_elf_header(inout img, ET_EXEC, 0x00400000, 64, 1, 192);
+    write_test_phdr(inout img, 64, PT_LOAD, PF_R | PF_X, 0xFFFFFFFFFFFFFFF0, 0x00400000, 32, 4096);
+    if fermix_elf64_plan_static(inout img, inout multi) != ELF_ERR_SEG_OOB {
+        return -112;
+    }
+
+    return ELF_OK;
 }

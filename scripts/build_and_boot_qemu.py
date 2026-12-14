@@ -12,7 +12,18 @@ from pathlib import Path
 
 from bootstrap_compiler import ROOT, bootstrap_fermix1
 
-KERNEL_MODULES: tuple[str, ...] = ("pmm", "vmm", "heap", "sched", "spsc", "virtio", "kmain")
+KERNEL_MODULES: tuple[str, ...] = (
+    "pmm",
+    "vmm",
+    "heap",
+    "sched",
+    "spsc",
+    "virtio",
+    "cap",
+    "elf64",
+    "domain_drv",
+    "kmain",
+)
 
 EXPECTED_SERIAL_LINES: tuple[str, ...] = (
     "[fermix-os] x86_64 long mode active",
@@ -28,7 +39,10 @@ EXPECTED_SERIAL_LINES: tuple[str, ...] = (
     "[fermix-os] K6 VIRTIO ok | pci=1af4:1042 v1=1 sectors=128 qsize=16 rd_status=0",
     "magic=0x464d585649525430 spsc_words=64 PASS",
     "[fermix-os] M1 ok | K1=IDT K2=PMM K3=VMM K4=HEAP PASS",
+    "[fermix-os] K8 RING3 ok | elf64_wx=1 cpl=3 syscalls=2 cap_ping=0x54790e79 PASS",
+    "[fermix-os] K9 HOT-UPGRADE ok | fmx1_vwt=1 v1->v2_pkts=16->32 domains=bare/hw/lang PASS",
     "[fermix-os] M2 ok | K5=SCHED K6=SPSC+VIRTIO K7=FREESTANDING PASS",
+    "[fermix-os] M3 ok | K8=RING3+SYSCALL+ELF64 K9=FMX1_HOT_UPGRADE CAP=PURE_CAP+DOMAINS PASS",
     "[fermix-os] boot ok | fermix_kmain=0x464d5830 | frames=256 PASS",
 )
 EXPECTED_QEMU_EXIT_CODE = 33  # isa-debug-exit: ((0x10 << 1) | 1)

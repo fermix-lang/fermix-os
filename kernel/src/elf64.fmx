@@ -1,0 +1,159 @@
+module fermix_os_elf64;
+
+// Fermix OS (K8) — Pure-Fermix Minimal ELF64 x86_64 Executable Validator & Loader.
+// Zero raw(FFI), zero extern "C", zero libc.
+// Parses an ELF64 image buffer, verifies ELF64/LE/ET_EXEC/EM_X86_64 headers and
+// PT_LOAD bounds, and enforces strict W^X (rejecting PF_W | PF_X segments).
+
+const ELF_MAX_BYTES: i64 = 512;
+const PT_LOAD: u32 = 1;
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+const PF_R: u32 = 4;
+
+// Matches kernel/src/vmm.fmx userland permission modes.
+const PERM_USER_RX: i64 = 5;
+const PERM_USER_RO_NX: i64 = 6;
+const PERM_USER_RW_NX: i64 = 7;
+
+pub resilient struct Elf64Image {
+    bytes: [u8; 512],
+    len: i64,
+}
+
+pub resilient struct Elf64LoadPlan {
+    valid: i64,
+    entry_va: u64,
+    seg_vaddr: u64,
+    seg_offset: u64,
+    seg_filesz: u64,
+    seg_memsz: u64,
+    vmm_perm: i64,
+}
+
+fn read_u16_le(inout img: Elf64Image, off: i64) -> u64 {
+    let b0: u64 = img.bytes[off] as u64;
+    let b1: u64 = img.bytes[off + 1] as u64;
+    return b0 | (b1 << 8);
+}
+
+fn read_u32_le(inout img: Elf64Image, off: i64) -> u64 {
+    let lo: u64 = read_u16_le(inout img, off);
+    let hi: u64 = read_u16_le(inout img, off + 2);
+    return lo | (hi << 16);
+}
+
+fn read_u64_le(inout img: Elf64Image, off: i64) -> u64 {
+    let lo: u64 = read_u32_le(inout img, off);
+    let hi: u64 = read_u32_le(inout img, off + 4);
+    return lo | (hi << 32);
+}
+
+export "C" fn fermix_elf64_parse(
+    inout img: Elf64Image,
+    inout plan: Elf64LoadPlan
+) -> i64 {
+    plan.valid = 0;
+    plan.entry_va = 0;
+    plan.seg_vaddr = 0;
+    plan.seg_offset = 0;
+    plan.seg_filesz = 0;
+    plan.seg_memsz = 0;
+    plan.vmm_perm = 0;
+
+    let img_len: i64 = img.len;
+    if img_len < 64 || img_len > ELF_MAX_BYTES {
+        return -1;
+    }
+
+    // Magic: 0x7F 'E' 'L' 'F'
+    if img.bytes[0] != 127 || img.bytes[1] != 69 || img.bytes[2] != 76 || img.bytes[3] != 70 {
+        return -2;
+    }
+    // EI_CLASS = 2 (ELFCLASS64), EI_DATA = 1 (ELFDATA2LSB), EI_VERSION = 1
+    if img.bytes[4] != 2 || img.bytes[5] != 1 || img.bytes[6] != 1 {
+        return -3;
+    }
+
+    let e_type: u64 = read_u16_le(inout img, 16);
+    let e_machine: u64 = read_u16_le(inout img, 18);
+    if e_type != 2 || e_machine != 62 { // ET_EXEC=2, EM_X86_64=62
+        return -4;
+    }
+
+    let e_entry: u64 = read_u64_le(inout img, 24);
+    let e_phoff: u64 = read_u64_le(inout img, 32);
+    let e_phentsize: u64 = read_u16_le(inout img, 54);
+    let e_phnum: u64 = read_u16_le(inout img, 56);
+
+    if e_phentsize != 56 || e_phnum == 0 || e_phnum > 4 {
+        return -5;
+    }
+    let phoff_i: i64 = e_phoff as i64;
+    let phnum_i: i64 = e_phnum as i64;
+    if phoff_i < 64 || phoff_i + phnum_i * 56 > img_len {
+        return -6;
+    }
+
+    var found: i64 = 0;
+    var i: i64 = 0;
+    while i < phnum_i {
+        let base: i64 = phoff_i + i * 56;
+        let p_type: u32 = read_u32_le(inout img, base) as u32;
+        if p_type == PT_LOAD {
+            let p_flags: u32 = read_u32_le(inout img, base + 4) as u32;
+            let p_offset: u64 = read_u64_le(inout img, base + 8);
+            let p_vaddr: u64 = read_u64_le(inout img, base + 16);
+            let p_filesz: u64 = read_u64_le(inout img, base + 32);
+            let p_memsz: u64 = read_u64_le(inout img, base + 40);
+
+            // Strict W^X enforcement: reject writable + executable ELF segments.
+            if (p_flags & PF_W) != 0 && (p_flags & PF_X) != 0 {
+                return -7;
+            }
+            if p_filesz > p_memsz || p_memsz == 0 || p_memsz > 4096 {
+                return -8;
+            }
+            let off_i: i64 = p_offset as i64;
+            let fsz_i: i64 = p_filesz as i64;
+            if off_i < 0 || fsz_i < 0 || off_i + fsz_i > img_len {
+                return -9;
+            }
+            // Userland address must be page-aligned and non-zero.
+            if (p_vaddr & 4095) != 0 || p_vaddr == 0 {
+                return -10;
+            }
+            if e_entry < p_vaddr || e_entry >= p_vaddr + p_memsz {
+                return -11;
+            }
+
+            var perm: i64 = PERM_USER_RO_NX;
+            if (p_flags & PF_X) != 0 {
+                perm = PERM_USER_RX;
+            } else {
+                if (p_flags & PF_W) != 0 {
+                    perm = PERM_USER_RW_NX;
+                } else {
+                    if (p_flags & PF_R) == 0 {
+                        return -12;
+                    }
+                }
+            }
+
+            plan.valid = 1;
+            plan.entry_va = e_entry;
+            plan.seg_vaddr = p_vaddr;
+            plan.seg_offset = p_offset;
+            plan.seg_filesz = p_filesz;
+            plan.seg_memsz = p_memsz;
+            plan.vmm_perm = perm;
+            found = 1;
+        }
+        i = i + 1;
+    }
+
+    if found == 0 {
+        return -13;
+    }
+    return 0;
+}

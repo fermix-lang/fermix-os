@@ -18,7 +18,7 @@
 | **操作系统内核（本仓）** | **`fermix-lang/fermix-os`** | 独立 OS 内核 | 裸机 `x86_64` 内核，由 QEMU 自动化引导与回归压测 |
 | **形式化证明** | [`fermix-lang/fermix-formal`](https://github.com/fermix-lang/fermix-formal) | 形式化元理论 | Lean 4 内存安全与 MVS 健全性证明 |
 
-## 当前里程碑 · M1（K1–K4）与 M2（K5–K7）已完成
+## 当前里程碑 · M1–M3（K1–K9）与纯能力 / 可插拔隔离域已完成
 
 - **零 Rust 工具链契约**：仅通过 [`TOOLCHAIN.toml`](TOOLCHAIN.toml) 锁定 `fermix-lang/fermix` 的 40 位（SHA-1）或 64 位（SHA-256）Commit SHA，直接拉取纯文本 ISO C23 引导种子构建 `fermix1`。
 - **真实 `x86_64` 长模式引导与中断异常（`M0` / `K1`）**：最小 Multiboot1 启动跳板（`boot/x86_64/multiboot.S`、`isr.S`、`hal.c`、`linker.ld`）切入 64 位长模式、配置 GDT/TSS 与 IDT 异常向量（`#DE`/`#UD`/`#DF`/`#GP`/`#PF`）、初始化 COM1（`0x3F8`）串口，随后转入纯 Fermix 内核子系统。
@@ -37,6 +37,9 @@
 | [`kernel/src/sched.fmx`](kernel/src/sched.fmx) | M2 · K5 | PIT 定时滴答记账与确定性轮转内核线程调度器 |
 | [`kernel/src/spsc.fmx`](kernel/src/spsc.fmx) | M2 · K6 | 集成自 `fermix-wheels`（`fmx_spsc`）的无锁 SPSC 环形缓冲（`CAP = 64`） |
 | [`kernel/src/virtio.fmx`](kernel/src/virtio.fmx) | M2 · K6 | VirtIO 1.0 现代块设备驱动（`virtio-blk-pci`，`@bitfield`、类型化 `@mmio`、有界轮询与 SPSC DMA 协同） |
+| [`kernel/src/cap.fmx`](kernel/src/cap.fmx) | M3 · #11 C1–C4 | 纯能力安全内核（无 `uid`/`root`、`CapTable` 单调衰减、`sink` 显式移交、O(1) 代际吊销、`DirCap` 逃逸截断、一次性提权即焚） |
+| [`kernel/src/elf64.fmx`](kernel/src/elf64.fmx) | M3 · K8 | 最小 ELF64 `x86_64` 可执行文件校验与 W^X `PT_LOAD` 加载器 |
+| [`kernel/src/domain_drv.fmx`](kernel/src/domain_drv.fmx) | M3 · K9 & #11 D1–D3 | 可插拔 `IsolationDomain`（`BareMetal` / `Hardware` / `Language`）与 `"FMX1"` 弹性 ABI 驱动在线热升级 |
 
 ## 快速开始（Linux / WSL，需 GCC 与 QEMU）
 

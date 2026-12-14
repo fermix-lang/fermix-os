@@ -7,7 +7,12 @@
 
 .extern x86_64_exception_handler
 .extern x86_64_irq0_handler
+.extern x86_64_syscall_dispatch
 .extern kthread_on_exit
+.extern g_ring3_kernel_rsp
+.extern g_ring3_user_rsp
+.extern g_syscall_stack_top
+.extern g_ring3_exit_code
 
 .macro ISR_NOERR vec
 .global isr_stub_\vec
@@ -236,6 +241,84 @@ hal_test_pf_fault_rip:
     movq (%rdi), %rax
 hal_test_pf_resume_rip:
     ret
+
+/* int64_t hal_enter_ring3(uint64_t user_rip, uint64_t user_rsp)
+ * Saves kernel callee-saved registers & RSP, then drops to CPL=3 via iretq.
+ * Returns cleanly when Ring-3 invokes SYS_EXIT (rax = 60).
+ */
+.global hal_enter_ring3
+hal_enter_ring3:
+    pushq %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+    movq %rsp, g_ring3_kernel_rsp(%rip)
+
+    pushq $0x1B         /* User SS (g_gdt[3] | RPL=3) */
+    pushq %rsi          /* User RSP */
+    pushq $0x202        /* User RFLAGS (IF=1, bit 1=1) */
+    pushq $0x23         /* User CS (g_gdt[4] | RPL=3) */
+    pushq %rdi          /* User RIP */
+    iretq
+
+/* x86_64 LSTAR syscall entry (CPL=0, CS=0x08, SS=0x10, IF=0 via SFMASK).
+ * Hardware saved: rcx = user RIP, r11 = user RFLAGS.
+ * User ABI: rax = num, rdi = arg0, rsi = arg1, rdx = arg2.
+ */
+.global syscall_entry
+syscall_entry:
+    movq %rsp, g_ring3_user_rsp(%rip)
+    movq g_syscall_stack_top(%rip), %rsp
+
+    cmpq $60, %rax
+    jne 1f
+    movq %rdi, g_ring3_exit_code(%rip)
+    movq %rdi, %rsi
+    movq $60, %rdi
+    xorq %rdx, %rdx
+    xorq %rcx, %rcx
+    andq $-16, %rsp
+    call x86_64_syscall_dispatch
+    movq g_ring3_kernel_rsp(%rip), %rsp
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    popq %rbp
+    movq g_ring3_exit_code(%rip), %rax
+    ret
+1:
+    pushq %rcx
+    pushq %r11
+    pushq %rbp
+    pushq %rbx
+    pushq %r12
+    pushq %r13
+    pushq %r14
+    pushq %r15
+
+    movq %rdx, %rcx
+    movq %rsi, %rdx
+    movq %rdi, %rsi
+    movq %rax, %rdi
+    movq %rsp, %rbx
+    andq $-16, %rsp
+    call x86_64_syscall_dispatch
+    movq %rbx, %rsp
+
+    popq %r15
+    popq %r14
+    popq %r13
+    popq %r12
+    popq %rbx
+    popq %rbp
+    popq %r11
+    popq %rcx
+    movq g_ring3_user_rsp(%rip), %rsp
+    sysretq
 
 .section .rodata
 .align 8

@@ -1,0 +1,383 @@
+module fermix_os_cap;
+
+// Fermix OS (#11 C1-C4) — Pure Capability-Based Security Kernel (Zero uid/root).
+// Zero raw(FFI), zero extern "C", zero libc.
+// Enforces:
+//   C1: No uid/gid/root or ambient authority; newly spawned tasks start with 0 caps.
+//   C2: Kernel-managed CapTable (obj_id, rights_mask: u32, generation: u32, kind: u32)
+//       with unforgeable handles and narrow DirCap / NetCap / DriverUpgradeCap.
+//   C3: Monotonic attenuation (child.rights <= parent.rights), explicit sink-style
+//       delegation (move ownership), and O(1) generational revocation + Drop.
+//   C4: Userspace SessionManager capability bundles and single-action ephemeral
+//       elevation (use-and-burn replacing sudo).
+
+const CAP_MAX_SLOTS: i64 = 16;
+
+const CAP_KIND_NONE: u32 = 0;
+const CAP_KIND_DIR: u32 = 1;
+const CAP_KIND_NET: u32 = 2;
+const CAP_KIND_DRV_UPGRADE: u32 = 3;
+const CAP_KIND_EPHEMERAL_ADMIN: u32 = 4;
+
+const RIGHT_READ: u32 = 1;
+const RIGHT_WRITE: u32 = 2;
+const RIGHT_EXEC: u32 = 4;
+const RIGHT_DELEGATE: u32 = 8;
+const RIGHT_REVOKE: u32 = 16;
+const RIGHT_UPGRADE: u32 = 32;
+const RIGHT_BIND: u32 = 64;
+
+const CAP_OK: i64 = 0;
+const CAP_ERR_BAD_SLOT: i64 = -1;
+const CAP_ERR_REVOKED: i64 = -2;
+const CAP_ERR_DENIED: i64 = -3;
+const CAP_ERR_AMPLIFY: i64 = -4;
+const CAP_ERR_FULL: i64 = -5;
+const CAP_ERR_BAD_KIND: i64 = -6;
+const CAP_ERR_PATH_ESCAPE: i64 = -7;
+
+// Task Control Block without uid/gid/root: only task_id, domain_kind, and CapTable.
+pub resilient struct CapTable {
+    task_id: i64,
+    domain_kind: i64, // 0=BareMetal, 1=Hardware, 2=Language
+    active_count: i64,
+    in_use: [u32; 16],
+    kind: [u32; 16],
+    obj_id: [u64; 16],
+    rights: [u32; 16],
+    generation: [u32; 16],
+}
+
+export "C" fn fermix_cap_table_init(inout tbl: CapTable, task_id: i64, domain_kind: i64) {
+    tbl.task_id = task_id;
+    tbl.domain_kind = domain_kind;
+    tbl.active_count = 0;
+    var i: i64 = 0;
+    while i < CAP_MAX_SLOTS {
+        tbl.in_use[i] = 0;
+        tbl.kind[i] = CAP_KIND_NONE;
+        tbl.obj_id[i] = 0;
+        tbl.rights[i] = 0;
+        tbl.generation[i] = 1;
+        i = i + 1;
+    }
+}
+
+export "C" fn fermix_cap_active_count(inout tbl: CapTable) -> i64 {
+    return tbl.active_count;
+}
+
+export "C" fn fermix_cap_slot_gen(inout tbl: CapTable, slot: i64) -> u32 {
+    if slot < 0 || slot >= CAP_MAX_SLOTS {
+        return 0;
+    }
+    return tbl.generation[slot];
+}
+
+export "C" fn fermix_cap_slot_rights(inout tbl: CapTable, slot: i64) -> u32 {
+    if slot < 0 || slot >= CAP_MAX_SLOTS {
+        return 0;
+    }
+    if tbl.in_use[slot] == 0 {
+        return 0;
+    }
+    return tbl.rights[slot];
+}
+
+fn find_free_slot(inout tbl: CapTable) -> i64 {
+    var i: i64 = 0;
+    while i < CAP_MAX_SLOTS {
+        if tbl.in_use[i] == 0 {
+            return i;
+        }
+        i = i + 1;
+    }
+    return -1;
+}
+
+// Kernel-internal minting (used by boot root-of-trust or SessionManager bundle builder).
+export "C" fn fermix_cap_mint(
+    inout tbl: CapTable,
+    kind: u32,
+    obj_id: u64,
+    rights: u32
+) -> i64 {
+    if kind == CAP_KIND_NONE {
+        return CAP_ERR_BAD_KIND;
+    }
+    let slot: i64 = find_free_slot(inout tbl);
+    if slot < 0 {
+        return CAP_ERR_FULL;
+    }
+    tbl.in_use[slot] = 1;
+    tbl.kind[slot] = kind;
+    tbl.obj_id[slot] = obj_id;
+    tbl.rights[slot] = rights;
+    tbl.active_count = tbl.active_count + 1;
+    return slot;
+}
+
+// Authorize a capability handle (slot, gen) against expected kind and required rights.
+// Mirrors FermixFormal.CapKernelBridge.cap_check_rights.
+export "C" fn fermix_cap_check(
+    inout tbl: CapTable,
+    slot: i64,
+    handle_gen: u32,
+    expected_kind: u32,
+    req_rights: u32
+) -> i64 {
+    if slot < 0 || slot >= CAP_MAX_SLOTS {
+        return CAP_ERR_BAD_SLOT;
+    }
+    if tbl.in_use[slot] == 0 {
+        return CAP_ERR_REVOKED;
+    }
+    if tbl.generation[slot] != handle_gen {
+        return CAP_ERR_REVOKED;
+    }
+    if expected_kind != CAP_KIND_NONE && tbl.kind[slot] != expected_kind {
+        return CAP_ERR_BAD_KIND;
+    }
+    if (tbl.rights[slot] & req_rights) != req_rights {
+        return CAP_ERR_DENIED;
+    }
+    return CAP_OK;
+}
+
+// C3 Law 1: Monotonic Attenuation — child.rights MUST be a subset of parent.rights.
+// Rejects any attempt to amplify rights with CAP_ERR_AMPLIFY.
+export "C" fn fermix_cap_attenuate(
+    inout tbl: CapTable,
+    parent_slot: i64,
+    parent_gen: u32,
+    new_rights: u32
+) -> i64 {
+    if parent_slot < 0 || parent_slot >= CAP_MAX_SLOTS {
+        return CAP_ERR_BAD_SLOT;
+    }
+    if tbl.in_use[parent_slot] == 0 || tbl.generation[parent_slot] != parent_gen {
+        return CAP_ERR_REVOKED;
+    }
+    let parent_r: u32 = tbl.rights[parent_slot];
+    if (new_rights & parent_r) != new_rights {
+        return CAP_ERR_AMPLIFY;
+    }
+    let child_slot: i64 = find_free_slot(inout tbl);
+    if child_slot < 0 {
+        return CAP_ERR_FULL;
+    }
+    tbl.in_use[child_slot] = 1;
+    tbl.kind[child_slot] = tbl.kind[parent_slot];
+    tbl.obj_id[child_slot] = tbl.obj_id[parent_slot];
+    tbl.rights[child_slot] = new_rights;
+    tbl.active_count = tbl.active_count + 1;
+    return child_slot;
+}
+
+// C3 Law 2: Explicit sink-style Delegation — moves capability ownership from src to dst
+// with optional monotonic attenuation, clearing the source slot.
+export "C" fn fermix_cap_delegate_sink(
+    inout src: CapTable,
+    src_slot: i64,
+    src_gen: u32,
+    inout dst: CapTable,
+    attenuated_rights: u32
+) -> i64 {
+    if src_slot < 0 || src_slot >= CAP_MAX_SLOTS {
+        return CAP_ERR_BAD_SLOT;
+    }
+    if src.in_use[src_slot] == 0 || src.generation[src_slot] != src_gen {
+        return CAP_ERR_REVOKED;
+    }
+    let cur_r: u32 = src.rights[src_slot];
+    if (cur_r & RIGHT_DELEGATE) == 0 {
+        return CAP_ERR_DENIED;
+    }
+    if (attenuated_rights & cur_r) != attenuated_rights {
+        return CAP_ERR_AMPLIFY;
+    }
+    let dst_slot: i64 = find_free_slot(inout dst);
+    if dst_slot < 0 {
+        return CAP_ERR_FULL;
+    }
+    dst.in_use[dst_slot] = 1;
+    dst.kind[dst_slot] = src.kind[src_slot];
+    dst.obj_id[dst_slot] = src.obj_id[src_slot];
+    dst.rights[dst_slot] = attenuated_rights;
+    dst.active_count = dst.active_count + 1;
+
+    // Move semantics (sink): revoke & clear source slot immediately.
+    src.in_use[src_slot] = 0;
+    src.kind[src_slot] = CAP_KIND_NONE;
+    src.obj_id[src_slot] = 0;
+    src.rights[src_slot] = 0;
+    src.generation[src_slot] = src.generation[src_slot] + 1;
+    src.active_count = src.active_count - 1;
+    return dst_slot;
+}
+
+// C3 Law 3: O(1) Generational Revocation + deterministic Drop.
+export "C" fn fermix_cap_revoke(inout tbl: CapTable, slot: i64) -> i64 {
+    if slot < 0 || slot >= CAP_MAX_SLOTS {
+        return CAP_ERR_BAD_SLOT;
+    }
+    if tbl.in_use[slot] == 0 {
+        return CAP_ERR_REVOKED;
+    }
+    tbl.in_use[slot] = 0;
+    tbl.kind[slot] = CAP_KIND_NONE;
+    tbl.obj_id[slot] = 0;
+    tbl.rights[slot] = 0;
+    tbl.generation[slot] = tbl.generation[slot] + 1;
+    tbl.active_count = tbl.active_count - 1;
+    return CAP_OK;
+}
+
+pub resilient struct DirPathBuf {
+    bytes: [u8; 32],
+    len: i64,
+}
+
+// C2 DirCap path confinement: physically rejects `..` escape segments and leading `/`.
+export "C" fn fermix_cap_dir_path_safe(inout p: DirPathBuf) -> i64 {
+    let len: i64 = p.len;
+    if len <= 0 || len > 32 {
+        return CAP_ERR_PATH_ESCAPE;
+    }
+    if p.bytes[0] == 47 { // '/' absolute path escape forbidden under DirCap subtree
+        return CAP_ERR_PATH_ESCAPE;
+    }
+    var i: i64 = 0;
+    while i < len {
+        if p.bytes[i] == 46 { // '.'
+            if i + 1 < len && p.bytes[i + 1] == 46 { // '..'
+                let prev_sep: bool = (i == 0) || (p.bytes[i - 1] == 47);
+                let next_sep: bool = (i + 2 == len) || (p.bytes[i + 2] == 47);
+                if prev_sep && next_sep {
+                    return CAP_ERR_PATH_ESCAPE;
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return CAP_OK;
+}
+
+// C4: Single-action ephemeral capability (replaces sudo): verifies once, then burns.
+export "C" fn fermix_cap_ephemeral_use_and_burn(
+    inout tbl: CapTable,
+    slot: i64,
+    handle_gen: u32,
+    req_rights: u32
+) -> i64 {
+    let rc: i64 = fermix_cap_check(inout tbl, slot, handle_gen, CAP_KIND_EPHEMERAL_ADMIN, req_rights);
+    if rc != CAP_OK {
+        return rc;
+    }
+    // Burn immediately on use (deterministic Drop).
+    return fermix_cap_revoke(inout tbl, slot);
+}
+
+// End-to-end pure-Fermix self-test for #11 C1-C4 inside QEMU.
+export "C" fn fermix_cap_self_test() -> i64 {
+    var session_mgr: CapTable = @zeroed();
+    var shell_task: CapTable = @zeroed();
+    fermix_cap_table_init(inout session_mgr, 1, 2);
+    fermix_cap_table_init(inout shell_task, 2, 2);
+
+    // C1: Newly spawned task starts in zero-authority vacuum.
+    if fermix_cap_active_count(inout shell_task) != 0 {
+        return -10;
+    }
+    if fermix_cap_check(inout shell_task, 0, 1, CAP_KIND_DIR, RIGHT_READ) != CAP_ERR_REVOKED {
+        return -11;
+    }
+
+    // C2 + C4: SessionManager mints DirCap(READ|WRITE|DELEGATE) & NetCap(BIND).
+    let dir_slot: i64 = fermix_cap_mint(
+        inout session_mgr,
+        CAP_KIND_DIR,
+        0xD100,
+        RIGHT_READ | RIGHT_WRITE | RIGHT_DELEGATE
+    );
+    if dir_slot < 0 {
+        return -12;
+    }
+    let dir_gen: u32 = fermix_cap_slot_gen(inout session_mgr, dir_slot);
+
+    // C3 Law 1: Attenuation must reject amplification (RIGHT_EXEC not in parent).
+    if fermix_cap_attenuate(inout session_mgr, dir_slot, dir_gen, RIGHT_READ | RIGHT_EXEC) != CAP_ERR_AMPLIFY {
+        return -13;
+    }
+    // Valid attenuation: READ-only child.
+    let ro_slot: i64 = fermix_cap_attenuate(inout session_mgr, dir_slot, dir_gen, RIGHT_READ);
+    if ro_slot < 0 {
+        return -14;
+    }
+    let ro_gen: u32 = fermix_cap_slot_gen(inout session_mgr, ro_slot);
+    if fermix_cap_check(inout session_mgr, ro_slot, ro_gen, CAP_KIND_DIR, RIGHT_WRITE) != CAP_ERR_DENIED {
+        return -15;
+    }
+
+    // C3 Law 2: Explicit sink delegation moves DirCap from session_mgr to shell_task (READ|WRITE).
+    let shell_dir: i64 = fermix_cap_delegate_sink(
+        inout session_mgr,
+        dir_slot,
+        dir_gen,
+        inout shell_task,
+        RIGHT_READ | RIGHT_WRITE
+    );
+    if shell_dir < 0 {
+        return -16;
+    }
+    // Old handle in session_mgr is now revoked (moved).
+    if fermix_cap_check(inout session_mgr, dir_slot, dir_gen, CAP_KIND_DIR, RIGHT_READ) != CAP_ERR_REVOKED {
+        return -17;
+    }
+    let shell_dir_gen: u32 = fermix_cap_slot_gen(inout shell_task, shell_dir);
+    if fermix_cap_check(inout shell_task, shell_dir, shell_dir_gen, CAP_KIND_DIR, RIGHT_READ | RIGHT_WRITE) != CAP_OK {
+        return -18;
+    }
+
+    // C2: DirCap physically rejects `../etc/passwd` traversal, allows `docs/readme.md`.
+    var bad_path: DirPathBuf = @zeroed();
+    bad_path.bytes[0] = 46; // '.'
+    bad_path.bytes[1] = 46; // '.'
+    bad_path.bytes[2] = 47; // '/'
+    bad_path.bytes[3] = 97; // 'a'
+    bad_path.len = 4;
+    if fermix_cap_dir_path_safe(inout bad_path) != CAP_ERR_PATH_ESCAPE {
+        return -19;
+    }
+    var ok_path: DirPathBuf = @zeroed();
+    ok_path.bytes[0] = 100; // 'd'
+    ok_path.bytes[1] = 47;  // '/'
+    ok_path.bytes[2] = 97;  // 'a'
+    ok_path.len = 3;
+    if fermix_cap_dir_path_safe(inout ok_path) != CAP_OK {
+        return -20;
+    }
+
+    // C3 Law 3: O(1) generational revocation invalidates shell_dir immediately.
+    if fermix_cap_revoke(inout shell_task, shell_dir) != CAP_OK {
+        return -21;
+    }
+    if fermix_cap_check(inout shell_task, shell_dir, shell_dir_gen, CAP_KIND_DIR, RIGHT_READ) != CAP_ERR_REVOKED {
+        return -22;
+    }
+
+    // C4: Single-action ephemeral capability (replaces sudo): succeeds once, burns on Drop.
+    let eph_slot: i64 = fermix_cap_mint(inout shell_task, CAP_KIND_EPHEMERAL_ADMIN, 0xE901, RIGHT_UPGRADE);
+    if eph_slot < 0 {
+        return -23;
+    }
+    let eph_gen: u32 = fermix_cap_slot_gen(inout shell_task, eph_slot);
+    if fermix_cap_ephemeral_use_and_burn(inout shell_task, eph_slot, eph_gen, RIGHT_UPGRADE) != CAP_OK {
+        return -24;
+    }
+    if fermix_cap_ephemeral_use_and_burn(inout shell_task, eph_slot, eph_gen, RIGHT_UPGRADE) != CAP_ERR_REVOKED {
+        return -25;
+    }
+
+    return 0;
+}

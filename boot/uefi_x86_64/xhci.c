@@ -540,10 +540,15 @@ static void enumerate_usb_hub(uint8_t hub_slot, XhciRing *ep0_ring, uint8_t *dev
         uint32_t ttt = (hub_chars >> 5) & 3U;
         slot_ctx[2] = (slot_ctx[2] & ~(3U << 16)) | (ttt << 16);
     }
+    if (((slot_ctx[0] >> 27) & 0x1FU) < 1U) {
+        slot_ctx[0] = (slot_ctx[0] & ~(0x1FU << 27)) | (1U << 27);
+    }
+    icc[0] = 0U;        /* Drop flags = 0 */
     icc[1] = (1U << 0); /* A0 = Slot Context */
     uint32_t cc = 0;
     (void)send_cmd((uint64_t)(uintptr_t)in_ctx, 0,
-                   (TRB_EVAL_CTX << 10) | ((uint32_t)hub_slot << 24), &cc, NULL);
+                   (TRB_CONFIG_EP << 10) | ((uint32_t)hub_slot << 24), &cc, NULL);
+    g_info.hub_cfg_cc = cc;
 
     /* Power on all Hub downstream ports */
     for (uint8_t p = 1U; p <= num_ports; p++) {
@@ -876,11 +881,15 @@ static void enumerate_device(uint32_t root_port, uint32_t route_str, uint32_t sp
     for (uint32_t i = 0; i < new_m_cnt; i++) {
         CandHidIf *ci = &cands[bound_m_idx[i]];
         XhciHidEndpoint *ep = &g_mouse_eps[m_base + i];
+        int prefer_report = (ci->meta.is_mouse && (ci->ep_mps > 4U || vid == 0x3151U));
         int boot_ok = 0;
-        if (ci->if_subcls == 1U && ci->if_proto == 2U) {
+        if (!prefer_report && ci->if_subcls == 1U && ci->if_proto == 2U) {
             if (ep0_control_xfer(slot_id, &ep0_ring, 0x21U, 0x0BU, 0U, ci->if_num, 0U, NULL) == 0) {
                 boot_ok = 1;
             }
+        } else if (ci->if_subcls == 1U) {
+            /* Explicitly select Report Protocol (wValue=1) for 2.4G gaming receivers */
+            (void)ep0_control_xfer(slot_id, &ep0_ring, 0x21U, 0x0BU, 1U, ci->if_num, 0U, NULL);
         }
         ep->use_report_proto = boot_ok ? 0U : 1U;
         (void)ep0_control_xfer(slot_id, &ep0_ring, 0x21U, 0x0AU, 0U, ci->if_num, 0U, NULL);
@@ -1242,6 +1251,22 @@ void xhci_poll_hid(xhci_hid_report_cb mouse_cb, xhci_hid_report_cb kbd_cb) {
                         queue_hid_trb(ep);
                         break;
                     }
+                }
+            }
+        } else if (type == TRB_TRANSFER_EVT && cc != 1U && cc != 13U) {
+            g_info.xfer_err_cnt++;
+            g_info.last_err_cc = cc;
+            for (uint32_t i = 0; i < g_mouse_ep_count; i++) {
+                XhciHidEndpoint *ep = &g_mouse_eps[i];
+                if (ep->active && slot == ep->slot_id && dci == ep->dci) {
+                    if (cc == 6U || cc == 4U) {
+                        uint32_t rcc = 0;
+                        (void)send_cmd(0, 0, (TRB_RESET_EP << 10) | ((uint32_t)dci << 16) | ((uint32_t)slot << 24), &rcc, NULL);
+                        uint64_t deq = (uint64_t)(uintptr_t)&ep->ring.trbs[ep->ring.enq] | (ep->ring.pcs ? 1ULL : 0ULL);
+                        (void)send_cmd(deq, 0, (TRB_SET_TR_DEQ << 10) | ((uint32_t)dci << 16) | ((uint32_t)slot << 24), &rcc, NULL);
+                    }
+                    queue_hid_trb(ep);
+                    break;
                 }
             }
         }

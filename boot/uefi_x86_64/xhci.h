@@ -51,6 +51,9 @@ typedef struct {
     uint16_t kbd_pid;
     uint16_t kbd_mps;
     uint64_t events_processed;
+    uint32_t xfer_err_cnt;
+    uint32_t last_err_cc;
+    uint32_t hub_cfg_cc;
     uint32_t dev_log_count;
     XhciDevSummary dev_log[XHCI_MAX_DEV_LOG];
 } XhciInfo;

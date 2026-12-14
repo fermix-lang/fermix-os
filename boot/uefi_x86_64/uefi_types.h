@@ -65,8 +65,22 @@ typedef struct {
 } EFI_CONFIGURATION_TABLE;
 
 typedef struct {
+    uint16_t Year;
+    uint8_t Month;
+    uint8_t Day;
+    uint8_t Hour;
+    uint8_t Minute;
+    uint8_t Second;
+    uint8_t Pad1;
+    uint32_t Nanosecond;
+    int16_t TimeZone;
+    uint8_t Daylight;
+    uint8_t Pad2;
+} EFI_TIME;
+
+typedef struct {
     EFI_TABLE_HEADER Hdr;
-    void *GetTime;
+    EFI_STATUS(EFIAPI *GetTime)(EFI_TIME *Time, void *Capabilities);
     void *SetTime;
     void *GetWakeupTime;
     void *SetWakeupTime;

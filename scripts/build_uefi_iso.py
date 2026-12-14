@@ -28,6 +28,7 @@ UEFI_KERNEL_MODULES: tuple[str, ...] = (
 EXPECTED_UEFI_SERIAL_MARKERS: tuple[str, ...] = (
     "[fermix-uefi] x86_64 UEFI live mode active",
     "[fermix-uefi] GOP ok | res=",
+    "wc=PAT bb=1",
     "[fermix-uefi] ACPI MADT ok | madt=1",
     "[fermix-uefi] SMP ok | online_cpus=4",
     "[fermix-uefi] XHCI ok | found=1 ports=2 mouse=1 kbd=1",

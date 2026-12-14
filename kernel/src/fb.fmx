@@ -1,58 +1,73 @@
 module fermix_os_fb;
 
-// Fermix OS — Pure-Fermix UEFI GOP Linear Framebuffer Layout, Color Packer,
-// HiDPI Auto-Scaler (2x for >= 1920px), Built-in 8x16 Bitmap Font,
-// Crisp Arrow Cursor Bitmap, and Interactive Capability Shell Console Ring.
+// Fermix OS — Pure-Fermix UEFI GOP Linear Framebuffer Layout, Dirty-Rect Compositor
+// Primitives (Mini-Xfce foundation, #20), Color Packer, HiDPI Auto-Scaler,
+// Built-in 8x16 Bitmap Font, Arrow Cursor Bitmap, and Fullscreen UTF-8 Console Ring.
 // Zero raw(FFI), zero extern "C", zero libc.
 
 const FB_FMT_RGBX: u32 = 0;
 const FB_FMT_BGRX: u32 = 1;
 
-const FB_LOG_LINES: i64 = 12;
-const FB_LOG_COLS: i64 = 64;
+const FB_LOG_LINES: i64 = 32;
+const FB_LOG_COLS: i64 = 128;
 const FB_BTN_COUNT: i64 = 5;
 
-// Dark-slate UI dashboard palette (0x00RRGGBB canonical RGB)
-const COLOR_BG: u32 = 0x0F172A;
-const COLOR_PANEL: u32 = 0x1E293B;
-const COLOR_BORDER: u32 = 0x334155;
-const COLOR_TOPBAR: u32 = 0x0B1120;
-const COLOR_ACCENT: u32 = 0x38BDF8;
-const COLOR_GREEN: u32 = 0x22C55E;
-const COLOR_AMBER: u32 = 0xF59E0B;
-const COLOR_PURPLE: u32 = 0xA855F7;
-const COLOR_RED: u32 = 0xEF4444;
-const COLOR_TEXT: u32 = 0xF1F5F9;
-const COLOR_MUTED: u32 = 0x94A3B8;
-const COLOR_BTN: u32 = 0x2563EB;
-const COLOR_BTN_HOVER: u32 = 0x3B82F6;
-const COLOR_BTN_DANGER: u32 = 0xB91C1C;
-const COLOR_BTN_DANGER_HOVER: u32 = 0xDC2626;
+// Minimal high-contrast dark palette (0x00RRGGBB canonical RGB)
+const COLOR_TERM_BG: u32 = 0x000000;
+const COLOR_TOPBAR: u32 = 0x16161A;
+const COLOR_TOPBAR_BORDER: u32 = 0x2A2A32;
+const COLOR_ACCENT: u32 = 0x58A6FF;
+const COLOR_GREEN: u32 = 0x3FB950;
+const COLOR_AMBER: u32 = 0xD29922;
+const COLOR_RED: u32 = 0xF85149;
+const COLOR_TEXT: u32 = 0xF0F6FC;
+const COLOR_MUTED: u32 = 0x8B949E;
 
+// Reserved surface/window descriptor for Mini-Xfce compositor (`wm_comp.fmx`, #20).
+pub resilient struct FbSurfaceDesc {
+    id: i64,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    z_order: i64,
+    visible: i64,
+    dirty: i64,
+}
+
+// Dirty rectangle tracker aligned to 2px (8-byte) horizontal boundaries for `rep movsq`.
+pub resilient struct FbDirtyRect {
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    non_empty: i64,
+}
+
+// Top minimal status bar (30px logical) + fullscreen pure-black terminal viewport.
 pub resilient struct FbLayout {
     width: i64,
     height: i64,
     scale: i64,
     pixel_format: u32,
     topbar_h: i64,
-    left_x: i64,
-    left_y: i64,
-    left_w: i64,
-    left_h: i64,
-    right_x: i64,
-    right_y: i64,
-    right_w: i64,
-    right_h: i64,
+    term_x: i64,
+    term_y: i64,
+    term_w: i64,
+    term_h: i64,
     btn_x: [i64; 5],
     btn_y: [i64; 5],
     btn_w: [i64; 5],
     btn_h: [i64; 5],
 }
 
+// Fullscreen UTF-8 terminal ring buffer (32 lines x 128 UTF-8 bytes + per-line color kind).
+// line_kind: 0=normal, 1=prompt/cmd, 2=accent/header, 3=ok/green, 4=warn/amber, 5=err/red
 pub resilient struct FbConsoleLog {
     line_count: i64,
-    line_len: [i64; 12],
-    chars: [u8; 768],
+    line_len: [i64; 32],
+    line_kind: [u8; 32],
+    chars: [u8; 4096],
 }
 
 // Pack canonical 0x00RRGGBB color into 32-bit UEFI GOP pixel format (BGRX or RGBX).
@@ -67,7 +82,7 @@ export "C" fn fermix_fb_pack_color(pixel_format: u32, rgb: u32) -> u32 {
     return b | (g << 8) | (r << 16);
 }
 
-// Auto-scale 2x on >= 1920px wide screens (e.g. 2.8K / FHD Mechrevo Unbounded 14).
+// Auto-scale 2x on >= 1920px wide screens (e.g. 2880x1800 Mechrevo Unbounded 14).
 @no_recursion
 export "C" fn fermix_fb_calc_scale(width: i64, height: i64) -> i64 {
     if width >= 1920 && height >= 1080 {
@@ -76,6 +91,126 @@ export "C" fn fermix_fb_calc_scale(width: i64, height: i64) -> i64 {
     return 1;
 }
 
+// Dirty-rect helpers: clip to [0, fb_w] x [0, fb_h] and align X to 2px (8B) for rep movsq.
+@no_recursion
+export "C" fn fermix_fb_dirty_reset(inout d: FbDirtyRect) {
+    d.x0 = 0;
+    d.y0 = 0;
+    d.x1 = 0;
+    d.y1 = 0;
+    d.non_empty = 0;
+}
+
+@no_recursion
+export "C" fn fermix_fb_dirty_is_empty(inout d: FbDirtyRect) -> i64 {
+    if d.non_empty == 0 || d.x1 <= d.x0 || d.y1 <= d.y0 {
+        return 1;
+    }
+    return 0;
+}
+
+@no_recursion
+export "C" fn fermix_fb_dirty_union(
+    inout d: FbDirtyRect,
+    fb_w: i64,
+    fb_h: i64,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+) -> i64 {
+    if fb_w <= 0 || fb_h <= 0 || w <= 0 || h <= 0 {
+        return 0;
+    }
+    var nx0: i64 = x;
+    var ny0: i64 = y;
+    var nx1: i64 = x + w;
+    var ny1: i64 = y + h;
+
+    if nx0 < 0 {
+        nx0 = 0;
+    }
+    if ny0 < 0 {
+        ny0 = 0;
+    }
+    if nx1 > fb_w {
+        nx1 = fb_w;
+    }
+    if ny1 > fb_h {
+        ny1 = fb_h;
+    }
+    if nx1 <= nx0 || ny1 <= ny0 {
+        return 0;
+    }
+
+    // Align horizontal span outward to 2-pixel (8-byte) boundary for 64-bit rep movsq.
+    nx0 = (nx0 / 2) * 2;
+    if (nx1 % 2) != 0 && nx1 < fb_w {
+        nx1 = nx1 + 1;
+    }
+
+    if d.non_empty == 0 {
+        d.x0 = nx0;
+        d.y0 = ny0;
+        d.x1 = nx1;
+        d.y1 = ny1;
+        d.non_empty = 1;
+        return 1;
+    }
+
+    if nx0 < d.x0 {
+        d.x0 = nx0;
+    }
+    if ny0 < d.y0 {
+        d.y0 = ny0;
+    }
+    if nx1 > d.x1 {
+        d.x1 = nx1;
+    }
+    if ny1 > d.y1 {
+        d.y1 = ny1;
+    }
+    return 1;
+}
+
+// Mini-Xfce surface contract helpers (#20): initialize & hit-test a desktop surface.
+@no_recursion
+export "C" fn fermix_fb_surface_init(
+    inout s: FbSurfaceDesc,
+    id: i64,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    z_order: i64,
+) -> i64 {
+    if w <= 0 || h <= 0 {
+        return -1;
+    }
+    s.id = id;
+    s.x = x;
+    s.y = y;
+    s.w = w;
+    s.h = h;
+    s.z_order = z_order;
+    s.visible = 1;
+    s.dirty = 1;
+    return 0;
+}
+
+@no_recursion
+export "C" fn fermix_fb_surface_hit_test(inout s: FbSurfaceDesc, px: i64, py: i64) -> i64 {
+    if s.visible == 0 || s.w <= 0 || s.h <= 0 {
+        return 0;
+    }
+    if px >= s.x && px < s.x + s.w && py >= s.y && py < s.y + s.h {
+        return 1;
+    }
+    return 0;
+}
+
+// Compute minimal top panel (30px logical) + fullscreen pure-black terminal layout.
+// Five compact clickable action buttons sit cleanly in the top panel next to the OS title.
 @no_recursion
 export "C" fn fermix_fb_compute_layout(
     inout lay: FbLayout,
@@ -92,58 +227,53 @@ export "C" fn fermix_fb_compute_layout(
     lay.scale = sc;
     lay.pixel_format = pixel_format;
 
-    let pad: i64 = 12 * sc;
-    lay.topbar_h = 44 * sc;
+    // 30px logical height (60px physical at 2x HiDPI on 2880x1800)
+    lay.topbar_h = 30 * sc;
 
-    let body_y: i64 = lay.topbar_h + pad;
-    let body_h: i64 = height - body_y - pad;
-    let usable_w: i64 = width - (pad * 3);
-    let lw: i64 = (usable_w * 46) / 100;
-    let rw: i64 = usable_w - lw;
+    // Fullscreen pure-black terminal directly below the top status bar
+    lay.term_x = 0;
+    lay.term_y = lay.topbar_h;
+    lay.term_w = width;
+    lay.term_h = height - lay.topbar_h;
 
-    lay.left_x = pad;
-    lay.left_y = body_y;
-    lay.left_w = lw;
-    lay.left_h = body_h;
+    // 5 compact panel action items on the top bar: [@docs] [hello] [能力] [压测] [重启]
+    let btn_y: i64 = 4 * sc;
+    let btn_h: i64 = 22 * sc;
+    let gap: i64 = 6 * sc;
+    var cur_x: i64 = 108 * sc;
 
-    lay.right_x = pad + lw + pad;
-    lay.right_y = body_y;
-    lay.right_w = rw;
-    lay.right_h = body_h;
-
-    // 5 clickable buttons inside bottom of right panel (2 rows: 3 on row 0, 2 on row 1).
-    let inner_pad: i64 = 10 * sc;
-    let btn_gap: i64 = 8 * sc;
-    let btn_h: i64 = 28 * sc;
-    let row1_y: i64 = lay.right_y + lay.right_h - inner_pad - btn_h;
-    let row0_y: i64 = row1_y - btn_gap - btn_h;
-    let row_w: i64 = lay.right_w - (inner_pad * 2);
-
-    let w3: i64 = (row_w - (btn_gap * 2)) / 3;
-    lay.btn_x[0] = lay.right_x + inner_pad;
-    lay.btn_y[0] = row0_y;
-    lay.btn_w[0] = w3;
+    let w0: i64 = 58 * sc;
+    lay.btn_x[0] = cur_x;
+    lay.btn_y[0] = btn_y;
+    lay.btn_w[0] = w0;
     lay.btn_h[0] = btn_h;
+    cur_x = cur_x + w0 + gap;
 
-    lay.btn_x[1] = lay.right_x + inner_pad + w3 + btn_gap;
-    lay.btn_y[1] = row0_y;
-    lay.btn_w[1] = w3;
+    let w1: i64 = 58 * sc;
+    lay.btn_x[1] = cur_x;
+    lay.btn_y[1] = btn_y;
+    lay.btn_w[1] = w1;
     lay.btn_h[1] = btn_h;
+    cur_x = cur_x + w1 + gap;
 
-    lay.btn_x[2] = lay.right_x + inner_pad + ((w3 + btn_gap) * 2);
-    lay.btn_y[2] = row0_y;
-    lay.btn_w[2] = row_w - ((w3 + btn_gap) * 2);
+    let w2: i64 = 52 * sc;
+    lay.btn_x[2] = cur_x;
+    lay.btn_y[2] = btn_y;
+    lay.btn_w[2] = w2;
     lay.btn_h[2] = btn_h;
+    cur_x = cur_x + w2 + gap;
 
-    let w2: i64 = (row_w - btn_gap) / 2;
-    lay.btn_x[3] = lay.right_x + inner_pad;
-    lay.btn_y[3] = row1_y;
-    lay.btn_w[3] = w2;
+    let w3: i64 = 52 * sc;
+    lay.btn_x[3] = cur_x;
+    lay.btn_y[3] = btn_y;
+    lay.btn_w[3] = w3;
     lay.btn_h[3] = btn_h;
+    cur_x = cur_x + w3 + gap;
 
-    lay.btn_x[4] = lay.right_x + inner_pad + w2 + btn_gap;
-    lay.btn_y[4] = row1_y;
-    lay.btn_w[4] = row_w - w2 - btn_gap;
+    let w4: i64 = 52 * sc;
+    lay.btn_x[4] = cur_x;
+    lay.btn_y[4] = btn_y;
+    lay.btn_w[4] = w4;
     lay.btn_h[4] = btn_h;
 
     return 0;
@@ -304,21 +434,31 @@ export "C" fn fermix_fb_cursor_pixel(cx: i64, cy: i64) -> u8 {
 export "C" fn fermix_fb_log_init(inout log: FbConsoleLog) {
     log.line_count = 0;
     var i: i64 = 0;
-    loop(max = 12) {
+    loop(max = 32) {
         if i >= FB_LOG_LINES {
             break;
         }
         log.line_len[i] = 0;
+        log.line_kind[i] = 0;
         i = i + 1;
     }
     var k: i64 = 0;
-    loop(max = 768) {
-        if k >= 768 {
+    loop(max = 4096) {
+        if k >= 4096 {
             break;
         }
         log.chars[k] = 0;
         k = k + 1;
     }
+}
+
+@no_recursion
+export "C" fn fermix_fb_log_set_kind(inout log: FbConsoleLog, line_idx: i64, kind: u8) -> i64 {
+    if line_idx < 0 || line_idx >= FB_LOG_LINES {
+        return -1;
+    }
+    log.line_kind[line_idx] = kind;
+    return 0;
 }
 
 @no_recursion
@@ -335,24 +475,26 @@ export "C" fn fermix_fb_log_push_char(inout log: FbConsoleLog, line_idx: i64, ch
     return cur + 1;
 }
 
-// Allocate a new line slot at the bottom of the 12-line console ring (scrolling up if full).
+// Allocate a new line slot at the bottom of the 32-line UTF-8 console ring (scrolling up if full).
 @no_recursion
 export "C" fn fermix_fb_log_next_line(inout log: FbConsoleLog) -> i64 {
     if log.line_count < FB_LOG_LINES {
         let idx: i64 = log.line_count;
         log.line_count = log.line_count + 1;
         log.line_len[idx] = 0;
+        log.line_kind[idx] = 0;
         return idx;
     }
-    // Scroll lines 1..11 up to 0..10
+    // Scroll lines 1..31 up to 0..30
     var row: i64 = 0;
-    loop(max = 11) {
+    loop(max = 31) {
         if row >= FB_LOG_LINES - 1 {
             break;
         }
         log.line_len[row] = log.line_len[row + 1];
+        log.line_kind[row] = log.line_kind[row + 1];
         var col: i64 = 0;
-        loop(max = 64) {
+        loop(max = 128) {
             if col >= FB_LOG_COLS {
                 break;
             }
@@ -363,8 +505,9 @@ export "C" fn fermix_fb_log_next_line(inout log: FbConsoleLog) -> i64 {
     }
     let last: i64 = FB_LOG_LINES - 1;
     log.line_len[last] = 0;
+    log.line_kind[last] = 0;
     var c: i64 = 0;
-    loop(max = 64) {
+    loop(max = 128) {
         if c >= FB_LOG_COLS {
             break;
         }
@@ -387,34 +530,63 @@ export "C" fn fermix_fb_self_test() -> i64 {
     if fermix_fb_calc_scale(2880, 1800) != 2 || fermix_fb_calc_scale(1280, 800) != 1 {
         return -12;
     }
-    // 3. Layout geometry sanity
+    // 3. Minimal topbar + fullscreen terminal geometry sanity
     var lay: FbLayout = @zeroed();
-    if fermix_fb_compute_layout(inout lay, 1280, 800, FB_FMT_BGRX) != 0 {
+    if fermix_fb_compute_layout(inout lay, 2880, 1800, FB_FMT_BGRX) != 0 {
         return -13;
     }
-    if lay.scale != 1 || lay.btn_w[0] <= 0 || lay.btn_w[4] <= 0 {
+    if lay.scale != 2 || lay.topbar_h != 60 || lay.term_y != 60 || lay.term_h != 1740 {
         return -14;
     }
-    // 4. Font and cursor sanity
-    if fermix_fb_glyph_row(65, 2) == 0 || fermix_fb_cursor_pixel(0, 0) != 1 || fermix_fb_cursor_pixel(1, 2) != 2 {
+    if lay.btn_w[0] <= 0 || lay.btn_w[4] <= 0 || lay.btn_y[0] + lay.btn_h[0] > lay.topbar_h {
         return -15;
     }
-    // 5. Console log ring scrolling
+    // 4. Dirty-rect union, clipping, and 2px (8-byte) horizontal alignment
+    var dr: FbDirtyRect = @zeroed();
+    fermix_fb_dirty_reset(inout dr);
+    if fermix_fb_dirty_is_empty(inout dr) != 1 {
+        return -16;
+    }
+    if fermix_fb_dirty_union(inout dr, 2880, 1800, 13, 10, 15, 20) != 1 {
+        return -17;
+    }
+    if dr.x0 != 12 || dr.x1 != 28 || dr.y0 != 10 || dr.y1 != 30 {
+        return -18;
+    }
+    if fermix_fb_dirty_union(inout dr, 2880, 1800, 2875, 1790, 20, 20) != 1 {
+        return -19;
+    }
+    if dr.x0 != 12 || dr.x1 != 2880 || dr.y1 != 1800 || fermix_fb_dirty_is_empty(inout dr) != 0 {
+        return -20;
+    }
+    // 5. Mini-Xfce surface descriptor hit-test contract
+    var surf: FbSurfaceDesc = @zeroed();
+    if fermix_fb_surface_init(inout surf, 1, 100, 80, 640, 480, 1) != 0 {
+        return -21;
+    }
+    if fermix_fb_surface_hit_test(inout surf, 150, 120) != 1 || fermix_fb_surface_hit_test(inout surf, 50, 50) != 0 {
+        return -22;
+    }
+    // 6. Font and cursor sanity
+    if fermix_fb_glyph_row(65, 2) == 0 || fermix_fb_cursor_pixel(0, 0) != 1 || fermix_fb_cursor_pixel(1, 2) != 2 {
+        return -23;
+    }
+    // 7. Fullscreen UTF-8 console log ring scrolling (32 lines)
     var log: FbConsoleLog = @zeroed();
     fermix_fb_log_init(inout log);
     var n: i64 = 0;
-    loop(max = 14) {
-        if n >= 14 {
+    loop(max = 36) {
+        if n >= 36 {
             break;
         }
         let idx: i64 = fermix_fb_log_next_line(inout log);
         if fermix_fb_log_push_char(inout log, idx, 65) != 1 {
-            return -16;
+            return -24;
         }
         n = n + 1;
     }
     if log.line_count != FB_LOG_LINES {
-        return -17;
+        return -25;
     }
     return 0;
 }

@@ -1,0 +1,287 @@
+module fermix_os_virtio;
+
+// Fermix OS (K6) — Pure-Fermix VirtIO 1.0 Modern Block Device Driver.
+// Zero raw(FFI), zero extern "C", zero libc.
+// Exercises Fermix 5907bea bare-metal features:
+//   - @bitfield + @bf_get / @bf_set for VirtIO status & virtqueue descriptor flags
+//   - Typed @mmio.[u8/u16/u32] + @mmio_read / @mmio_write volatile hardware access
+//   - Bounded loop(max = N) for deterministic MMIO reset & virtqueue completion polling
+//   - @no_recursion static budget across all driver entrypoints
+
+@bitfield(u8)
+pub frozen struct VirtioDeviceStatus {
+    @bits(0, 1) pub acknowledge: u8,
+    @bits(1, 1) pub driver: u8,
+    @bits(2, 1) pub driver_ok: u8,
+    @bits(3, 1) pub features_ok: u8,
+    @bits(7, 1) pub failed: u8,
+}
+
+@bitfield(u16)
+pub frozen struct VirtqDescFlags {
+    @bits(0, 1) pub next: u16,
+    @bits(1, 1) pub write: u16,
+    @bits(2, 1) pub indirect: u16,
+}
+
+// VirtIO 1.0 PCI Common Configuration register offsets (Spec §4.1.4.3).
+const REG_DEV_FEAT_SEL: usize = 0;
+const REG_DEV_FEAT: usize = 4;
+const REG_DRV_FEAT_SEL: usize = 8;
+const REG_DRV_FEAT: usize = 12;
+const REG_DEVICE_STATUS: usize = 20;
+const REG_QUEUE_SELECT: usize = 22;
+const REG_QUEUE_SIZE: usize = 24;
+const REG_QUEUE_ENABLE: usize = 28;
+const REG_QUEUE_NOTIFY_OFF: usize = 30;
+const REG_QUEUE_DESC_LO: usize = 32;
+const REG_QUEUE_DESC_HI: usize = 36;
+const REG_QUEUE_AVAIL_LO: usize = 40;
+const REG_QUEUE_AVAIL_HI: usize = 44;
+const REG_QUEUE_USED_LO: usize = 48;
+const REG_QUEUE_USED_HI: usize = 52;
+
+// Split virtqueue offsets inside the 4 KiB virtqueue page (queue_size = 16).
+const VQ_SIZE: u16 = 16;
+const VQ_DESC_OFF: usize = 0;
+const VQ_AVAIL_OFF: usize = 512;
+const VQ_USED_OFF: usize = 1024;
+
+// DMA buffer offsets inside the 4 KiB DMA page.
+const DMA_REQ_OFF: usize = 0;
+const DMA_DATA_OFF: usize = 256;
+const DMA_STATUS_OFF: usize = 768;
+
+// Expected sector 0 magic words written by build_and_boot_qemu.py.
+const SECTOR0_MAGIC_LO: u32 = 0x49525430; // "0TRI"
+const SECTOR0_MAGIC_HI: u32 = 0x464D5856; // "VXMF" -> "FMXVIRT0"
+const SECTOR0_TAG_LO: u32 = 0x4B364F4B;   // "K6OK"
+const SECTOR0_TAG_HI: u32 = 0;
+
+@no_recursion
+fn mmio_r8(addr: usize) -> u8 using (Mem) {
+    let reg: usize = @mmio.[u8](addr, RO);
+    let val: u8 = raw(Mem) { @mmio_read.[u8](reg) };
+    return val;
+}
+
+@no_recursion
+fn mmio_w8(addr: usize, val: u8) using (Mem) {
+    let reg: usize = @mmio.[u8](addr, WO);
+    raw(Mem) { @mmio_write.[u8](reg, val); }
+}
+
+@no_recursion
+fn mmio_r16(addr: usize) -> u16 using (Mem) {
+    let reg: usize = @mmio.[u16](addr, RO);
+    let val: u16 = raw(Mem) { @mmio_read.[u16](reg) };
+    return val;
+}
+
+@no_recursion
+fn mmio_w16(addr: usize, val: u16) using (Mem) {
+    let reg: usize = @mmio.[u16](addr, WO);
+    raw(Mem) { @mmio_write.[u16](reg, val); }
+}
+
+@no_recursion
+fn mmio_r32(addr: usize) -> u32 using (Mem) {
+    let reg: usize = @mmio.[u32](addr, RO);
+    let val: u32 = raw(Mem) { @mmio_read.[u32](reg) };
+    return val;
+}
+
+@no_recursion
+fn mmio_w32(addr: usize, val: u32) using (Mem) {
+    let reg: usize = @mmio.[u32](addr, WO);
+    raw(Mem) { @mmio_write.[u32](reg, val); }
+}
+
+@no_recursion
+fn write_u64_pair(addr: usize, val: u64) using (Mem) {
+    let lo: u32 = (val & 0xFFFFFFFF) as u32;
+    let hi: u32 = (val >> 32) as u32;
+    mmio_w32(addr, lo);
+    mmio_w32(addr + 4, hi);
+}
+
+@no_recursion
+fn write_virtq_desc(desc_base: usize, idx: usize, buf_pa: u64, len: u32, flags: u16, next: u16) using (Mem) {
+    let entry: usize = desc_base + idx * 16;
+    write_u64_pair(entry, buf_pa);
+    mmio_w32(entry + 8, len);
+    mmio_w16(entry + 12, flags);
+    mmio_w16(entry + 14, next);
+}
+
+@no_recursion
+export "C" fn fermix_virtio_bitfield_self_test() -> i64 {
+    var st: u8 = 0;
+    st = @bf_set.[u8](st, 0, 1, 1); // ACKNOWLEDGE
+    st = @bf_set.[u8](st, 1, 1, 1); // DRIVER
+    st = @bf_set.[u8](st, 3, 1, 1); // FEATURES_OK
+    if @bf_get.[u8](st, 0, 1) != 1 { return -1; }
+    if @bf_get.[u8](st, 1, 1) != 1 { return -2; }
+    if @bf_get.[u8](st, 2, 1) != 0 { return -3; }
+    if @bf_get.[u8](st, 3, 1) != 1 { return -4; }
+    if st != 11 { return -5; }
+
+    var fl: u16 = 0;
+    fl = @bf_set.[u16](fl, 0, 1, 1); // VIRTQ_DESC_F_NEXT
+    fl = @bf_set.[u16](fl, 1, 1, 1); // VIRTQ_DESC_F_WRITE
+    if @bf_get.[u16](fl, 0, 1) != 1 { return -6; }
+    if @bf_get.[u16](fl, 1, 1) != 1 { return -7; }
+    if @bf_get.[u16](fl, 2, 1) != 0 { return -8; }
+    if fl != 3 { return -9; }
+    return 0;
+}
+
+@no_recursion
+export "C" fn fermix_virtio_blk_probe_and_read_sector0(
+    common_va: usize,
+    notify_va: usize,
+    notify_off_mul: u32,
+    device_va: usize,
+    vq_base: usize,
+    dma_base: usize,
+) -> i64 using (Mem) {
+    if common_va == 0 || notify_va == 0 || device_va == 0 || vq_base == 0 || dma_base == 0 {
+        return -1;
+    }
+
+    // 1. Reset device (status = 0) and poll until reset completes.
+    mmio_w8(common_va + REG_DEVICE_STATUS, 0);
+    var reset_ok: i64 = 0;
+    loop(max = 1024) {
+        if mmio_r8(common_va + REG_DEVICE_STATUS) == 0 {
+            reset_ok = 1;
+            break;
+        }
+    }
+    if reset_ok == 0 {
+        return -2;
+    }
+
+    // 2. Set ACKNOWLEDGE | DRIVER status bits via @bf_set.
+    var st: u8 = 0;
+    st = @bf_set.[u8](st, 0, 1, 1); // ACKNOWLEDGE
+    mmio_w8(common_va + REG_DEVICE_STATUS, st);
+    st = @bf_set.[u8](st, 1, 1, 1); // DRIVER
+    mmio_w8(common_va + REG_DEVICE_STATUS, st);
+
+    // 3. Negotiate VirtIO 1.0 modern feature bit (VIRTIO_F_VERSION_1 = bit 32 = word 1 bit 0).
+    mmio_w32(common_va + REG_DEV_FEAT_SEL, 1);
+    let dev_feat_hi: u32 = mmio_r32(common_va + REG_DEV_FEAT);
+    if @bf_get.[u32](dev_feat_hi, 0, 1) != 1 {
+        return -3;
+    }
+    mmio_w32(common_va + REG_DRV_FEAT_SEL, 0);
+    mmio_w32(common_va + REG_DRV_FEAT, 0);
+    mmio_w32(common_va + REG_DRV_FEAT_SEL, 1);
+    mmio_w32(common_va + REG_DRV_FEAT, 1);
+
+    // 4. Set FEATURES_OK and verify the device accepted feature negotiation.
+    st = @bf_set.[u8](st, 3, 1, 1); // FEATURES_OK
+    mmio_w8(common_va + REG_DEVICE_STATUS, st);
+    let st_check: u8 = mmio_r8(common_va + REG_DEVICE_STATUS);
+    if @bf_get.[u8](st_check, 3, 1) != 1 {
+        return -4;
+    }
+
+    // 5. Read VirtIO-blk capacity (in 512-byte sectors) from device-specific MMIO config.
+    let capacity_lo: u32 = mmio_r32(device_va);
+    if capacity_lo == 0 {
+        return -5;
+    }
+
+    // 6. Configure Virtqueue 0 with split ring layout inside vq_base (identity-mapped PA == VA).
+    mmio_w16(common_va + REG_QUEUE_SELECT, 0);
+    let max_qsize: u16 = mmio_r16(common_va + REG_QUEUE_SIZE);
+    if max_qsize < VQ_SIZE {
+        return -6;
+    }
+    mmio_w16(common_va + REG_QUEUE_SIZE, VQ_SIZE);
+
+    let desc_addr: usize = vq_base + VQ_DESC_OFF;
+    let avail_addr: usize = vq_base + VQ_AVAIL_OFF;
+    let used_addr: usize = vq_base + VQ_USED_OFF;
+
+    // Zero avail and used ring headers before enabling the queue.
+    mmio_w16(avail_addr, 0);
+    mmio_w16(avail_addr + 2, 0);
+    mmio_w16(used_addr, 0);
+    mmio_w16(used_addr + 2, 0);
+
+    write_u64_pair(common_va + REG_QUEUE_DESC_LO, desc_addr as u64);
+    write_u64_pair(common_va + REG_QUEUE_AVAIL_LO, avail_addr as u64);
+    write_u64_pair(common_va + REG_QUEUE_USED_LO, used_addr as u64);
+
+    let notify_off: u16 = mmio_r16(common_va + REG_QUEUE_NOTIFY_OFF);
+    mmio_w16(common_va + REG_QUEUE_ENABLE, 1);
+
+    // 7. Set DRIVER_OK to transition VirtIO device live.
+    st = @bf_set.[u8](st_check, 2, 1, 1); // DRIVER_OK
+    mmio_w8(common_va + REG_DEVICE_STATUS, st);
+
+    // 8. Build VirtIO-blk READ request for sector 0 (3-descriptor chain).
+    let req_addr: usize = dma_base + DMA_REQ_OFF;
+    let data_addr: usize = dma_base + DMA_DATA_OFF;
+    let status_addr: usize = dma_base + DMA_STATUS_OFF;
+
+    mmio_w32(req_addr, 0);          // type = VIRTIO_BLK_T_IN (read)
+    mmio_w32(req_addr + 4, 0);      // reserved = 0
+    write_u64_pair(req_addr + 8, 0); // sector = 0
+    mmio_w8(status_addr, 255);       // sentinel 0xFF until device writes 0 (OK)
+
+    let fl_next: u16 = @bf_set.[u16](0, 0, 1, 1);
+    let fl_write: u16 = @bf_set.[u16](0, 1, 1, 1);
+    let fl_write_next: u16 = @bf_set.[u16](fl_next, 1, 1, 1);
+
+    write_virtq_desc(desc_addr, 0, req_addr as u64, 16, fl_next, 1);
+    write_virtq_desc(desc_addr, 1, data_addr as u64, 512, fl_write_next, 2);
+    write_virtq_desc(desc_addr, 2, status_addr as u64, 1, fl_write, 0);
+
+    // Publish descriptor head 0 in avail.ring[0] and advance avail.idx to 1.
+    mmio_w16(avail_addr + 4, 0);
+    mmio_w16(avail_addr + 2, 1);
+
+    // 9. Ring VirtIO-blk queue 0 doorbell via typed MMIO write.
+    let doorbell: usize = notify_va + ((notify_off as usize) * (notify_off_mul as usize));
+    mmio_w16(doorbell, 0);
+
+    // 10. Poll used.idx in bounded loops until device completes descriptor chain.
+    var completed: i64 = 0;
+    loop(max = 4096) {
+        loop(max = 4096) {
+            if mmio_r16(used_addr + 2) >= 1 {
+                completed = 1;
+                break;
+            }
+        }
+        if completed == 1 {
+            break;
+        }
+    }
+    if completed == 0 {
+        return -7;
+    }
+
+    // 11. Verify VirtIO-blk status byte == 0 (VIRTIO_BLK_S_OK) and sector 0 magic words.
+    let blk_status: u8 = mmio_r8(status_addr);
+    if blk_status != 0 {
+        return -8;
+    }
+
+    let w0_lo: u32 = mmio_r32(data_addr);
+    let w0_hi: u32 = mmio_r32(data_addr + 4);
+    let w1_lo: u32 = mmio_r32(data_addr + 8);
+    let w1_hi: u32 = mmio_r32(data_addr + 12);
+    if w0_lo != SECTOR0_MAGIC_LO || w0_hi != SECTOR0_MAGIC_HI {
+        return -9;
+    }
+    if w1_lo != SECTOR0_TAG_LO || w1_hi != SECTOR0_TAG_HI {
+        return -10;
+    }
+
+    return capacity_lo as i64;
+}

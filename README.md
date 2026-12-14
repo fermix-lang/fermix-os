@@ -18,11 +18,11 @@ Following the classic GNU architectural split, `fermix-lang` separates the compi
 | **OS Kernel (This Repo)** | **`fermix-lang/fermix-os`** | OS Kernel | Bare-metal `x86_64` kernel booted & regression-tested under QEMU |
 | **Formal Proofs** | [`fermix-lang/fermix-formal`](https://github.com/fermix-lang/fermix-formal) | Metatheory | Lean 4 memory-safety & MVS soundness proofs |
 
-## Current Milestone · M1 (K1–K4) Complete & M2 (K5 Scheduler + K6 SPSC) Active
+## Current Milestone · M1 (K1–K4) & M2 (K5–K7) Complete
 
 - **Zero-Rust toolchain integration**: Bootstraps the Stage-1 `fermix1` compiler directly from the auditable ISO C23 seed pinned by a 40-char (SHA-1) or 64-char (SHA-256) commit SHA in [`TOOLCHAIN.toml`](TOOLCHAIN.toml).
 - **Real `x86_64` long-mode boot & IDT (`M0` / `K1`)**: Minimal Multiboot1 trampoline (`boot/x86_64/multiboot.S`, `isr.S`, `hal.c`, `linker.ld`) enters 64-bit Long Mode, sets up GDT/TSS + IDT exception handlers (`#DE`/`#UD`/`#DF`/`#GP`/`#PF`), initializes COM1 serial (`0x3F8`), and hands control to pure-Fermix kernel subsystems.
-- **Pure-Fermix kernel subsystems (`M1` `K2–K4` & `M2` `K5–K6`)**: 100% safe Fermix (zero `raw(FFI)`, zero `extern "C"`, zero `libc`) covering physical memory management (`K2`), 4-level W^X page-table VMM (`K3`), Slab + coalescing kernel heap (`K4`), PIT timer + round-robin kernel thread scheduler (`K5`), and lock-free SPSC ring buffer dogfooded from `fermix-wheels` (`K6` partial).
+- **Pure-Fermix kernel subsystems (`M1` `K2–K4` & `M2` `K5–K6`)**: 100% safe Fermix (zero `raw(FFI)`, zero `extern "C"`, zero `libc`) covering physical memory management (`K2`), 4-level W^X page-table VMM (`K3`), Slab + coalescing kernel heap (`K4`), PIT timer + round-robin kernel thread scheduler (`K5`), lock-free SPSC ring buffer dogfooded from `fermix-wheels` (`K6`), and a VirtIO 1.0 modern block driver (`K6`) built on Fermix `@bitfield`, typed `@mmio`, bounded `loop(max = N)`, and `@no_recursion`.
 - **Native `--profile=freestanding` + pluggable `FMX_TRAP` (`K7` shim removed)**: Every kernel module is emitted directly with `fermix1 emit --lib --profile=freestanding` (zero `<stdio.h>`/`<stdlib.h>`/`<string.h>`, temporary `boot/freestanding_shim/` deleted), with [`boot/x86_64/fmx_trap.h`](boot/x86_64/fmx_trap.h) wiring `FMX_TRAP(code)` to `fermix_os_trap()`. Remaining C HAL glue tracks [`fermix-lang/fermix#32`](https://github.com/fermix-lang/fermix/issues/32) (`@interrupt`, MMIO `volatile`, bare-metal `raw(Asm)`).
 - **Automated QEMU CI**: Every push and PR builds `fermix-os.elf`, boots it headless in `qemu-system-x86_64`, verifies COM1 serial output across M0–M2 self-tests, and checks the clean ISA debug-exit code (`33`).
 
@@ -36,6 +36,7 @@ Following the classic GNU architectural split, `fermix-lang` separates the compi
 | [`kernel/src/heap.fmx`](kernel/src/heap.fmx) | M1 · K4 | Zero-`libc` Slab-32 / Slab-64 + coalescing block kernel heap allocator |
 | [`kernel/src/sched.fmx`](kernel/src/sched.fmx) | M2 · K5 | PIT timer tick accounting and deterministic round-robin kernel thread scheduler |
 | [`kernel/src/spsc.fmx`](kernel/src/spsc.fmx) | M2 · K6 | Lock-free SPSC ring buffer (`CAP = 64`) integrated from `fermix-wheels` (`fmx_spsc`) |
+| [`kernel/src/virtio.fmx`](kernel/src/virtio.fmx) | M2 · K6 | VirtIO 1.0 modern block driver (`virtio-blk-pci`, `@bitfield`, typed `@mmio`, bounded loops, SPSC DMA handoff) |
 
 ## Quick Start (Linux / WSL with GCC & QEMU)
 

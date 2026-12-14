@@ -32,6 +32,8 @@ class FermixOsHarnessTests(unittest.TestCase):
     def test_kernel_modules_present_and_hygienic(self) -> None:
         self.assertIn("sched", qemu_build.KERNEL_MODULES)
         self.assertIn("spsc", qemu_build.KERNEL_MODULES)
+        self.assertIn("virtio", qemu_build.KERNEL_MODULES)
+        self.assertFalse((ROOT / "boot" / "freestanding_shim").exists())
         for mod in qemu_build.KERNEL_MODULES:
             self.assertTrue((ROOT / "kernel" / "src" / f"{mod}.fmx").is_file())
         self.assertEqual(gov.check_kernel_fmx_hygiene(ROOT), [])

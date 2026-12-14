@@ -1,0 +1,805 @@
+module fermix_os_fmxpkg;
+
+// Fermix OS (Issue #27 · P1) — Pure-Fermix Arch-Independent FMXPKG v1 Zero-Copy Parser.
+// Zero raw(FFI), zero extern "C", zero libc, zero heap allocation.
+//
+// Little-Endian Binary Container Layout (100% portable across x86_64 / aarch64 / riscv64):
+//   Header (32 bytes, offset 0..32, 8-byte aligned):
+//     [0..8]   magic       : [u8; 8] = "FMXPKG1\0" (LE u32s: 0x50584D46, 0x0031474B)
+//     [8..10]  version     : u16     = 1
+//     [10..12] flags       : u16     = 0
+//     [12..16] entry_count : u32     (0..=256)
+//     [16..20] toc_offset  : u32     (= 32, 8-byte aligned)
+//     [20..24] data_offset : u32     (= 32 + entry_count * 64, 8-byte aligned)
+//     [24..28] total_size  : u32     (>= data_offset, <= pkg.len, 8-byte aligned)
+//     [28..32] crc32       : u32     (IEEE 802.3 CRC-32 over pkg[0..28] ++ pkg[32..total_size],
+//                                     compatible with fermix-wheels `fmx_crc32` & zlib.crc32)
+//
+//   TOC Entry (64 bytes each, strictly pre-sorted lexicographically by path for O(log N) search):
+//     [0..4]   data_offset : u32     (absolute offset in pkg, >= data_offset, 8-byte aligned)
+//     [4..8]   data_size   : u32     (unpadded payload size, data_offset + data_size <= total_size)
+//     [8..12]  entry_crc32 : u32     (IEEE 802.3 CRC-32 over entry payload bytes)
+//     [12..14] entry_flags : u16     (= 0 in v1)
+//     [14..16] path_len    : u16     (1..=48)
+//     [16..64] path        : [u8; 48] (confined POSIX relative path, zero-padded)
+
+const FMXPKG_MAGIC_LO: u32 = 0x50584D46; // "FMXP"
+const FMXPKG_MAGIC_HI: u32 = 0x0031474B; // "KG1\0"
+const FMXPKG_VERSION: u16 = 1;
+const FMXPKG_HEADER_SIZE: u32 = 32;
+const FMXPKG_TOC_ENTRY_SIZE: u32 = 64;
+const FMXPKG_PATH_MAX: u32 = 48;
+const FMXPKG_MAX_ENTRIES: u32 = 256;
+const FMXPKG_ALIGN: u32 = 8;
+const FMXPKG_CRC_POLY: u32 = 0xEDB88320;
+const FMXPKG_CRC_MAX_BLOCKS: u32 = 4096;
+const FMXPKG_CRC_BLOCK_SIZE: u32 = 4096;
+
+pub enum FmxPkgError {
+    Ok,
+    TruncatedHeader,
+    BadMagic,
+    UnsupportedVersion,
+    UnsupportedFlags,
+    TooManyEntries,
+    InvalidLayout,
+    UnalignedOffset,
+    TruncatedPackage,
+    ChecksumMismatch,
+    EntryChecksumMismatch,
+    InvalidPath,
+    UnsortedToc,
+    EntryOutOfBounds,
+    EntryNotFound,
+}
+
+pub frozen struct FmxPkgHeader {
+    version: u16,
+    flags: u16,
+    entry_count: u32,
+    toc_offset: u32,
+    data_offset: u32,
+    total_size: u32,
+    crc32: u32,
+    err: FmxPkgError,
+}
+
+pub frozen struct FmxPkgEntry {
+    index: u32,
+    data_offset: u32,
+    data_size: u32,
+    entry_crc32: u32,
+    entry_flags: u16,
+    path_len: u16,
+    err: FmxPkgError,
+}
+
+pub frozen struct FmxPkgSliceBounds {
+    offset: u32,
+    len: u32,
+    entry_crc32: u32,
+    valid: u8,
+    err: FmxPkgError,
+}
+
+@no_recursion
+fn read_le16(buf: [u8], pos: u32) -> u16
+where requires(pos + 2 <= buf.len)
+{
+    let b0: u16 = buf[pos] as u16;
+    let b1: u16 = (buf[pos + 1] as u16) << 8;
+    return b0 | b1;
+}
+
+@no_recursion
+fn read_le32(buf: [u8], pos: u32) -> u32
+where requires(pos + 4 <= buf.len)
+{
+    let b0: u32 = buf[pos] as u32;
+    let b1: u32 = (buf[pos + 1] as u32) << 8;
+    let b2: u32 = (buf[pos + 2] as u32) << 16;
+    let b3: u32 = (buf[pos + 3] as u32) << 24;
+    return b0 | b1 | b2 | b3;
+}
+
+@no_recursion
+fn crc32_update_byte(crc_in: u32, byte_val: u8) -> u32 {
+    var crc: u32 = crc_in ^ (byte_val as u32);
+    var bit: u32 = 0;
+    loop(max = 8) {
+        if bit >= 8 {
+            break;
+        }
+        if (crc & 1) != 0 {
+            crc = (crc >> 1) ^ FMXPKG_CRC_POLY;
+        } else {
+            crc = crc >> 1;
+        }
+        bit = bit + 1;
+    }
+    return crc;
+}
+
+@no_recursion
+fn crc32_update_range(crc_in: u32, buf: [u8], start: u32, len: u32) -> u32 {
+    let total_len: u32 = buf.len as u32;
+    var end: u32 = 0;
+    if !@checked_add.[u32](start, len, inout end) {
+        return crc_in;
+    }
+    if end > total_len {
+        return crc_in;
+    }
+
+    var crc: u32 = crc_in;
+    var pos: u32 = start;
+    var blk: u32 = 0;
+    loop(max = 4096) {
+        if pos >= end || blk >= FMXPKG_CRC_MAX_BLOCKS {
+            break;
+        }
+        var step: u32 = 0;
+        loop(max = 4096) {
+            if pos >= end || step >= FMXPKG_CRC_BLOCK_SIZE {
+                break;
+            }
+            crc = crc32_update_byte(crc, buf[pos]);
+            pos = pos + 1;
+            step = step + 1;
+        }
+        blk = blk + 1;
+    }
+    return crc;
+}
+
+@no_recursion
+export "C" fn fmxpkg_crc32(data: [u8], start: u32, len: u32) -> u32 {
+    let total_len: u32 = data.len as u32;
+    var end: u32 = 0;
+    if !@checked_add.[u32](start, len, inout end) {
+        return 0;
+    }
+    if end > total_len {
+        return 0;
+    }
+    let acc: u32 = crc32_update_range(0xFFFFFFFF, data, start, len);
+    return acc ^ 0xFFFFFFFF;
+}
+
+@no_recursion
+fn path_slice_is_safe(buf: [u8], start: u32, path_len: u32) -> u8 {
+    if path_len == 0 || path_len > FMXPKG_PATH_MAX {
+        return 0;
+    }
+    let total_len: u32 = buf.len as u32;
+    var end: u32 = 0;
+    if !@checked_add.[u32](start, path_len, inout end) {
+        return 0;
+    }
+    if end > total_len {
+        return 0;
+    }
+    let first: u8 = buf[start];
+    let last: u8 = buf[start + path_len - 1];
+    // Reject leading or trailing '/' (47)
+    if first == 47 || last == 47 {
+        return 0;
+    }
+
+    var seg_start: u32 = 0;
+    var i: u32 = 0;
+    loop(max = 48) {
+        if i >= path_len {
+            break;
+        }
+        let ch: u8 = buf[start + i];
+        // Reject NUL (0), control chars (< 32), and backslash '\' (92)
+        if ch < 32 || ch == 92 {
+            return 0;
+        }
+        if ch == 47 { // '/'
+            let seg_len: u32 = i - seg_start;
+            if seg_len == 0 {
+                return 0; // empty segment "//"
+            }
+            if seg_len == 1 && buf[start + seg_start] == 46 {
+                return 0; // "."
+            }
+            if seg_len == 2 && buf[start + seg_start] == 46 && buf[start + seg_start + 1] == 46 {
+                return 0; // ".."
+            }
+            seg_start = i + 1;
+        }
+        i = i + 1;
+    }
+
+    let final_len: u32 = path_len - seg_start;
+    if final_len == 0 {
+        return 0;
+    }
+    if final_len == 1 && buf[start + seg_start] == 46 {
+        return 0;
+    }
+    if final_len == 2 && buf[start + seg_start] == 46 && buf[start + seg_start + 1] == 46 {
+        return 0;
+    }
+    return 1;
+}
+
+// Lexicographically compares buf_a[off_a .. off_a + len_a] vs buf_b[off_b .. off_b + len_b].
+// Returns -1 if a < b, 0 if a == b, 1 if a > b.
+@no_recursion
+fn compare_paths(
+    buf_a: [u8],
+    off_a: u32,
+    len_a: u32,
+    buf_b: [u8],
+    off_b: u32,
+    len_b: u32
+) -> i64 {
+    let total_a: u32 = buf_a.len as u32;
+    let total_b: u32 = buf_b.len as u32;
+    var end_a: u32 = 0;
+    var end_b: u32 = 0;
+    if !@checked_add.[u32](off_a, len_a, inout end_a) || end_a > total_a {
+        return -1;
+    }
+    if !@checked_add.[u32](off_b, len_b, inout end_b) || end_b > total_b {
+        return 1;
+    }
+
+    var min_len: u32 = len_a;
+    if len_b < min_len {
+        min_len = len_b;
+    }
+
+    var i: u32 = 0;
+    loop(max = 48) {
+        if i >= min_len {
+            break;
+        }
+        let ca: u8 = buf_a[off_a + i];
+        let cb: u8 = buf_b[off_b + i];
+        if ca < cb {
+            return -1;
+        }
+        if ca > cb {
+            return 1;
+        }
+        i = i + 1;
+    }
+
+    if len_a < len_b {
+        return -1;
+    }
+    if len_a > len_b {
+        return 1;
+    }
+    return 0;
+}
+
+@no_recursion
+export "C" fn fmxpkg_validate_header(pkg: [u8]) -> FmxPkgHeader {
+    var hdr: FmxPkgHeader = @zeroed();
+    let buf_len: u32 = pkg.len as u32;
+    if buf_len < FMXPKG_HEADER_SIZE {
+        hdr.err = FmxPkgError.TruncatedHeader;
+        return hdr;
+    }
+
+    let magic_lo: u32 = read_le32(pkg, 0);
+    let magic_hi: u32 = read_le32(pkg, 4);
+    if magic_lo != FMXPKG_MAGIC_LO || magic_hi != FMXPKG_MAGIC_HI {
+        hdr.err = FmxPkgError.BadMagic;
+        return hdr;
+    }
+
+    let version: u16 = read_le16(pkg, 8);
+    if version != FMXPKG_VERSION {
+        hdr.err = FmxPkgError.UnsupportedVersion;
+        return hdr;
+    }
+
+    let flags: u16 = read_le16(pkg, 10);
+    if flags != 0 {
+        hdr.err = FmxPkgError.UnsupportedFlags;
+        return hdr;
+    }
+
+    let entry_count: u32 = read_le32(pkg, 12);
+    if entry_count > FMXPKG_MAX_ENTRIES {
+        hdr.err = FmxPkgError.TooManyEntries;
+        return hdr;
+    }
+
+    let toc_offset: u32 = read_le32(pkg, 16);
+    let data_offset: u32 = read_le32(pkg, 20);
+    let total_size: u32 = read_le32(pkg, 24);
+    let expected_crc32: u32 = read_le32(pkg, 28);
+
+    // Since entry_count <= 256, toc_bytes <= 16384 (cannot overflow u32).
+    let toc_bytes: u32 = entry_count * FMXPKG_TOC_ENTRY_SIZE;
+    var expected_data_offset: u32 = 0;
+    if !@checked_add.[u32](toc_offset, toc_bytes, inout expected_data_offset) {
+        hdr.err = FmxPkgError.InvalidLayout;
+        return hdr;
+    }
+
+    if toc_offset != FMXPKG_HEADER_SIZE || data_offset != expected_data_offset {
+        hdr.err = FmxPkgError.InvalidLayout;
+        return hdr;
+    }
+
+    if (total_size & (FMXPKG_ALIGN - 1)) != 0 {
+        hdr.err = FmxPkgError.UnalignedOffset;
+        return hdr;
+    }
+
+    if total_size < data_offset {
+        hdr.err = FmxPkgError.InvalidLayout;
+        return hdr;
+    }
+
+    if total_size > buf_len {
+        hdr.err = FmxPkgError.TruncatedPackage;
+        return hdr;
+    }
+
+    // Whole-package IEEE 802.3 CRC-32 check BEFORE parsing TOC/payloads:
+    // covers header[0..28] ++ pkg[32..total_size] (catches USB/ISO corruption early).
+    var acc: u32 = crc32_update_range(0xFFFFFFFF, pkg, 0, 28);
+    acc = crc32_update_range(acc, pkg, FMXPKG_HEADER_SIZE, total_size - FMXPKG_HEADER_SIZE);
+    if (acc ^ 0xFFFFFFFF) != expected_crc32 {
+        hdr.err = FmxPkgError.ChecksumMismatch;
+        return hdr;
+    }
+
+    // Validate all TOC entries: flags, 8-byte alignment, path safety, zero-padding,
+    // strict pre-sorted lexicographical order, and payload bounds.
+    var prev_path_off: u32 = 0;
+    var prev_path_len: u32 = 0;
+    var idx: u32 = 0;
+    loop(max = 256) {
+        if idx >= entry_count {
+            break;
+        }
+        let e_off: u32 = toc_offset + idx * FMXPKG_TOC_ENTRY_SIZE;
+        let e_data_off: u32 = read_le32(pkg, e_off);
+        let e_data_size: u32 = read_le32(pkg, e_off + 4);
+        let e_flags: u16 = read_le16(pkg, e_off + 12);
+        let e_path_len: u16 = read_le16(pkg, e_off + 14);
+        let e_path_off: u32 = e_off + 16;
+
+        if e_flags != 0 {
+            hdr.err = FmxPkgError.UnsupportedFlags;
+            return hdr;
+        }
+        // Strict 8-byte alignment for zero-copy struct slicing on aarch64 / riscv64
+        if (e_data_off & (FMXPKG_ALIGN - 1)) != 0 {
+            hdr.err = FmxPkgError.UnalignedOffset;
+            return hdr;
+        }
+        if path_slice_is_safe(pkg, e_path_off, e_path_len as u32) == 0 {
+            hdr.err = FmxPkgError.InvalidPath;
+            return hdr;
+        }
+
+        // Enforce deterministic zero-padding after path_len..48
+        var pad_i: u32 = e_path_len as u32;
+        loop(max = 48) {
+            if pad_i >= FMXPKG_PATH_MAX {
+                break;
+            }
+            if pkg[e_path_off + pad_i] != 0 {
+                hdr.err = FmxPkgError.InvalidPath;
+                return hdr;
+            }
+            pad_i = pad_i + 1;
+        }
+
+        // Enforce strictly ascending pre-sorted lexicographical order (no duplicates)
+        if idx > 0 {
+            let cmp: i64 = compare_paths(
+                pkg,
+                prev_path_off,
+                prev_path_len,
+                pkg,
+                e_path_off,
+                e_path_len as u32
+            );
+            if cmp >= 0 {
+                hdr.err = FmxPkgError.UnsortedToc;
+                return hdr;
+            }
+        }
+        prev_path_off = e_path_off;
+        prev_path_len = e_path_len as u32;
+
+        // Enforce zero out-of-bounds entry payload slice
+        var e_end: u32 = 0;
+        if !@checked_add.[u32](e_data_off, e_data_size, inout e_end) {
+            hdr.err = FmxPkgError.EntryOutOfBounds;
+            return hdr;
+        }
+        if e_data_off < data_offset || e_end > total_size {
+            hdr.err = FmxPkgError.EntryOutOfBounds;
+            return hdr;
+        }
+
+        idx = idx + 1;
+    }
+
+    hdr.version = version;
+    hdr.flags = flags;
+    hdr.entry_count = entry_count;
+    hdr.toc_offset = toc_offset;
+    hdr.data_offset = data_offset;
+    hdr.total_size = total_size;
+    hdr.crc32 = expected_crc32;
+    hdr.err = FmxPkgError.Ok;
+    return hdr;
+}
+
+@no_recursion
+export "C" fn fmxpkg_find_entry(pkg: [u8], path: [u8]) -> FmxPkgEntry {
+    var out: FmxPkgEntry = @zeroed();
+
+    let hdr: FmxPkgHeader = fmxpkg_validate_header(pkg);
+    match hdr.err {
+        FmxPkgError.Ok => {},
+        _ => {
+            out.err = hdr.err;
+            return out;
+        },
+    }
+
+    let query_len: u32 = path.len as u32;
+    if path_slice_is_safe(path, 0, query_len) == 0 {
+        out.err = FmxPkgError.InvalidPath;
+        return out;
+    }
+
+    if hdr.entry_count == 0 {
+        out.err = FmxPkgError.EntryNotFound;
+        return out;
+    }
+
+    // O(log N) binary search over pre-sorted TOC (max 9 iterations for <= 256 entries)
+    var lo: u32 = 0;
+    var hi: u32 = hdr.entry_count;
+    loop(max = 16) {
+        if lo >= hi {
+            break;
+        }
+        let mid: u32 = lo + ((hi - lo) >> 1);
+        let e_off: u32 = hdr.toc_offset + mid * FMXPKG_TOC_ENTRY_SIZE;
+        let e_path_len: u16 = read_le16(pkg, e_off + 14);
+        let e_path_off: u32 = e_off + 16;
+
+        let cmp: i64 = compare_paths(pkg, e_path_off, e_path_len as u32, path, 0, query_len);
+        if cmp == 0 {
+            let e_data_off: u32 = read_le32(pkg, e_off);
+            let e_data_size: u32 = read_le32(pkg, e_off + 4);
+            let e_crc32: u32 = read_le32(pkg, e_off + 8);
+            let e_flags: u16 = read_le16(pkg, e_off + 12);
+
+            let calc_crc: u32 = fmxpkg_crc32(pkg, e_data_off, e_data_size);
+            if calc_crc != e_crc32 {
+                out.err = FmxPkgError.EntryChecksumMismatch;
+                return out;
+            }
+
+            out.index = mid;
+            out.data_offset = e_data_off;
+            out.data_size = e_data_size;
+            out.entry_crc32 = e_crc32;
+            out.entry_flags = e_flags;
+            out.path_len = e_path_len;
+            out.err = FmxPkgError.Ok;
+            return out;
+        }
+        if cmp < 0 {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+
+    out.err = FmxPkgError.EntryNotFound;
+    return out;
+}
+
+@no_recursion
+export "C" fn fmxpkg_read_slice_bounds(pkg: [u8], path: [u8]) -> FmxPkgSliceBounds {
+    var bounds: FmxPkgSliceBounds = @zeroed();
+    let entry: FmxPkgEntry = fmxpkg_find_entry(pkg, path);
+    match entry.err {
+        FmxPkgError.Ok => {},
+        _ => {
+            bounds.valid = 0;
+            bounds.err = entry.err;
+            return bounds;
+        },
+    }
+
+    let buf_len: u32 = pkg.len as u32;
+    var end: u32 = 0;
+    if !@checked_add.[u32](entry.data_offset, entry.data_size, inout end) {
+        bounds.valid = 0;
+        bounds.err = FmxPkgError.EntryOutOfBounds;
+        return bounds;
+    }
+    if end > buf_len {
+        bounds.valid = 0;
+        bounds.err = FmxPkgError.EntryOutOfBounds;
+        return bounds;
+    }
+
+    bounds.offset = entry.data_offset;
+    bounds.len = entry.data_size;
+    bounds.entry_crc32 = entry.entry_crc32;
+    bounds.valid = 1;
+    bounds.err = FmxPkgError.Ok;
+    return bounds;
+}
+
+// ============================================================================
+// Pure-Fermix Deterministic Self-Test (executed on bare-metal boot)
+// ============================================================================
+
+@no_recursion
+export "C" fn fermix_fmxpkg_self_test() -> i64 {
+    // Construct a deterministic 2-entry FMXPKG v1 binary (184 bytes, 8-byte aligned):
+    //   Header:  32 bytes (0..32)
+    //   TOC:     2 * 64 = 128 bytes (32..160), pre-sorted lexicographically:
+    //     Entry 0: "encodings/cp936.tbl" (19 bytes), offset=160 (aligned), size=8
+    //     Entry 1: "fonts/zh16.bin"      (14 bytes), offset=168 (aligned), size=12 (padded +4 to 184)
+    //   Total:   184 bytes (184 % 8 == 0)
+    var pkg: [u8; 184] = @zeroed();
+
+    // Magic: "FMXPKG1\0"
+    pkg[0] = 0x46; pkg[1] = 0x4D; pkg[2] = 0x58; pkg[3] = 0x50;
+    pkg[4] = 0x4B; pkg[5] = 0x47; pkg[6] = 0x31; pkg[7] = 0x00;
+    // version = 1, flags = 0
+    pkg[8] = 1; pkg[9] = 0;
+    pkg[10] = 0; pkg[11] = 0;
+    // entry_count = 2
+    pkg[12] = 2;
+    // toc_offset = 32
+    pkg[16] = 32;
+    // data_offset = 160
+    pkg[20] = 160;
+    // total_size = 184
+    pkg[24] = 184;
+
+    // Payload 0: encodings/cp936.tbl (8 bytes at 160..168)
+    pkg[160] = 0x81;
+    pkg[161] = 0x40;
+    pkg[162] = 0x4E;
+    pkg[163] = 0x00;
+    pkg[164] = 0x81;
+    pkg[165] = 0x41;
+    pkg[166] = 0x4E;
+    pkg[167] = 0x01;
+
+    // Payload 1: fonts/zh16.bin (12 bytes at 168..180, zero-padded 180..184)
+    pkg[168] = 0x00;
+    pkg[169] = 0x18;
+    pkg[170] = 0x3C;
+    pkg[171] = 0x7E;
+    pkg[172] = 0xFF;
+    pkg[173] = 0x7E;
+    pkg[174] = 0x3C;
+    pkg[175] = 0x18;
+    pkg[176] = 0xA5;
+    pkg[177] = 0x5A;
+    pkg[178] = 0xC3;
+    pkg[179] = 0x3C;
+
+    let crc_e0: u32 = fmxpkg_crc32(pkg, 160, 8);
+    let crc_e1: u32 = fmxpkg_crc32(pkg, 168, 12);
+
+    // TOC Entry 0 at offset 32: "encodings/cp936.tbl"
+    pkg[32] = 160; // data_offset = 160
+    pkg[36] = 8;   // data_size = 8
+    pkg[40] = (crc_e0 & 0xFF) as u8;
+    pkg[41] = ((crc_e0 >> 8) & 0xFF) as u8;
+    pkg[42] = ((crc_e0 >> 16) & 0xFF) as u8;
+    pkg[43] = ((crc_e0 >> 24) & 0xFF) as u8;
+    pkg[46] = 19;  // path_len = 19
+    pkg[48] = 101; // 'e'
+    pkg[49] = 110; // 'n'
+    pkg[50] = 99;  // 'c'
+    pkg[51] = 111; // 'o'
+    pkg[52] = 100; // 'd'
+    pkg[53] = 105; // 'i'
+    pkg[54] = 110; // 'n'
+    pkg[55] = 103; // 'g'
+    pkg[56] = 115; // 's'
+    pkg[57] = 47;  // '/'
+    pkg[58] = 99;  // 'c'
+    pkg[59] = 112; // 'p'
+    pkg[60] = 57;  // '9'
+    pkg[61] = 51;  // '3'
+    pkg[62] = 54;  // '6'
+    pkg[63] = 46;  // '.'
+    pkg[64] = 116; // 't'
+    pkg[65] = 98;  // 'b'
+    pkg[66] = 108; // 'l'
+
+    // TOC Entry 1 at offset 96: "fonts/zh16.bin"
+    pkg[96] = 168; // data_offset = 168
+    pkg[100] = 12; // data_size = 12
+    pkg[104] = (crc_e1 & 0xFF) as u8;
+    pkg[105] = ((crc_e1 >> 8) & 0xFF) as u8;
+    pkg[106] = ((crc_e1 >> 16) & 0xFF) as u8;
+    pkg[107] = ((crc_e1 >> 24) & 0xFF) as u8;
+    pkg[110] = 14; // path_len = 14
+    pkg[112] = 102; // 'f'
+    pkg[113] = 111; // 'o'
+    pkg[114] = 110; // 'n'
+    pkg[115] = 116; // 't'
+    pkg[116] = 115; // 's'
+    pkg[117] = 47;  // '/'
+    pkg[118] = 122; // 'z'
+    pkg[119] = 104; // 'h'
+    pkg[120] = 49;  // '1'
+    pkg[121] = 54;  // '6'
+    pkg[122] = 46;  // '.'
+    pkg[123] = 98;  // 'b'
+    pkg[124] = 105; // 'i'
+    pkg[125] = 110; // 'n'
+
+    // Compute whole-package IEEE CRC-32 over header[0..28] ++ pkg[32..184]
+    var acc0: u32 = crc32_update_range(0xFFFFFFFF, pkg, 0, 28);
+    acc0 = crc32_update_range(acc0, pkg, FMXPKG_HEADER_SIZE, 184 - FMXPKG_HEADER_SIZE);
+    let pkg_crc: u32 = acc0 ^ 0xFFFFFFFF;
+    pkg[28] = (pkg_crc & 0xFF) as u8;
+    pkg[29] = ((pkg_crc >> 8) & 0xFF) as u8;
+    pkg[30] = ((pkg_crc >> 16) & 0xFF) as u8;
+    pkg[31] = ((pkg_crc >> 24) & 0xFF) as u8;
+
+    // 1. Validate header on clean package
+    let hdr: FmxPkgHeader = fmxpkg_validate_header(pkg);
+    match hdr.err {
+        FmxPkgError.Ok => {},
+        _ => { return -1; },
+    }
+    if hdr.version != 1 || hdr.entry_count != 2 || hdr.data_offset != 160 || hdr.total_size != 184 {
+        return -2;
+    }
+
+    // 2. O(log N) lookup "fonts/zh16.bin" and verify 8-byte aligned zero-copy slice bounds
+    var q_font: [u8; 14] = @zeroed();
+    var fi: i64 = 0;
+    loop(max = 14) {
+        if fi >= 14 { break; }
+        q_font[fi] = pkg[112 + fi];
+        fi = fi + 1;
+    }
+    let b_font: FmxPkgSliceBounds = fmxpkg_read_slice_bounds(pkg, q_font);
+    match b_font.err {
+        FmxPkgError.Ok => {},
+        _ => { return -3; },
+    }
+    if b_font.valid != 1 || b_font.offset != 168 || (b_font.offset & 7) != 0 || b_font.len != 12 {
+        return -4;
+    }
+    if pkg[b_font.offset] != 0x00 || pkg[b_font.offset + 4] != 0xFF || pkg[b_font.offset + 11] != 0x3C {
+        return -5;
+    }
+
+    // 3. O(log N) lookup "encodings/cp936.tbl"
+    var q_enc: [u8; 19] = @zeroed();
+    var ei: i64 = 0;
+    loop(max = 19) {
+        if ei >= 19 { break; }
+        q_enc[ei] = pkg[48 + ei];
+        ei = ei + 1;
+    }
+    let b_enc: FmxPkgSliceBounds = fmxpkg_read_slice_bounds(pkg, q_enc);
+    match b_enc.err {
+        FmxPkgError.Ok => {},
+        _ => { return -6; },
+    }
+    if b_enc.valid != 1 || b_enc.offset != 160 || (b_enc.offset & 7) != 0 || b_enc.len != 8 {
+        return -7;
+    }
+    if pkg[b_enc.offset] != 0x81 || pkg[b_enc.offset + 7] != 0x01 {
+        return -8;
+    }
+
+    // 4. Reject missing path ("fonts/zh16.bi")
+    var q_miss: [u8; 13] = @zeroed();
+    var mi: i64 = 0;
+    loop(max = 13) {
+        if mi >= 13 { break; }
+        q_miss[mi] = pkg[112 + mi];
+        mi = mi + 1;
+    }
+    let b_miss: FmxPkgSliceBounds = fmxpkg_read_slice_bounds(pkg, q_miss);
+    match b_miss.err {
+        FmxPkgError.EntryNotFound => {},
+        _ => { return -9; },
+    }
+    if b_miss.valid != 0 {
+        return -10;
+    }
+
+    // 5. Reject traversal path ("../a")
+    var bad_path: [u8; 4] = @zeroed();
+    bad_path[0] = 46; // '.'
+    bad_path[1] = 46; // '.'
+    bad_path[2] = 47; // '/'
+    bad_path[3] = 97; // 'a'
+    let b_trav: FmxPkgSliceBounds = fmxpkg_read_slice_bounds(pkg, bad_path);
+    match b_trav.err {
+        FmxPkgError.InvalidPath => {},
+        _ => { return -11; },
+    }
+
+    // 6. Reject truncated header (< 32 bytes)
+    var tiny: [u8; 16] = @zeroed();
+    let h_trunc_hdr: FmxPkgHeader = fmxpkg_validate_header(tiny);
+    match h_trunc_hdr.err {
+        FmxPkgError.TruncatedHeader => {},
+        _ => { return -12; },
+    }
+
+    // 7. Reject truncated package (header claims total_size = 192 > buf.len 184)
+    pkg[24] = 192;
+    let h_trunc_pkg: FmxPkgHeader = fmxpkg_validate_header(pkg);
+    match h_trunc_pkg.err {
+        FmxPkgError.TruncatedPackage => {},
+        _ => { return -13; },
+    }
+    pkg[24] = 184; // restore
+
+    // 8. Reject corrupted payload byte (whole-package IEEE CRC-32 catches before parsing)
+    pkg[168] = pkg[168] ^ 0x01;
+    let h_bad_crc: FmxPkgHeader = fmxpkg_validate_header(pkg);
+    match h_bad_crc.err {
+        FmxPkgError.ChecksumMismatch => {},
+        _ => { return -14; },
+    }
+    pkg[168] = pkg[168] ^ 0x01; // restore
+
+    // 9. Reject unaligned TOC entry data_offset (164 is not 8-byte aligned) even with valid CRC32
+    pkg[96] = 164;
+    var acc1: u32 = crc32_update_range(0xFFFFFFFF, pkg, 0, 28);
+    acc1 = crc32_update_range(acc1, pkg, FMXPKG_HEADER_SIZE, 184 - FMXPKG_HEADER_SIZE);
+    let crc1: u32 = acc1 ^ 0xFFFFFFFF;
+    pkg[28] = (crc1 & 0xFF) as u8;
+    pkg[29] = ((crc1 >> 8) & 0xFF) as u8;
+    pkg[30] = ((crc1 >> 16) & 0xFF) as u8;
+    pkg[31] = ((crc1 >> 24) & 0xFF) as u8;
+    let h_unaligned: FmxPkgHeader = fmxpkg_validate_header(pkg);
+    match h_unaligned.err {
+        FmxPkgError.UnalignedOffset => {},
+        _ => { return -15; },
+    }
+    pkg[96] = 168;
+    pkg[28] = (pkg_crc & 0xFF) as u8;
+    pkg[29] = ((pkg_crc >> 8) & 0xFF) as u8;
+    pkg[30] = ((pkg_crc >> 16) & 0xFF) as u8;
+    pkg[31] = ((pkg_crc >> 24) & 0xFF) as u8;
+
+    // 10. Reject unsupported version
+    pkg[8] = 2;
+    let h_bad_ver: FmxPkgHeader = fmxpkg_validate_header(pkg);
+    match h_bad_ver.err {
+        FmxPkgError.UnsupportedVersion => {},
+        _ => { return -16; },
+    }
+    pkg[8] = 1;
+
+    // 11. Reject corrupted 8-byte magic ("FMXPKG1\0")
+    pkg[6] = 0x32; // '2' instead of '1'
+    let h_bad_magic: FmxPkgHeader = fmxpkg_validate_header(pkg);
+    match h_bad_magic.err {
+        FmxPkgError.BadMagic => {},
+        _ => { return -17; },
+    }
+
+    return 0;
+}

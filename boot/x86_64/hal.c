@@ -24,6 +24,7 @@
 #include "shell.h"
 #include "smp.h"
 #include "vfs.h"
+#include "fmxpkg.h"
 #include "virtio.h"
 #include "virtio_net.h"
 #include "vmm.h"
@@ -3074,6 +3075,16 @@ void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
 
     /* M4 · K13: Pure-Fermix VirtIO-net + Ethernet/ARP/IPv4/UDP + fermix-wheels DNS */
     init_and_verify_k13_virtio_net();
+
+    /* Issue #27 · P1: Pure-Fermix arch-independent FMXPKG v1 zero-copy parser self-test */
+    int64_t fmxpkg_rc = fermix_fmxpkg_self_test();
+    if (fmxpkg_rc != 0) {
+        fermix_os_serial_write("[fermix-os] P1 FMXPKG self_test FAILED rc=");
+        serial_write_i64(fmxpkg_rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("P1 FMXPKG zero-copy parser self-test failed");
+    }
+    fermix_os_serial_write("[fermix-os] P1 FMXPKG ok | self_test=1 PASS\n");
 
     /* M0 baseline pure-Fermix entry point verification */
     int64_t total_frames = fermix_os_total_frames();

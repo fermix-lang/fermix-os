@@ -49,6 +49,7 @@
 | [`kernel/src/hybrid_sched.fmx`](kernel/src/hybrid_sched.fmx) | UEFI Live | 纯 Fermix 4P + 4LPE 大小核集群调度器（`CORE_TYPE_P`/`CORE_TYPE_LPE`/`CORE_TYPE_SYM`、P 核 UI/HID 与 LPE 核后台分队列防跨岛抖动、QEMU 对称多核平滑回退与确定性压测） |
 | [`kernel/src/hid.fmx`](kernel/src/hid.fmx) | UEFI Live | 纯 Fermix USB HID Boot-Protocol 鼠标（3/4/5 字节）与键盘（8 字节）解码器、光标边界钳制与可点击 UI 按钮命中检测 |
 | [`kernel/src/fb.fmx`](kernel/src/fb.fmx) | UEFI Live | 纯 Fermix UEFI GOP 脏矩形合成与 Mini-Xfce（`#20`）接口底座（`FbDirtyRect` / `FbSurfaceDesc`）、30px 极简顶部状态栏 + 全屏纯黑高对比度 UTF-8 交互终端排版（配合 PAT/WC RAM 双缓冲、`rep movsq` 局部提交与 16×16 常用汉字点阵子集） |
+| [`kernel/src/wm_comp.fmx`](kernel/src/wm_comp.fmx) | Mini-Xfce D1 | 纯 Fermix 多 Surface 脏矩形窗口合成器（最多 8 个重叠窗口 `WM_MAX_WINDOWS = 8`、Z-order 点击置顶、标题栏拖拽与边界钳制、最小化/关闭热区命中测试、矩形裁剪交集与 2px 对齐脏矩形队列提交） |
 
 ## 快速开始（Linux / WSL，需 GCC 与 QEMU）
 

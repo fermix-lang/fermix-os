@@ -42,6 +42,7 @@ class FermixOsHarnessTests(unittest.TestCase):
         self.assertIn("hybrid_sched", qemu_build.KERNEL_MODULES)
         self.assertIn("hid", qemu_build.KERNEL_MODULES)
         self.assertIn("fb", qemu_build.KERNEL_MODULES)
+        self.assertIn("wm_comp", qemu_build.KERNEL_MODULES)
         self.assertTrue((ROOT / "boot" / "x86_64" / "ap_trampoline.S").is_file())
         self.assertFalse((ROOT / "boot" / "freestanding_shim").exists())
         for mod in qemu_build.KERNEL_MODULES:
@@ -192,8 +193,11 @@ class FermixOsHarnessTests(unittest.TestCase):
             "scripts/build_uefi_iso.py",
         ):
             self.assertTrue((ROOT / rel).is_file(), f"Missing UEFI file: {rel}")
-        for mod in ("hybrid_sched", "hid", "fb", "cap", "vfs", "shell"):
+        for mod in ("hybrid_sched", "hid", "fb", "wm_comp", "cap", "vfs", "shell"):
             self.assertIn(mod, uefi_build.UEFI_KERNEL_MODULES)
+        self.assertTrue(
+            any("WM_COMP ok" in m for m in uefi_build.EXPECTED_UEFI_SERIAL_MARKERS)
+        )
 
         # Verify font_zh16.h is sorted and covers 100% of CJK strings in efi_boot.c
         font_text = (ROOT / "boot" / "uefi_x86_64" / "font_zh16.h").read_text(encoding="utf-8")

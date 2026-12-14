@@ -6,6 +6,7 @@
  * `raw(Asm)`, MMIO `volatile`, `--freestanding`, and pluggable `fermix_trap`.
  */
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -20,6 +21,7 @@
 #include "domain_drv.h"
 #include "elf64.h"
 #include "shell.h"
+#include "smp.h"
 #include "vfs.h"
 #include "virtio.h"
 #include "vmm.h"
@@ -39,6 +41,10 @@ extern char ist1_stack_top[];
 extern uint64_t isr_stub_table[32];
 extern void isr_stub_default(void);
 extern void irq0_stub(void);
+extern void apic_timer_stub(void);
+extern void apic_spurious_stub(void);
+extern const uint8_t ap_trampoline_start[];
+extern const uint8_t ap_trampoline_end[];
 extern void fmx_context_switch(uint64_t *old_rsp, uint64_t new_rsp);
 extern void fmx_kthread_entry(void);
 extern void hal_load_gdt_and_tss(const void *gdtr, uint16_t tss_selector);
@@ -199,6 +205,58 @@ static volatile uint64_t g_exc_observed_vec = 0;
 static volatile uint64_t g_exc_observed_err = 0;
 static volatile uint64_t g_exc_observed_cr2 = 0;
 
+/* K12: ACPI / APIC / INIT-SIPI-SIPI / True SMP (-smp 2) state & acquire/release sync. */
+enum {
+    K12_LAPIC_VA = 0x00450000U,
+    K12_IOAPIC_VA = 0x00451000U,
+    K12_TRAMP_PHYS = 0x00008000U,
+    K12_MAILBOX_CR3 = 0x00008F00U,
+    K12_MAILBOX_STACK = 0x00008F08U,
+    K12_MAILBOX_ENTRY = 0x00008F10U,
+    K12_APIC_TIMER_VEC = 0x30U,
+    K12_APIC_SPURIOUS_VEC = 0xFFU,
+    K12_TASKS_PER_CPU = 4U,
+};
+
+static _Atomic uint32_t g_serial_lock = 0U;
+static _Atomic uint32_t g_smp_lock = 0U;
+static SmpState g_smp __attribute__((aligned(64)));
+static CapTable g_smp_caps __attribute__((aligned(64)));
+static uint64_t g_ap_gdt[7] __attribute__((aligned(16)));
+static Tss64 g_ap_tss __attribute__((aligned(16)));
+static uint8_t g_ap_stack[16384] __attribute__((aligned(16)));
+static uint8_t g_ap_ist1_stack[8192] __attribute__((aligned(16)));
+
+static _Atomic uint32_t g_ap_online = 0U;
+static _Atomic uint32_t g_ap_done = 0U;
+static _Atomic uint32_t g_bsp_lapic_id = 0U;
+static _Atomic uint32_t g_ap_observed_lapic_id = 0xFFFFFFFFU;
+static _Atomic uint64_t g_bsp_apic_ticks = 0ULL;
+static _Atomic uint64_t g_ap_apic_ticks = 0ULL;
+
+static _Atomic uint32_t g_xcore_work_seq = 0U;
+static _Atomic uint32_t g_xcore_done_seq = 0U;
+static uint64_t g_xcore_task_id[K12_TASKS_PER_CPU];
+static uint64_t g_xcore_task_payload[K12_TASKS_PER_CPU];
+
+static _Atomic uint32_t g_cap_stage = 0U;
+static int64_t g_cap_test_slot = -1;
+static uint32_t g_cap_test_gen = 0U;
+static _Atomic int64_t g_cap_ap_pre_rc = -99;
+static _Atomic int64_t g_cap_ap_post_rc = -99;
+
+static inline void spin_lock(_Atomic uint32_t *lock) {
+    while (atomic_exchange_explicit(lock, 1U, memory_order_acquire) != 0U) {
+        while (atomic_load_explicit(lock, memory_order_relaxed) != 0U) {
+            __asm__ volatile("pause");
+        }
+    }
+}
+
+static inline void spin_unlock(_Atomic uint32_t *lock) {
+    atomic_store_explicit(lock, 0U, memory_order_release);
+}
+
 static inline void outb(uint16_t port, uint8_t val) {
     __asm__ volatile("outb %0, %1" : : "a"(val), "Nd"(port));
 }
@@ -298,6 +356,7 @@ void fermix_os_serial_write(const char *s) {
     if (s == nullptr) {
         return;
     }
+    spin_lock(&g_serial_lock);
     while (*s != '\0') {
         if (*s == '\n') {
             serial_putc('\r');
@@ -305,6 +364,7 @@ void fermix_os_serial_write(const char *s) {
         serial_putc(*s);
         s++;
     }
+    spin_unlock(&g_serial_lock);
 }
 
 static void serial_write_hex64(uint64_t val) {
@@ -525,6 +585,10 @@ static void idt_init(void) {
     }
     /* Vector 32: 8259 PIC Master IRQ0 (PIT timer). */
     idt_set_gate(32U, (uint64_t)(uintptr_t)irq0_stub, 0U);
+    /* Vector 48 (0x30): Local APIC Periodic Timer IRQ. */
+    idt_set_gate((uint8_t)K12_APIC_TIMER_VEC, (uint64_t)(uintptr_t)apic_timer_stub, 0U);
+    /* Vector 255 (0xFF): Local APIC Spurious Interrupt. */
+    idt_set_gate((uint8_t)K12_APIC_SPURIOUS_VEC, (uint64_t)(uintptr_t)apic_spurious_stub, 0U);
 
     DescriptorTablePtr idtr = {
         .limit = (uint16_t)(sizeof(g_idt) - 1U),
@@ -2189,6 +2253,559 @@ static void init_and_verify_k11_vfs_and_shell(void) {
     );
 }
 
+
+/* ============================================================================
+ * M4 · K12: ACPI RSDP/RSDT/MADT, 8259 PIC Disable, Local APIC / IOAPIC /
+ * APIC Timer, INIT-SIPI-SIPI Real-Mode Trampoline, and True SMP (-smp 2).
+ * ============================================================================ */
+
+typedef struct __attribute__((packed)) {
+    char signature[8];
+    uint8_t checksum;
+    char oem_id[6];
+    uint8_t revision;
+    uint32_t rsdt_address;
+    uint32_t length;
+    uint64_t xsdt_address;
+    uint8_t ext_checksum;
+    uint8_t reserved[3];
+} AcpiRsdp;
+
+typedef struct __attribute__((packed)) {
+    char signature[4];
+    uint32_t length;
+    uint8_t revision;
+    uint8_t checksum;
+    char oem_id[6];
+    char oem_table_id[8];
+    uint32_t oem_revision;
+    uint32_t creator_id;
+    uint32_t creator_revision;
+} AcpiSdtHeader;
+
+typedef struct {
+    uint64_t lapic_phys;
+    uint64_t ioapic_phys;
+    uint8_t ioapic_id;
+    uint32_t cpu_count;
+    uint8_t cpu_lapic_ids[8];
+} AcpiMadtInfo;
+
+static bool acpi_checksum_ok(const uint8_t *ptr, size_t len) {
+    uint8_t sum = 0U;
+    for (size_t i = 0; i < len; i++) {
+        sum = (uint8_t)(sum + ptr[i]);
+    }
+    return sum == 0U;
+}
+
+static bool acpi_sig_eq(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static const AcpiRsdp *acpi_scan_rsdp_range(uint32_t start, uint32_t end) {
+    for (uint32_t addr = start; addr + 20U <= end; addr += 16U) {
+        const AcpiRsdp *cand = (const AcpiRsdp *)(uintptr_t)addr;
+        if (!acpi_sig_eq(cand->signature, "RSD PTR ", 8U)) {
+            continue;
+        }
+        if (!acpi_checksum_ok((const uint8_t *)cand, 20U)) {
+            continue;
+        }
+        if (cand->revision >= 2U) {
+            if (cand->length < 36U || !acpi_checksum_ok((const uint8_t *)cand, cand->length)) {
+                continue;
+            }
+        }
+        return cand;
+    }
+    return nullptr;
+}
+
+static const AcpiRsdp *acpi_find_rsdp(void) {
+    volatile uintptr_t bda_ebda_addr = 0x040EU;
+    uint16_t ebda_seg = *(const volatile uint16_t *)bda_ebda_addr;
+    uint32_t ebda_phys = ((uint32_t)ebda_seg) << 4;
+    if (ebda_phys >= 0x80000U && ebda_phys < 0xA0000U) {
+        const AcpiRsdp *r = acpi_scan_rsdp_range(ebda_phys, ebda_phys + 1024U);
+        if (r != nullptr) {
+            return r;
+        }
+    }
+    return acpi_scan_rsdp_range(0x000E0000U, 0x00100000U);
+}
+
+static bool acpi_parse_madt(AcpiMadtInfo *out) {
+    memset(out, 0, sizeof(*out));
+    const AcpiRsdp *rsdp = acpi_find_rsdp();
+    if (rsdp == nullptr || rsdp->rsdt_address == 0U || rsdp->rsdt_address >= 0x3FF00000U) {
+        return false;
+    }
+    const AcpiSdtHeader *rsdt = (const AcpiSdtHeader *)(uintptr_t)rsdp->rsdt_address;
+    if (!acpi_sig_eq(rsdt->signature, "RSDT", 4U) || rsdt->length < sizeof(AcpiSdtHeader) ||
+        !acpi_checksum_ok((const uint8_t *)rsdt, rsdt->length)) {
+        return false;
+    }
+
+    uint32_t entry_count = (rsdt->length - (uint32_t)sizeof(AcpiSdtHeader)) / 4U;
+    const uint32_t *entries = (const uint32_t *)((const uint8_t *)rsdt + sizeof(AcpiSdtHeader));
+    const AcpiSdtHeader *madt = nullptr;
+    for (uint32_t i = 0; i < entry_count; i++) {
+        uint32_t tbl_phys = entries[i];
+        if (tbl_phys == 0U || tbl_phys >= 0x3FF00000U) {
+            continue;
+        }
+        const AcpiSdtHeader *hdr = (const AcpiSdtHeader *)(uintptr_t)tbl_phys;
+        if (acpi_sig_eq(hdr->signature, "APIC", 4U) && hdr->length >= sizeof(AcpiSdtHeader) + 8U &&
+            acpi_checksum_ok((const uint8_t *)hdr, hdr->length)) {
+            madt = hdr;
+            break;
+        }
+    }
+    if (madt == nullptr) {
+        return false;
+    }
+
+    const uint8_t *base = (const uint8_t *)madt;
+    uint32_t lapic_addr32 = 0U;
+    memcpy(&lapic_addr32, base + sizeof(AcpiSdtHeader), sizeof(lapic_addr32));
+    out->lapic_phys = (uint64_t)lapic_addr32;
+
+    uint32_t off = (uint32_t)sizeof(AcpiSdtHeader) + 8U;
+    while (off + 2U <= madt->length) {
+        uint8_t rec_type = base[off];
+        uint8_t rec_len = base[off + 1U];
+        if (rec_len < 2U || off + rec_len > madt->length) {
+            break;
+        }
+        if (rec_type == 0U && rec_len >= 8U) {
+            uint8_t apic_id = base[off + 3U];
+            uint32_t cpu_flags = 0U;
+            memcpy(&cpu_flags, base + off + 4U, sizeof(cpu_flags));
+            if ((cpu_flags & 3U) != 0U && out->cpu_count < 8U) {
+                out->cpu_lapic_ids[out->cpu_count++] = apic_id;
+            }
+        } else if (rec_type == 1U && rec_len >= 12U && out->ioapic_phys == 0ULL) {
+            out->ioapic_id = base[off + 2U];
+            uint32_t io_addr32 = 0U;
+            memcpy(&io_addr32, base + off + 4U, sizeof(io_addr32));
+            out->ioapic_phys = (uint64_t)io_addr32;
+        } else if (rec_type == 5U && rec_len >= 12U) {
+            uint64_t lapic_override = 0ULL;
+            memcpy(&lapic_override, base + off + 4U, sizeof(lapic_override));
+            out->lapic_phys = lapic_override;
+        }
+        off += rec_len;
+    }
+
+    return out->lapic_phys != 0ULL && out->ioapic_phys != 0ULL && out->cpu_count >= 2U;
+}
+
+static inline uint32_t lapic_read(uint32_t reg) {
+    return *(const volatile uint32_t *)(uintptr_t)((uint64_t)K12_LAPIC_VA + (uint64_t)reg);
+}
+
+static inline void lapic_write(uint32_t reg, uint32_t val) {
+    *(volatile uint32_t *)(uintptr_t)((uint64_t)K12_LAPIC_VA + (uint64_t)reg) = val;
+    (void)lapic_read(0x020U);
+}
+
+static inline uint32_t ioapic_read(uint32_t reg) {
+    *(volatile uint32_t *)(uintptr_t)((uint64_t)K12_IOAPIC_VA + 0x00ULL) = reg;
+    return *(const volatile uint32_t *)(uintptr_t)((uint64_t)K12_IOAPIC_VA + 0x10ULL);
+}
+
+static inline void ioapic_write(uint32_t reg, uint32_t val) {
+    *(volatile uint32_t *)(uintptr_t)((uint64_t)K12_IOAPIC_VA + 0x00ULL) = reg;
+    *(volatile uint32_t *)(uintptr_t)((uint64_t)K12_IOAPIC_VA + 0x10ULL) = val;
+}
+
+static void lapic_enable_local(void) {
+    uint64_t apic_base = rdmsr(0x1BU);
+    apic_base |= (1ULL << 11); /* IA32_APIC_BASE.Enable */
+    wrmsr(0x1BU, apic_base);
+    lapic_write(0x080U, 0U); /* TPR = 0: accept all priorities */
+    lapic_write(0x0F0U, 0x100U | (uint32_t)K12_APIC_SPURIOUS_VEC); /* SVR: software enable + 0xFF */
+}
+
+static void lapic_timer_start(uint32_t init_count) {
+    lapic_write(0x3E0U, 0x3U); /* Divide by 16 */
+    lapic_write(0x320U, 0x20000U | (uint32_t)K12_APIC_TIMER_VEC); /* Periodic mode + vector 0x30 */
+    lapic_write(0x380U, init_count);
+}
+
+static void lapic_timer_stop(void) {
+    lapic_write(0x320U, 0x10000U | (uint32_t)K12_APIC_TIMER_VEC); /* Masked */
+    lapic_write(0x380U, 0U);
+}
+
+void x86_64_apic_timer_handler(void) {
+    uint32_t my_id = lapic_read(0x020U) >> 24;
+    if (my_id == atomic_load_explicit(&g_bsp_lapic_id, memory_order_relaxed)) {
+        atomic_fetch_add_explicit(&g_bsp_apic_ticks, 1ULL, memory_order_release);
+    } else {
+        atomic_fetch_add_explicit(&g_ap_apic_ticks, 1ULL, memory_order_release);
+    }
+    lapic_write(0x0B0U, 0U); /* Local APIC EOI */
+}
+
+static void lapic_wait_icr_idle(void) {
+    for (uint32_t i = 0; i < 1000000U; i++) {
+        if ((lapic_read(0x300U) & (1U << 12)) == 0U) {
+            return;
+        }
+        __asm__ volatile("pause");
+    }
+}
+
+static void lapic_send_init_ipi(uint8_t target_apic_id) {
+    lapic_wait_icr_idle();
+    lapic_write(0x310U, ((uint32_t)target_apic_id) << 24);
+    lapic_write(0x300U, 0x00004500U); /* INIT, level assert, edge trigger */
+    lapic_wait_icr_idle();
+}
+
+static void lapic_send_sipi(uint8_t target_apic_id, uint8_t vector_page) {
+    lapic_wait_icr_idle();
+    lapic_write(0x310U, ((uint32_t)target_apic_id) << 24);
+    lapic_write(0x300U, 0x00004600U | (uint32_t)vector_page); /* Startup IPI */
+    lapic_wait_icr_idle();
+}
+
+static void ap_gdt_tss_and_idt_init(void) {
+    memset(&g_ap_tss, 0, sizeof(g_ap_tss));
+    g_ap_tss.rsp[0] = (uint64_t)(uintptr_t)(g_ap_stack + sizeof(g_ap_stack));
+    g_ap_tss.ist[0] = (uint64_t)(uintptr_t)(g_ap_ist1_stack + sizeof(g_ap_ist1_stack));
+    g_ap_tss.iomap_base = (uint16_t)sizeof(g_ap_tss);
+
+    uint64_t tss_base = (uint64_t)(uintptr_t)&g_ap_tss;
+    uint64_t tss_limit = (uint64_t)(sizeof(g_ap_tss) - 1U);
+
+    g_ap_gdt[0] = 0x0000000000000000ULL;
+    g_ap_gdt[1] = 0x00AF9A000000FFFFULL;
+    g_ap_gdt[2] = 0x00AF92000000FFFFULL;
+    g_ap_gdt[3] = 0x00AFF2000000FFFFULL;
+    g_ap_gdt[4] = 0x00AFFA000000FFFFULL;
+    g_ap_gdt[5] = (tss_limit & 0xFFFFULL)
+                | ((tss_base & 0xFFFFFFULL) << 16)
+                | (0x89ULL << 40)
+                | (((tss_limit >> 16) & 0xFULL) << 48)
+                | (((tss_base >> 24) & 0xFFULL) << 56);
+    g_ap_gdt[6] = (tss_base >> 32) & 0xFFFFFFFFULL;
+
+    DescriptorTablePtr gdtr = {
+        .limit = (uint16_t)(sizeof(g_ap_gdt) - 1U),
+        .base = (uint64_t)(uintptr_t)g_ap_gdt,
+    };
+    hal_load_gdt_and_tss(&gdtr, 0x28U);
+
+    DescriptorTablePtr idtr = {
+        .limit = (uint16_t)(sizeof(g_idt) - 1U),
+        .base = (uint64_t)(uintptr_t)g_idt,
+    };
+    __asm__ volatile("lidt (%0)" : : "r"(&idtr) : "memory");
+}
+
+void ap_entry(void) {
+    ap_gdt_tss_and_idt_init();
+    lapic_enable_local();
+
+    uint32_t my_lapic = lapic_read(0x020U) >> 24;
+    atomic_store_explicit(&g_ap_observed_lapic_id, my_lapic, memory_order_release);
+
+    /* Start AP's own Local APIC periodic timer and enable interrupts. */
+    lapic_timer_start(0x00080000U);
+    __asm__ volatile("sti" : : : "memory");
+
+    /* Signal BSP that AP (CPU 1) is fully online in 64-bit Long Mode. */
+    atomic_store_explicit(&g_ap_online, 1U, memory_order_release);
+
+    /* Phase A: Execute cross-core scheduled tasks dispatched by BSP. */
+    for (uint32_t i = 0; i < (uint32_t)K12_TASKS_PER_CPU; i++) {
+        while (atomic_load_explicit(&g_xcore_work_seq, memory_order_acquire) <= i) {
+            __asm__ volatile("pause");
+        }
+        uint64_t tid = g_xcore_task_id[i];
+        uint64_t payload = g_xcore_task_payload[i];
+        uint64_t computed = payload ^ (((uint64_t)my_lapic + 1ULL) << 16);
+
+        spin_lock(&g_smp_lock);
+        (void)fermix_smp_complete_task(&g_smp, 1, tid, computed);
+        spin_unlock(&g_smp_lock);
+
+        atomic_store_explicit(&g_xcore_done_seq, i + 1U, memory_order_release);
+    }
+
+    /* Phase B: Cross-core O(1) CapTable generational revocation verification. */
+    while (atomic_load_explicit(&g_cap_stage, memory_order_acquire) != 1U) {
+        __asm__ volatile("pause");
+    }
+    int64_t pre_rc = fermix_cap_check(&g_smp_caps, g_cap_test_slot, g_cap_test_gen, 2U, 3U);
+    atomic_store_explicit(&g_cap_ap_pre_rc, pre_rc, memory_order_release);
+    atomic_store_explicit(&g_cap_stage, 2U, memory_order_release);
+
+    while (atomic_load_explicit(&g_cap_stage, memory_order_acquire) != 3U) {
+        __asm__ volatile("pause");
+    }
+    int64_t post_rc = fermix_cap_check(&g_smp_caps, g_cap_test_slot, g_cap_test_gen, 2U, 3U);
+    atomic_store_explicit(&g_cap_ap_post_rc, post_rc, memory_order_release);
+    atomic_store_explicit(&g_cap_stage, 4U, memory_order_release);
+
+    /* Phase C: Ensure AP received real Local APIC Timer ticks before parking cleanly. */
+    while (atomic_load_explicit(&g_ap_apic_ticks, memory_order_acquire) < 2ULL) {
+        __asm__ volatile("hlt");
+    }
+
+    lapic_timer_stop();
+    __asm__ volatile("cli" : : : "memory");
+    atomic_store_explicit(&g_ap_done, 1U, memory_order_release);
+
+    for (;;) {
+        __asm__ volatile("cli; hlt");
+    }
+}
+
+static void init_and_verify_k12_smp(void) {
+    /* 1. Pure-Fermix K12 SmpState unit self-test. */
+    int64_t unit_rc = fermix_smp_self_test();
+    if (unit_rc != 0) {
+        fermix_os_serial_write("[fermix-os] K12 SMP unit self-test failed rc=");
+        serial_write_i64(unit_rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("K12 SMP unit self-test failed");
+    }
+
+    /* 2. Parse ACPI RSDP -> RSDT -> MADT (APIC). */
+    AcpiMadtInfo madt;
+    if (!acpi_parse_madt(&madt)) {
+        fermix_os_panic("K12 ACPI RSDP/RSDT/MADT parse failed");
+    }
+
+    /* 3. Permanently disable legacy 8259 PIC (after K5/K6 PIT tests completed). */
+    pic_mask_all();
+    bool pic_masked = (inb(0x21) == 0xFFU) && (inb(0xA1) == 0xFFU);
+    if (!pic_masked) {
+        fermix_os_panic("K12 8259 PIC mask verification failed");
+    }
+
+    /* 4. Map LAPIC and IOAPIC MMIO pages in K3 VMM with PERM_MMIO_UC_NX (RW+PWT+PCD+NX). */
+    if (fermix_vmm_map_4k(&g_vmm, (int64_t)K12_LAPIC_VA, (int64_t)madt.lapic_phys, 9) != 0 ||
+        fermix_vmm_map_4k(&g_vmm, (int64_t)K12_IOAPIC_VA, (int64_t)madt.ioapic_phys, 9) != 0) {
+        fermix_os_panic("K12 VMM LAPIC/IOAPIC UC+NX map failed");
+    }
+    invlpg_addr((uint64_t)K12_LAPIC_VA);
+    invlpg_addr((uint64_t)K12_IOAPIC_VA);
+
+    uint64_t lapic_pte = fermix_vmm_get_pte(&g_vmm, (int64_t)K12_LAPIC_VA);
+    uint64_t ioapic_pte = fermix_vmm_get_pte(&g_vmm, (int64_t)K12_IOAPIC_VA);
+    const uint64_t uc_nx_bits = (1ULL << 0) | (1ULL << 1) | (1ULL << 3) | (1ULL << 4) | (1ULL << 63);
+    if ((lapic_pte & uc_nx_bits) != uc_nx_bits || (ioapic_pte & uc_nx_bits) != uc_nx_bits) {
+        fermix_os_panic("K12 VMM LAPIC/IOAPIC UC+NX PTE flags mismatch");
+    }
+
+    /* 5. Initialize IOAPIC (verify version/max-redir and mask all redirection entries). */
+    uint32_t ioapic_ver_reg = ioapic_read(0x01U);
+    int64_t ioapic_ver = (int64_t)(ioapic_ver_reg & 0xFFU);
+    int64_t ioapic_max_redir = (int64_t)(((ioapic_ver_reg >> 16) & 0xFFU) + 1U);
+    if (ioapic_ver == 0 || ioapic_max_redir <= 0 || ioapic_max_redir > 240) {
+        fermix_os_panic("K12 IOAPIC version/max_redir invalid");
+    }
+    for (int64_t r = 0; r < ioapic_max_redir; r++) {
+        uint32_t lo_reg = 0x10U + (uint32_t)r * 2U;
+        ioapic_write(lo_reg, 0x00010000U); /* Mask entry */
+        ioapic_write(lo_reg + 1U, 0U);
+    }
+
+    /* 6. Enable BSP Local APIC and identify BSP + AP LAPIC IDs from MADT. */
+    lapic_enable_local();
+    uint32_t bsp_id = lapic_read(0x020U) >> 24;
+    atomic_store_explicit(&g_bsp_lapic_id, bsp_id, memory_order_release);
+
+    int32_t ap_target_id = -1;
+    for (uint32_t i = 0; i < madt.cpu_count; i++) {
+        if ((uint32_t)madt.cpu_lapic_ids[i] != bsp_id) {
+            ap_target_id = (int32_t)madt.cpu_lapic_ids[i];
+            break;
+        }
+    }
+    if (ap_target_id < 0) {
+        fermix_os_panic("K12 MADT did not report an AP CPU (is QEMU running with -smp 2?)");
+    }
+
+    if (fermix_smp_init(&g_smp, (int64_t)bsp_id) != 0 ||
+        fermix_smp_record_acpi(&g_smp, 1, 1, ioapic_ver, ioapic_max_redir, (int64_t)madt.cpu_count) != 0) {
+        fermix_os_panic("K12 SmpState init/ACPI record failed");
+    }
+
+    /* 7. Start BSP Local APIC Timer and verify real APIC timer ticks fire. */
+    atomic_store_explicit(&g_bsp_apic_ticks, 0ULL, memory_order_release);
+    atomic_store_explicit(&g_ap_apic_ticks, 0ULL, memory_order_release);
+    lapic_timer_start(0x00080000U);
+    __asm__ volatile("sti" : : : "memory");
+    while (atomic_load_explicit(&g_bsp_apic_ticks, memory_order_acquire) < 2ULL) {
+        __asm__ volatile("hlt");
+    }
+
+    /* 8. Stage 16->32->64-bit AP trampoline at physical 0x8000, flip to PERM_RX (strict W^X). */
+    size_t tramp_len = (size_t)(ap_trampoline_end - ap_trampoline_start);
+    if (tramp_len == 0U || tramp_len > 0x0E00U) {
+        fermix_os_panic("K12 AP trampoline size out of bounds");
+    }
+    memset((void *)(uintptr_t)K12_TRAMP_PHYS, 0, 4096U);
+    memcpy((void *)(uintptr_t)K12_TRAMP_PHYS, ap_trampoline_start, tramp_len);
+
+    *(uint64_t *)(uintptr_t)K12_MAILBOX_CR3 = (uint64_t)fermix_vmm_cr3(&g_vmm);
+    *(uint64_t *)(uintptr_t)K12_MAILBOX_STACK = (uint64_t)(uintptr_t)(g_ap_stack + sizeof(g_ap_stack));
+    *(uint64_t *)(uintptr_t)K12_MAILBOX_ENTRY = (uint64_t)(uintptr_t)ap_entry;
+
+    if (fermix_vmm_map_4k(&g_vmm, (int64_t)K12_TRAMP_PHYS, (int64_t)K12_TRAMP_PHYS, 1) != 0) {
+        fermix_os_panic("K12 VMM trampoline RX remap failed");
+    }
+    invlpg_addr((uint64_t)K12_TRAMP_PHYS);
+
+    /* 9. Reset cross-core sync state and bring AP online via INIT-SIPI-SIPI. */
+    atomic_store_explicit(&g_ap_online, 0U, memory_order_release);
+    atomic_store_explicit(&g_ap_done, 0U, memory_order_release);
+    atomic_store_explicit(&g_xcore_work_seq, 0U, memory_order_release);
+    atomic_store_explicit(&g_xcore_done_seq, 0U, memory_order_release);
+    atomic_store_explicit(&g_cap_stage, 0U, memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
+
+    lapic_send_init_ipi((uint8_t)ap_target_id);
+    uint64_t t0 = atomic_load_explicit(&g_bsp_apic_ticks, memory_order_acquire);
+    while (atomic_load_explicit(&g_bsp_apic_ticks, memory_order_acquire) < t0 + 2ULL) {
+        __asm__ volatile("hlt");
+    }
+
+    lapic_send_sipi((uint8_t)ap_target_id, (uint8_t)(K12_TRAMP_PHYS >> 12));
+    for (uint32_t wait = 0; wait < 2000000U; wait++) {
+        if (atomic_load_explicit(&g_ap_online, memory_order_acquire) != 0U) {
+            break;
+        }
+        __asm__ volatile("pause");
+    }
+    if (atomic_load_explicit(&g_ap_online, memory_order_acquire) == 0U) {
+        lapic_send_sipi((uint8_t)ap_target_id, (uint8_t)(K12_TRAMP_PHYS >> 12));
+        for (uint32_t wait = 0; wait < 10000000U; wait++) {
+            if (atomic_load_explicit(&g_ap_online, memory_order_acquire) != 0U) {
+                break;
+            }
+            __asm__ volatile("pause");
+        }
+    }
+    if (atomic_load_explicit(&g_ap_online, memory_order_acquire) == 0U) {
+        fermix_os_panic("K12 AP failed to come online after INIT-SIPI-SIPI");
+    }
+
+    uint32_t ap_id = atomic_load_explicit(&g_ap_observed_lapic_id, memory_order_acquire);
+    if (ap_id != (uint32_t)ap_target_id) {
+        fermix_os_panic("K12 AP observed LAPIC ID mismatch");
+    }
+    spin_lock(&g_smp_lock);
+    int64_t online = fermix_smp_register_cpu(&g_smp, 1, (int64_t)ap_id);
+    spin_unlock(&g_smp_lock);
+    if (online != 2) {
+        fermix_os_panic("K12 SmpState register AP failed");
+    }
+
+    /* 10. Cross-core scheduled task dispatch (4 on AP + 4 on BSP = 8 tasks). */
+    for (uint32_t i = 0; i < (uint32_t)K12_TASKS_PER_CPU; i++) {
+        uint64_t ap_tid = 100ULL + (uint64_t)i;
+        uint64_t bsp_tid = 200ULL + (uint64_t)i;
+        uint64_t payload = 0x4B313200ULL + (uint64_t)i;
+        g_xcore_task_id[i] = ap_tid;
+        g_xcore_task_payload[i] = payload;
+
+        spin_lock(&g_smp_lock);
+        (void)fermix_smp_dispatch_task(&g_smp, 1, ap_tid);
+        (void)fermix_smp_dispatch_task(&g_smp, 0, bsp_tid);
+        spin_unlock(&g_smp_lock);
+
+        atomic_store_explicit(&g_xcore_work_seq, i + 1U, memory_order_release);
+
+        /* Execute BSP's own task concurrently while AP processes its task. */
+        spin_lock(&g_smp_lock);
+        (void)fermix_smp_complete_task(&g_smp, 0, bsp_tid, payload ^ 0x10000ULL);
+        spin_unlock(&g_smp_lock);
+
+        while (atomic_load_explicit(&g_xcore_done_seq, memory_order_acquire) < i + 1U) {
+            __asm__ volatile("pause");
+        }
+    }
+
+    /* 11. Cross-core O(1) CapTable generational revocation handoff (BSP grants -> AP checks -> BSP revokes -> AP observes REVOKED). */
+    fermix_cap_table_init(&g_smp_caps, 12, 1);
+    g_cap_test_slot = fermix_cap_mint(&g_smp_caps, 2U, 0x534D5001ULL, 3U);
+    if (g_cap_test_slot < 0) {
+        fermix_os_panic("K12 CapTable mint failed");
+    }
+    g_cap_test_gen = fermix_cap_slot_gen(&g_smp_caps, g_cap_test_slot);
+    if (fermix_smp_record_cap_grant(&g_smp, g_cap_test_slot, g_cap_test_gen) != 0) {
+        fermix_os_panic("K12 SmpState cap grant record failed");
+    }
+
+    atomic_store_explicit(&g_cap_stage, 1U, memory_order_release);
+    while (atomic_load_explicit(&g_cap_stage, memory_order_acquire) != 2U) {
+        __asm__ volatile("pause");
+    }
+
+    int64_t revoke_rc = fermix_cap_revoke(&g_smp_caps, g_cap_test_slot);
+    atomic_store_explicit(&g_cap_stage, 3U, memory_order_release);
+    while (atomic_load_explicit(&g_cap_stage, memory_order_acquire) != 4U) {
+        __asm__ volatile("pause");
+    }
+
+    int64_t ap_pre_rc = atomic_load_explicit(&g_cap_ap_pre_rc, memory_order_acquire);
+    int64_t ap_post_rc = atomic_load_explicit(&g_cap_ap_post_rc, memory_order_acquire);
+    if (fermix_smp_record_cap_revoke_check(&g_smp, ap_pre_rc, revoke_rc, ap_post_rc) != 0) {
+        fermix_os_panic("K12 cross-core CapTable generational revocation verification failed");
+    }
+
+    /* 12. Wait for AP to finish APIC timer verification and park cleanly. */
+    while (atomic_load_explicit(&g_ap_done, memory_order_acquire) == 0U) {
+        __asm__ volatile("pause");
+    }
+
+    lapic_timer_stop();
+    __asm__ volatile("cli" : : : "memory");
+
+    /* Restore trampoline page 0x8000 back to RW+NX cleanly. */
+    (void)fermix_vmm_map_4k(&g_vmm, (int64_t)K12_TRAMP_PHYS, (int64_t)K12_TRAMP_PHYS, 3);
+    invlpg_addr((uint64_t)K12_TRAMP_PHYS);
+
+    uint64_t bsp_ticks = atomic_load_explicit(&g_bsp_apic_ticks, memory_order_acquire);
+    uint64_t ap_ticks = atomic_load_explicit(&g_ap_apic_ticks, memory_order_acquire);
+    if (fermix_smp_record_ticks(&g_smp, 0, (int64_t)bsp_ticks) != 0 ||
+        fermix_smp_record_ticks(&g_smp, 1, (int64_t)ap_ticks) != 0) {
+        fermix_os_panic("K12 SmpState record APIC ticks failed");
+    }
+
+    int64_t verify_rc = fermix_smp_verify(&g_smp, 2, (int64_t)(K12_TASKS_PER_CPU * 2U));
+    if (verify_rc != 0) {
+        fermix_os_serial_write("[fermix-os] K12 SMP verify failed rc=");
+        serial_write_i64(verify_rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("K12 SMP final verification failed");
+    }
+
+    fermix_os_serial_write("[fermix-os] K12 SMP ok | acpi_madt=1 pic_disabled=1 cpus=");
+    serial_write_i64(fermix_smp_online_cpus(&g_smp));
+    fermix_os_serial_write(" bsp_lapic=");
+    serial_write_i64((int64_t)bsp_id);
+    fermix_os_serial_write(" ap_lapic=");
+    serial_write_i64((int64_t)ap_id);
+    fermix_os_serial_write(" apic_ticks=");
+    serial_write_i64(fermix_smp_total_apic_ticks(&g_smp));
+    fermix_os_serial_write(" xcore_sched=");
+    serial_write_i64(fermix_smp_total_sched_tasks(&g_smp));
+    fermix_os_serial_write(" xcore_cap_revoke=1 PASS\n");
+}
+
 void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
     serial_init();
     fermix_os_serial_write("[fermix-os] x86_64 long mode active\n");
@@ -2230,6 +2847,9 @@ void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
 
     /* M4 · K11: Capability-only VFS + persistent VirtIO-blk FS + capability Shell */
     init_and_verify_k11_vfs_and_shell();
+
+    /* M4 · K12: ACPI/MADT + Local APIC / IOAPIC / APIC Timer + INIT-SIPI-SIPI True SMP */
+    init_and_verify_k12_smp();
 
     /* M0 baseline pure-Fermix entry point verification */
     int64_t total_frames = fermix_os_total_frames();

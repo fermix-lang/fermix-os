@@ -43,6 +43,7 @@ Following the classic GNU architectural split, `fermix-lang` separates the compi
 | [`kernel/src/proc.fmx`](kernel/src/proc.fmx) | M4 · K10 | Per-process independent `CR3`/PML4 multi-process lifecycle (`spawn`, `exit`, `wait`), zero-ambient-inheritance `CapTable`, attenuated parent-to-child grants, and capability-gated IPC |
 | [`kernel/src/vfs.fmx`](kernel/src/vfs.fmx) | M4 · K11 | Capability-only VFS (`open_at(dir_cap, rel_path)` with zero global `/`) and persistent block filesystem (`FMXFS001`) over VirtIO-blk (`VIRTIO_BLK_T_IN`/`OUT`) enforcing `DirCap` confinement and monotonic rights |
 | [`kernel/src/shell.fmx`](kernel/src/shell.fmx) | M4 · K11 | Capability-orchestrator serial Shell (named capability table, zero global `cwd`/`sudo`, `ls`/`cat`/`write`/`caps`/`upgrade`, `:ro` attenuation, and one-shot driver hot-upgrade consumption) |
+| [`kernel/src/smp.fmx`](kernel/src/smp.fmx) | M4 · K12 | Pure-Fermix SMP state (`SmpState`), per-CPU LAPIC/APIC-timer accounting, cross-core scheduled task dispatch/completion, and cross-core O(1) `CapTable` generational revocation verification (`-smp 2`) |
 
 ## Quick Start (Linux / WSL with GCC & QEMU)
 

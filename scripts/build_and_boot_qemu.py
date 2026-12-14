@@ -25,6 +25,7 @@ KERNEL_MODULES: tuple[str, ...] = (
     "proc",
     "vfs",
     "shell",
+    "smp",
     "kmain",
 )
 
@@ -48,6 +49,8 @@ EXPECTED_SERIAL_LINES: tuple[str, ...] = (
     "ipc_cap=0xcafe0001 wait_rc=41/42 reaped=2 PASS",
     "[fermix-os] K11 VFS+SHELL ok | blk_rw=1 persist=1 remount_ok=1 "
     "cap_confinement=1 ro_attenuate=1 oneshot_upgrade=1 PASS",
+    "[fermix-os] K12 SMP ok | acpi_madt=1 pic_disabled=1 cpus=2 bsp_lapic=0 ap_lapic=1 apic_ticks=",
+    "xcore_sched=8 xcore_cap_revoke=1 PASS",
     "[fermix-os] M2 ok | K5=SCHED K6=SPSC+VIRTIO K7=FREESTANDING PASS",
     "[fermix-os] M3 ok | K8=RING3+SYSCALL+ELF64 K9=FMX1_HOT_UPGRADE CAP=PURE_CAP+DOMAINS PASS",
     "[fermix-os] boot ok | fermix_kmain=0x464d5830 | frames=256 PASS",
@@ -237,11 +240,13 @@ def build_kernel(fermix_dir: Path | None, requested_cc: str | None) -> Path:
 
     boot_asm = ROOT / "boot" / "x86_64" / "multiboot.S"
     isr_asm = ROOT / "boot" / "x86_64" / "isr.S"
+    tramp_asm = ROOT / "boot" / "x86_64" / "ap_trampoline.S"
     hal_c = ROOT / "boot" / "x86_64" / "hal.c"
     linker_ld = ROOT / "boot" / "x86_64" / "linker.ld"
 
     boot_o = build_dir / "multiboot.o"
     isr_o = build_dir / "isr.o"
+    tramp_o = build_dir / "ap_trampoline.o"
     hal_o = build_dir / "hal.o"
     elf64 = build_dir / "fermix-os-64.elf"
     elf_mb = build_dir / "fermix-os.elf"
@@ -249,6 +254,7 @@ def build_kernel(fermix_dir: Path | None, requested_cc: str | None) -> Path:
     print("[fermix-os] assembling x86_64 Multiboot1 trampoline & ISR stubs...")
     run([*tc.cc, "-m64", "-c", str(boot_asm), "-o", str(boot_o)], cwd=ROOT)
     run([*tc.cc, "-m64", "-c", str(isr_asm), "-o", str(isr_o)], cwd=ROOT)
+    run([*tc.cc, "-m64", "-c", str(tramp_asm), "-o", str(tramp_o)], cwd=ROOT)
 
     print("[fermix-os] compiling minimal x86_64 HAL...")
     run([*freestanding_cflags, f"-I{build_dir}", "-c", str(hal_c), "-o", str(hal_o)], cwd=ROOT)
@@ -271,6 +277,7 @@ def build_kernel(fermix_dir: Path | None, requested_cc: str | None) -> Path:
             str(linker_ld),
             str(boot_o),
             str(isr_o),
+            str(tramp_o),
             str(hal_o),
             *(str(obj) for obj in kernel_objs),
             "-o",
@@ -300,6 +307,8 @@ def boot_in_qemu(kernel_elf: Path) -> None:
         str(kernel_elf),
         "-m",
         "128M",
+        "-smp",
+        "2",
         "-display",
         "none",
         "-monitor",

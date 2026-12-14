@@ -1919,19 +1919,61 @@ static void on_xhci_kbd_report(const uint8_t *rep, uint32_t len) {
     if (ch != 0) handle_ascii_key(ch);
 }
 
+static uint8_t g_ps2_lshift = 0;
+static uint8_t g_ps2_rshift = 0;
+static uint8_t g_ps2_caps = 0;
+static uint8_t g_ps2_e0 = 0;
+
 static void poll_ps2_fallback(void) {
-    uint8_t st = uefi_inb(0x64);
-    if (st == 0xFF || (st & 0x21U) != 0x01U) return;
-    uint8_t sc = uefi_inb(0x60);
-    if (sc & 0x80U) return;
-    static const char MAP[58] = {
-        0, 27, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 8, '\t',
-        'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n', 0,
-        'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`', 0, '\\',
-        'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 0, '*', 0, ' '
-    };
-    if (sc < 58 && MAP[sc] != 0) {
-        handle_ascii_key((uint8_t)MAP[sc]);
+    /* Drain up to 8 queued PS/2 scancodes per poll so Shift + key pairs never lag */
+    for (int n = 0; n < 8; n++) {
+        uint8_t st = uefi_inb(0x64);
+        if (st == 0xFF || (st & 0x21U) != 0x01U) return;
+        uint8_t sc = uefi_inb(0x60);
+
+        if (sc == 0xE0U) {
+            g_ps2_e0 = 1U;
+            continue;
+        }
+        if (g_ps2_e0) {
+            g_ps2_e0 = 0U;
+            /* Extended key (arrows, Delete, etc.): ignore break & non-ASCII for now */
+            if (sc == 0x53U) handle_ascii_key(8U); /* Delete -> Backspace */
+            continue;
+        }
+
+        /* Track Left Shift (0x2A/0xAA), Right Shift (0x36/0xB6), Caps Lock (0x3A) */
+        if (sc == 0x2AU) { g_ps2_lshift = 1U; continue; }
+        if (sc == 0xAAU) { g_ps2_lshift = 0U; continue; }
+        if (sc == 0x36U) { g_ps2_rshift = 1U; continue; }
+        if (sc == 0xB6U) { g_ps2_rshift = 0U; continue; }
+        if (sc == 0x3AU) { g_ps2_caps ^= 1U; continue; }
+        if (sc & 0x80U) continue; /* Key release */
+
+        static const char MAP_NORM[58] = {
+            0, 27, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 8, '\t',
+            'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n', 0,
+            'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`', 0, '\\',
+            'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 0, '*', 0, ' '
+        };
+        static const char MAP_SHIFT[58] = {
+            0, 27, '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', 8, '\t',
+            'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n', 0,
+            'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~', 0, '|',
+            'Z', 'X', 'C', 'V', 'B', 'N', 'M', '<', '>', '?', 0, '*', 0, ' '
+        };
+
+        if (sc < 58U) {
+            uint8_t shift = (uint8_t)(g_ps2_lshift | g_ps2_rshift);
+            char base = MAP_NORM[sc];
+            char ch = shift ? MAP_SHIFT[sc] : base;
+            if (base >= 'a' && base <= 'z') {
+                ch = (shift ^ g_ps2_caps) ? MAP_SHIFT[sc] : base;
+            }
+            if (ch != 0) {
+                handle_ascii_key((uint8_t)ch);
+            }
+        }
     }
 }
 
@@ -1946,6 +1988,103 @@ static int guid_eq(const EFI_GUID *a, const EFI_GUID *b) {
         if (a->Data4[i] != b->Data4[i]) return 0;
     }
     return 1;
+}
+
+static int g_splash_drawn = 0;
+static uint32_t g_splash_tick = 0;
+
+static void draw_boot_splash(int pct, const char *stage_msg) {
+    if (!g_render_buf || g_fb_w <= 0 || g_fb_h <= 0) return;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    g_splash_tick++;
+
+    int64_t sc = g_layout.scale > 0 ? g_layout.scale : 1;
+    int64_t card_w = 520 * sc;
+    if (card_w > g_fb_w - 40 * sc) card_w = g_fb_w - 40 * sc;
+    int64_t card_h = 196 * sc;
+    int64_t card_x = (g_fb_w - card_w) / 2;
+    int64_t card_y = (g_fb_h - card_h) / 2;
+
+    fb_reset_clip();
+    if (!g_splash_drawn) {
+        fb_fill_rect(0, 0, g_fb_w, g_fb_h, 0x0B1220U);
+        /* Outer subtle border & inner splash card */
+        fb_fill_rect(card_x - 2 * sc, card_y - 2 * sc, card_w + 4 * sc, card_h + 4 * sc, 0x1E293BU);
+        fb_fill_rect(card_x, card_y, card_w, card_h, 0x111C30U);
+        /* Top accent bar */
+        fb_fill_rect(card_x, card_y, card_w, 4 * sc, 0x38BDF8U);
+
+        /* Centered title & subtitle */
+        const char *title = "FERMIX OS";
+        int64_t title_sc = sc * 2;
+        int64_t tw = fb_measure_utf8(title, title_sc);
+        fb_draw_utf8(card_x + (card_w - tw) / 2, card_y + 26 * sc, title, 0xF8FAFCU, title_sc);
+
+        const char *sub = "Pure Capability Microkernel  |  UEFI Live";
+        int64_t sw = fb_measure_utf8(sub, sc);
+        fb_draw_utf8(card_x + (card_w - sw) / 2, card_y + 68 * sc, sub, 0x94A3B8U, sc);
+
+        g_splash_drawn = 1;
+        fb_mark_dirty(0, 0, g_fb_w, g_fb_h);
+    }
+
+    /* Progress bar region (redrawn & dirty-flushed incrementally for <1ms frames) */
+    int64_t bar_margin = 36 * sc;
+    int64_t bar_x = card_x + bar_margin;
+    int64_t bar_y = card_y + 108 * sc;
+    int64_t bar_w = card_w - 2 * bar_margin;
+    int64_t bar_h = 16 * sc;
+
+    /* Clear dynamic area (progress bar + status line) */
+    fb_fill_rect(card_x + 12 * sc, bar_y - 4 * sc, card_w - 24 * sc, 72 * sc, 0x111C30U);
+
+    /* Progress track */
+    fb_fill_rect(bar_x, bar_y, bar_w, bar_h, 0x1E293BU);
+
+    /* Progress fill */
+    int64_t fill_w = (bar_w * (int64_t)pct) / 100;
+    if (fill_w > 0) {
+        fb_fill_rect(bar_x, bar_y, fill_w, bar_h, 0x0EA5E9U);
+        /* Animated bright highlight pulse sliding across the filled bar */
+        int64_t pulse_w = 42 * sc;
+        if (pulse_w > fill_w) pulse_w = fill_w;
+        int64_t span = fill_w - pulse_w;
+        int64_t pulse_off = (span > 0) ? (int64_t)((g_splash_tick * 29U) % (uint32_t)(span + 1)) : 0;
+        fb_fill_rect(bar_x + pulse_off, bar_y, pulse_w, bar_h, 0x7DD3FCU);
+    }
+
+    /* Stage message + percentage */
+    char pct_buf[8];
+    int pi = 0;
+    if (pct >= 100) {
+        pct_buf[pi++] = '1'; pct_buf[pi++] = '0'; pct_buf[pi++] = '0';
+    } else if (pct >= 10) {
+        pct_buf[pi++] = (char)('0' + (pct / 10));
+        pct_buf[pi++] = (char)('0' + (pct % 10));
+    } else {
+        pct_buf[pi++] = (char)('0' + pct);
+    }
+    pct_buf[pi++] = '%';
+    pct_buf[pi] = '\0';
+
+    if (stage_msg) {
+        fb_draw_utf8(bar_x, bar_y + bar_h + 14 * sc, stage_msg, 0xCBD5E1U, sc);
+    }
+    int64_t pw = fb_measure_utf8(pct_buf, sc);
+    fb_draw_utf8(bar_x + bar_w - pw, bar_y + bar_h + 14 * sc, pct_buf, 0x38BDF8U, sc);
+
+    fb_mark_dirty(card_x + 8 * sc, bar_y - 6 * sc, card_w - 16 * sc, 78 * sc);
+    fb_present();
+}
+
+static void on_xhci_boot_progress(uint32_t step, uint32_t total) {
+    int pct = 52;
+    if (total > 0) {
+        pct = 52 + (int)((step * 36U) / total);
+        if (pct > 88) pct = 88;
+    }
+    draw_boot_splash(pct, "Scanning xHCI USB & HID Devices...");
 }
 
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable) {
@@ -2089,6 +2228,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     /* Enable PAT Write-Combining on GOP VRAM BEFORE launching APs (SDM cross-core PAT rule) */
     enable_gop_pat_wc(gop_phys, gop_bytes);
 
+    /* Immediately display UEFI boot splash so the user sees live progress right after Ventoy */
+    (void)fermix_fb_compute_layout(&g_layout, g_fb_w, g_fb_h, g_fb_fmt);
+    fb_reset_clip();
+    fermix_fb_dirty_reset(&g_dirty);
+    draw_boot_splash(15, "Initializing UEFI GOP & PAT-WC...");
+
     uefi_serial_puts("[fermix-uefi] x86_64 UEFI live mode active | cpu=");
     uefi_serial_puts(g_cpu_brand);
     uefi_serial_puts(g_is_qemu ? " | env=QEMU\n" : " | env=REAL_HW\n");
@@ -2104,10 +2249,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     uint32_t bsp_core_type = read_local_core_type();
 
     /* Parse ACPI MADT & bring up APs */
+    draw_boot_splash(30, "Starting Hybrid SMP Cores...");
     parse_acpi_madt(rsdp, bsp_lapic_id);
     (void)fermix_hybrid_init(&g_hybrid, bsp_lapic_id, bsp_core_type);
     (void)fermix_hybrid_set_discovered(&g_hybrid, g_madt_cpu_count);
     bring_up_aps(tramp_phys, &g_hybrid);
+    draw_boot_splash(48, "Initializing xHCI USB 3.x Controller...");
 
     uefi_serial_puts("[fermix-uefi] GOP ok | res=");
     uefi_serial_put_dec(g_fb_w);
@@ -2142,7 +2289,10 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     uefi_serial_puts("\n");
 
     /* Initialize xHCI USB 3.x, Hub & Composite HID Mouse/Keyboard */
+    xhci_set_progress_cb(on_xhci_boot_progress);
     (void)xhci_init(&g_xhci_info);
+    xhci_set_progress_cb(NULL);
+    draw_boot_splash(94, "Launching Mini-Xfce Desktop...");
     uefi_serial_puts("[fermix-uefi] XHCI ok | found=");
     uefi_serial_put_dec((uint64_t)g_xhci_info.found);
     uefi_serial_puts(" ports=");
@@ -2157,8 +2307,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     uefi_serial_put_dec((uint64_t)g_xhci_info.context_size);
     uefi_serial_puts("\n");
 
-    /* Initialize pure-Fermix layout, Mini-Xfce D1 compositor, dirty-rect, HID & VFS/Shell */
-    (void)fermix_fb_compute_layout(&g_layout, g_fb_w, g_fb_h, g_fb_fmt);
+    /* Initialize Mini-Xfce D1 compositor, dirty-rect, HID & VFS/Shell */
     fb_reset_clip();
     fermix_fb_dirty_reset(&g_dirty);
     (void)fermix_fb_surface_init(&g_surf_panel, 1, 0, 0, g_layout.width, g_layout.topbar_h, 10);

@@ -92,6 +92,11 @@ typedef struct {
 } XhciPciLoc;
 
 static XhciInfo g_info;
+static xhci_progress_cb g_progress_cb = NULL;
+
+void xhci_set_progress_cb(xhci_progress_cb cb) {
+    g_progress_cb = cb;
+}
 static uintptr_t g_cap_base;
 static uintptr_t g_op_base;
 static uintptr_t g_rt_base;
@@ -540,16 +545,21 @@ static void enumerate_usb_hub(uint8_t hub_slot, XhciRing *ep0_ring, uint8_t *dev
         uint32_t ttt = (hub_chars >> 5) & 3U;
         slot_ctx[2] = (slot_ctx[2] & ~(3U << 16)) | (ttt << 16);
     }
+    if (((slot_ctx[0] >> 27) & 0x1FU) < 1U) {
+        slot_ctx[0] = (slot_ctx[0] & ~(0x1FU << 27)) | (1U << 27);
+    }
+    icc[0] = 0U;        /* Drop flags = 0 */
     icc[1] = (1U << 0); /* A0 = Slot Context */
     uint32_t cc = 0;
     (void)send_cmd((uint64_t)(uintptr_t)in_ctx, 0,
-                   (TRB_EVAL_CTX << 10) | ((uint32_t)hub_slot << 24), &cc, NULL);
+                   (TRB_CONFIG_EP << 10) | ((uint32_t)hub_slot << 24), &cc, NULL);
+    g_info.hub_cfg_cc = cc;
 
     /* Power on all Hub downstream ports */
     for (uint8_t p = 1U; p <= num_ports; p++) {
         (void)ep0_control_xfer(hub_slot, ep0_ring, 0x23U, 3U, 8U, p, 0U, NULL); /* PORT_POWER */
     }
-    uefi_delay_us(50000);
+    uefi_delay_us(25000);
 
     /* Probe & reset each connected Hub downstream port */
     for (uint8_t p = 1U; p <= num_ports; p++) {
@@ -573,7 +583,7 @@ static void enumerate_usb_hub(uint8_t hub_slot, XhciRing *ep0_ring, uint8_t *dev
         /* Clear C_PORT_RESET (20) and C_PORT_CONNECTION (16) */
         (void)ep0_control_xfer(hub_slot, ep0_ring, 0x23U, 1U, 20U, p, 0U, NULL);
         (void)ep0_control_xfer(hub_slot, ep0_ring, 0x23U, 1U, 16U, p, 0U, NULL);
-        uefi_delay_us(20000);
+        uefi_delay_us(12000);
 
         if (ep0_control_xfer(hub_slot, ep0_ring, 0xA3U, 0U, 0U, p, 4U, hbuf) != 0) {
             continue;
@@ -642,7 +652,7 @@ static void enumerate_device(uint32_t root_port, uint32_t route_str, uint32_t sp
     }
 
     /* Brief settle after SET_ADDRESS (USB 2.0 spec >= 2ms) */
-    uefi_delay_us(5000);
+    uefi_delay_us(2000);
 
     /* Read Device Descriptor (first 8 bytes to discover true bMaxPacketSize0) */
     uefi_memzero(g_cfg_buf, 64);
@@ -672,6 +682,27 @@ static void enumerate_device(uint32_t root_port, uint32_t route_str, uint32_t sp
     }
     g_info.devices_enumerated++;
 
+    /* Record device in diagnostic log early */
+    uint32_t log_idx = g_info.dev_log_count;
+    if (log_idx < XHCI_MAX_DEV_LOG) {
+        g_info.dev_log[log_idx].port = (uint8_t)root_port;
+        g_info.dev_log[log_idx].hub_port = parent_port;
+        g_info.dev_log[log_idx].speed = (uint8_t)speed;
+        g_info.dev_log[log_idx].dev_class = dev_cls;
+        g_info.dev_log[log_idx].vid = vid;
+        g_info.dev_log[log_idx].pid = pid;
+        g_info.dev_log[log_idx].kind = 0;
+        g_info.dev_log_count++;
+    }
+
+    /* Fast-skip dedicated non-HID/non-Hub device classes (e.g. BT 0xE0, Mass Storage 0x08, UVC 0x0E)
+     * to avoid slow Config Descriptor fetches and timeouts during real-hardware boot.
+     * Keep 0x00 (interface-defined composite), 0x03 (HID), 0x09 (Hub), and 0xEF (Misc/IAD).
+     */
+    if (dev_cls != 0x00U && dev_cls != 0x03U && dev_cls != 0x09U && dev_cls != 0xEFU) {
+        return;
+    }
+
     /* Read Configuration Descriptor header (9 bytes), then full descriptor (up to 2048 bytes) */
     uefi_memzero(g_cfg_buf, 2048);
     if (ep0_control_xfer(slot_id, &ep0_ring, 0x80U, 6U, 0x0200U, 0U, 9U, g_cfg_buf) != 0) {
@@ -683,19 +714,6 @@ static void enumerate_device(uint32_t root_port, uint32_t route_str, uint32_t sp
     if (total_len > 2048U) total_len = 2048U;
     if (ep0_control_xfer(slot_id, &ep0_ring, 0x80U, 6U, 0x0200U, 0U, total_len, g_cfg_buf) != 0) {
         return;
-    }
-
-    /* Record device in diagnostic log */
-    uint32_t log_idx = g_info.dev_log_count;
-    if (log_idx < XHCI_MAX_DEV_LOG) {
-        g_info.dev_log[log_idx].port = (uint8_t)root_port;
-        g_info.dev_log[log_idx].hub_port = parent_port;
-        g_info.dev_log[log_idx].speed = (uint8_t)speed;
-        g_info.dev_log[log_idx].dev_class = dev_cls;
-        g_info.dev_log[log_idx].vid = vid;
-        g_info.dev_log[log_idx].pid = pid;
-        g_info.dev_log[log_idx].kind = 0;
-        g_info.dev_log_count++;
     }
 
     /* Handle 1-level USB Hub (class 0x09) so mice plugged into onboard hub ports work! */
@@ -876,11 +894,15 @@ static void enumerate_device(uint32_t root_port, uint32_t route_str, uint32_t sp
     for (uint32_t i = 0; i < new_m_cnt; i++) {
         CandHidIf *ci = &cands[bound_m_idx[i]];
         XhciHidEndpoint *ep = &g_mouse_eps[m_base + i];
+        int prefer_report = (ci->meta.is_mouse && (ci->ep_mps > 4U || vid == 0x3151U));
         int boot_ok = 0;
-        if (ci->if_subcls == 1U && ci->if_proto == 2U) {
+        if (!prefer_report && ci->if_subcls == 1U && ci->if_proto == 2U) {
             if (ep0_control_xfer(slot_id, &ep0_ring, 0x21U, 0x0BU, 0U, ci->if_num, 0U, NULL) == 0) {
                 boot_ok = 1;
             }
+        } else if (ci->if_subcls == 1U) {
+            /* Explicitly select Report Protocol (wValue=1) for 2.4G gaming receivers */
+            (void)ep0_control_xfer(slot_id, &ep0_ring, 0x21U, 0x0BU, 1U, ci->if_num, 0U, NULL);
         }
         ep->use_report_proto = boot_ok ? 0U : 1U;
         (void)ep0_control_xfer(slot_id, &ep0_ring, 0x21U, 0x0AU, 0U, ci->if_num, 0U, NULL);
@@ -937,9 +959,12 @@ static void scan_root_hub_ports(void) {
             powered_any = 1;
         }
     }
-    uefi_delay_us(powered_any ? 120000U : 80000U);
+    uefi_delay_us(powered_any ? 60000U : 15000U);
 
     for (uint32_t p = 1U; p <= g_info.max_ports; p++) {
+        if (g_progress_cb) {
+            g_progress_cb(p, g_info.max_ports);
+        }
         uintptr_t portsc_addr = g_op_base + 0x400U + (uintptr_t)(p - 1U) * 0x10U;
         uint32_t sc = uefi_mmio_r32(portsc_addr);
         if ((sc & 1U) == 0) continue; /* CCS == 0 */
@@ -962,8 +987,8 @@ static void scan_root_hub_ports(void) {
             /* Clear RW1C change bits (CSC=17, PEC=18, WRC=19, OCC=20, PRC=21, PLC=22) */
             sc = uefi_mmio_r32(portsc_addr);
             uefi_mmio_w32(portsc_addr, (sc & (1U << 9)) | (0x3FU << 17));
-            /* USB 2.0 spec TRSTRCY >= 10ms (use 20ms for 2.4G wireless dongles) */
-            uefi_delay_us(20000);
+            /* USB 2.0 spec TRSTRCY >= 10ms (12ms for fast boot + 2.4G dongle stability) */
+            uefi_delay_us(12000);
             sc = uefi_mmio_r32(portsc_addr);
             speed = (sc >> 10) & 0xFU;
         }
@@ -1242,6 +1267,22 @@ void xhci_poll_hid(xhci_hid_report_cb mouse_cb, xhci_hid_report_cb kbd_cb) {
                         queue_hid_trb(ep);
                         break;
                     }
+                }
+            }
+        } else if (type == TRB_TRANSFER_EVT && cc != 1U && cc != 13U) {
+            g_info.xfer_err_cnt++;
+            g_info.last_err_cc = cc;
+            for (uint32_t i = 0; i < g_mouse_ep_count; i++) {
+                XhciHidEndpoint *ep = &g_mouse_eps[i];
+                if (ep->active && slot == ep->slot_id && dci == ep->dci) {
+                    if (cc == 6U || cc == 4U) {
+                        uint32_t rcc = 0;
+                        (void)send_cmd(0, 0, (TRB_RESET_EP << 10) | ((uint32_t)dci << 16) | ((uint32_t)slot << 24), &rcc, NULL);
+                        uint64_t deq = (uint64_t)(uintptr_t)&ep->ring.trbs[ep->ring.enq] | (ep->ring.pcs ? 1ULL : 0ULL);
+                        (void)send_cmd(deq, 0, (TRB_SET_TR_DEQ << 10) | ((uint32_t)dci << 16) | ((uint32_t)slot << 24), &rcc, NULL);
+                    }
+                    queue_hid_trb(ep);
+                    break;
                 }
             }
         }

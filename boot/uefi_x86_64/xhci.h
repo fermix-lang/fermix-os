@@ -5,6 +5,7 @@
 #include <stdint.h>
 
 typedef void (*xhci_hid_report_cb)(const uint8_t *report, uint32_t len);
+typedef void (*xhci_progress_cb)(uint32_t step, uint32_t total);
 
 #define XHCI_MAX_DEV_LOG 8U
 
@@ -51,10 +52,14 @@ typedef struct {
     uint16_t kbd_pid;
     uint16_t kbd_mps;
     uint64_t events_processed;
+    uint32_t xfer_err_cnt;
+    uint32_t last_err_cc;
+    uint32_t hub_cfg_cc;
     uint32_t dev_log_count;
     XhciDevSummary dev_log[XHCI_MAX_DEV_LOG];
 } XhciInfo;
 
+void xhci_set_progress_cb(xhci_progress_cb cb);
 int xhci_init(XhciInfo *info_out);
 int xhci_rescan(XhciInfo *info_out);
 void xhci_poll_hid(xhci_hid_report_cb mouse_cb, xhci_hid_report_cb kbd_cb);

@@ -32,6 +32,9 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_ASSETS_DIR = ROOT / "assets"
+
 FMXPKG_MAGIC = b"FMXPKG1\x00"
 FMXPKG_VERSION = 1
 FMXPKG_HEADER_SIZE = 32
@@ -44,13 +47,19 @@ _HEADER_STRUCT = struct.Struct("<8sHHIIIII")
 _TOC_ENTRY_STRUCT = struct.Struct("<IIIHH48s")
 
 # Extracted portable font binary headers (little-endian, 8-byte aligned):
-# - 16x16 1-bit CJK bitmap table (from font_zh16.h):
+# - 16x16 1-bit CJK bitmap table (zh16.bin):
 #     Header (16 bytes): magic=b"FMXZH16\x00" + glyph_count:u32 + glyph_stride:u32 (=36)
 #     Records (36 bytes each, sorted by codepoint): codepoint:u32 + rows:16*u16
 FMXFONT_ZH16_MAGIC = b"FMXZH16\x00"
-# - Generic C byte-array / AA font blob (from aa_font.h or encoding tables):
-#     Header (16 bytes): magic=b"FMXAAFT\x00" + glyph_count:u32 + byte_len:u32
+# - 4-bit grayscale anti-aliased font atlas (aa_noto_cjk15.bin):
+#     Header (24 bytes): magic=b"FMXAAFT\x00" + glyph_count:u32 + pixel_bytes:u32
+#                        + font_size:u16 + line_height:u16 + baseline:u16 + reserved:u16
+#     Records (16 bytes each, sorted by codepoint):
+#       codepoint:u32 + data_off:u32 + w:u8 + h:u8 + xoff:i8 + yoff:i8 + advance:u8 + pad[3]
+#     Payload: packed 4-bit alpha nibbles (pixel_bytes)
 FMXFONT_AA_MAGIC = b"FMXAAFT\x00"
+FMXFONT_AA_HEADER_STRUCT = struct.Struct("<8sIIHHHH")
+FMXFONT_AA_GLYPH_STRUCT = struct.Struct("<IIBBbbB3x")
 
 _ZH16_ROW_RE = re.compile(
     r"\{\s*0x([0-9A-Fa-f]+)[Uu]?\s*,\s*\{([^}]+)\}\s*\}",
@@ -60,7 +69,14 @@ _UINT8_ARRAY_RE = re.compile(
     r"(?:static\s+)?const\s+uint8_t\s+([A-Za-z_][A-Za-z0-9_]*)\s*\[[^\]]*\]\s*=\s*\{([^;]+)\}\s*;",
     re.DOTALL,
 )
-_AA_GLYPH_META_RE = re.compile(
+_AA_GLYPH_7_RE = re.compile(
+    r"\{\s*0x([0-9A-Fa-f]+)[Uu]?\s*,"
+    r"\s*(\d+)[Uu]?\s*,"
+    r"\s*(\d+)[Uu]?\s*,\s*(\d+)[Uu]?\s*,"
+    r"\s*(-?\d+)\s*,\s*(-?\d+)\s*,"
+    r"\s*(\d+)[Uu]?\s*\}",
+)
+_AA_GLYPH_6_RE = re.compile(
     r"\{\s*0x([0-9A-Fa-f]+)[Uu]?\s*,"
     r"\s*(-?\d+)[Uu]?\s*,\s*(-?\d+)[Uu]?\s*,\s*(-?\d+)[Uu]?\s*,"
     r"\s*(-?\d+)[Uu]?\s*,\s*(-?\d+)[Uu]?\s*\}",
@@ -111,14 +127,41 @@ def normalize_asset_path(raw_path: str) -> bytes:
     return encoded
 
 
-def extract_c_font_header(header_path: Path) -> bytes:
-    """Extract portable little-endian binary asset data from a C font/encoding header.
+def pack_aa_font_binary(
+    glyphs: Iterable[tuple[int, int, int, int, int, int, int]],
+    pixel_blob: bytes,
+    *,
+    font_size: int = 15,
+    line_height: int = 18,
+    baseline: int = 14,
+) -> bytes:
+    """Serialize 4-bit AA font descriptors + pixel atlas into 8-byte aligned FMXAAFT binary."""
+    sorted_glyphs = sorted(glyphs, key=lambda item: item[0])
+    out = bytearray()
+    out.extend(
+        FMXFONT_AA_HEADER_STRUCT.pack(
+            FMXFONT_AA_MAGIC,
+            len(sorted_glyphs),
+            len(pixel_blob),
+            font_size,
+            line_height,
+            baseline,
+            0,
+        )
+    )
+    for cp, data_off, w, h, xoff, yoff, advance in sorted_glyphs:
+        out.extend(FMXFONT_AA_GLYPH_STRUCT.pack(cp, data_off, w, h, xoff, yoff, advance))
+    out.extend(pixel_blob)
+    return bytes(out)
 
-    Supports:
-      1. `boot/uefi_x86_64/font_zh16.h` (`ZhGlyph16` `{0xCODEPOINT, {16 x u16}}`)
-      2. Future `boot/uefi_x86_64/aa_font.h` (4-bit AA glyph metadata + `uint8_t` bitmap arrays)
-      3. Generic `static const uint8_t ...[] = { ... };` encoding/font tables
-    """
+
+def _extract_define_int(text: str, name: str, default: int) -> int:
+    m = re.search(rf"#define\s+{re.escape(name)}\s+(\d+)[Uu]?", text)
+    return int(m.group(1)) if m else default
+
+
+def extract_c_font_header(header_path: Path) -> bytes:
+    """Extract portable little-endian binary asset data from a C font/encoding header."""
     text = header_path.read_text(encoding="utf-8")
 
     # Format 1: ZhGlyph16 (codepoint + 16 x uint16_t rows)
@@ -138,24 +181,43 @@ def extract_c_font_header(header_path: Path) -> bytes:
                 out.extend(struct.pack("<I16H", cp, *rows))
             return bytes(out)
 
-    # Format 2: AA font header (`aa_font.h`: optional glyph meta structs + uint8_t bitmap arrays)
     byte_arrays: list[tuple[str, bytes]] = []
     for name, body in _UINT8_ARRAY_RE.findall(text):
-        # Strip C comments before tokenizing numbers
         clean = re.sub(r"/\*.*?\*/", " ", body, flags=re.DOTALL)
         clean = re.sub(r"//[^\n]*", " ", clean)
         raw_vals = [int(tok, 0) for tok in _HEX_OR_DEC_RE.findall(clean)]
         if raw_vals and all(0 <= v <= 0xFF for v in raw_vals):
             byte_arrays.append((name, bytes(raw_vals)))
 
-    aa_meta = _AA_GLYPH_META_RE.findall(text)
-    if aa_meta and byte_arrays:
-        # Pack sorted AA glyph descriptors (16 bytes each: u32 cp, 4x i16 metrics, u32 off)
-        # followed by concatenated bitmap bytes.
+    aa7 = _AA_GLYPH_7_RE.findall(text)
+    if aa7 and byte_arrays:
+        bitmap_blob = b"".join(arr for _, arr in byte_arrays)
+        parsed7 = [
+            (
+                int(cp, 16),
+                int(data_off),
+                int(w),
+                int(h),
+                int(xoff),
+                int(yoff),
+                int(adv),
+            )
+            for cp, data_off, w, h, xoff, yoff, adv in aa7
+        ]
+        return pack_aa_font_binary(
+            parsed7,
+            bitmap_blob,
+            font_size=_extract_define_int(text, "FERMIX_AA_FONT_SIZE", 15),
+            line_height=_extract_define_int(text, "FERMIX_AA_FONT_HEIGHT", 18),
+            baseline=_extract_define_int(text, "FERMIX_AA_FONT_BASELINE", 14),
+        )
+
+    aa6 = _AA_GLYPH_6_RE.findall(text)
+    if aa6 and byte_arrays:
         descs = sorted(
             (
                 (int(cp, 16), int(f1), int(f2), int(f3), int(f4), int(f5))
-                for cp, f1, f2, f3, f4, f5 in aa_meta
+                for cp, f1, f2, f3, f4, f5 in aa6
             ),
             key=lambda item: item[0],
         )
@@ -168,7 +230,6 @@ def extract_c_font_header(header_path: Path) -> bytes:
         return bytes(out)
 
     if byte_arrays:
-        # Generic C uint8_t table(s) concatenated in declaration order
         return b"".join(arr for _, arr in byte_arrays)
 
     raise ValueError(f"Could not extract any supported font/encoding table from {header_path}")
@@ -192,7 +253,6 @@ def pack_entries(entries: Mapping[str, bytes] | Iterable[tuple[str, bytes]]) -> 
             f"FMXPKG v1 supports at most {FMXPKG_MAX_ENTRIES} entries, got {len(normalized)}"
         )
 
-    # Pre-sort strictly in ascending lexicographical byte order for O(log N) binary search
     normalized.sort(key=lambda pair: pair[0])
 
     entry_count = len(normalized)
@@ -212,7 +272,7 @@ def pack_entries(entries: Mapping[str, bytes] | Iterable[tuple[str, bytes]]) -> 
                 cur_offset,
                 len(payload),
                 entry_crc,
-                0,  # entry_flags
+                0,
                 len(path_bytes),
                 padded_path,
             )
@@ -231,7 +291,7 @@ def pack_entries(entries: Mapping[str, bytes] | Iterable[tuple[str, bytes]]) -> 
         "<8sHHIIII",
         FMXPKG_MAGIC,
         FMXPKG_VERSION,
-        0,  # flags
+        0,
         entry_count,
         toc_offset,
         data_offset,
@@ -360,6 +420,13 @@ def pack_directory(input_dir: Path, output_path: Path) -> bytes:
     blob = pack_entries(entries)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_bytes(blob)
+    return blob
+
+
+def build_core_fmxpkg(output_path: Path, assets_dir: Path = DEFAULT_ASSETS_DIR) -> bytes:
+    """Pack canonical `assets/` into `core.fmxpkg` and verify IEEE CRC-32 + alignment."""
+    blob = pack_directory(assets_dir, output_path)
+    verify_package_bytes(blob)
     return blob
 
 

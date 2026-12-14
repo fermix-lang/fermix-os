@@ -630,3 +630,196 @@ export "C" fn fermix_vfs_self_test() -> i64 {
     }
     return 0;
 }
+
+// ============================================================================
+// Issue #27 · P2: Read-Only `@assets` VFS Mount over Unified (ptr, len) Slice
+// Shared 100% identically between UEFI SimpleFileSystem and QEMU Multiboot.
+// ============================================================================
+
+const ASSETS_PATH_MAX: u32 = 48;
+const ASSETS_HEADER_SIZE: u32 = 32;
+const ASSETS_TOC_ENTRY_SIZE: u32 = 64;
+const ASSETS_MAX_ENTRIES: u32 = 256;
+
+pub resilient struct VfsAssetsMount {
+    mounted: u32,
+    dir_cap_id: u32,
+    entry_count: u32,
+    total_size: u32,
+    crc32: u32,
+    pkg_phys_addr: u64,
+}
+
+@no_recursion
+fn assets_path_is_confined(rel_path: [u8]) -> i64 {
+    let plen: u32 = rel_path.len as u32;
+    if plen == 0 || plen > ASSETS_PATH_MAX {
+        return VFS_ERR_PATH_ESCAPE;
+    }
+    if rel_path[0] == 47 || rel_path[plen - 1] == 47 {
+        return VFS_ERR_PATH_ESCAPE;
+    }
+    var seg_start: u32 = 0;
+    var i: u32 = 0;
+    loop(max = 48) {
+        if i >= plen {
+            break;
+        }
+        let ch: u8 = rel_path[i];
+        if ch < 32 || ch == 92 {
+            return VFS_ERR_PATH_ESCAPE;
+        }
+        if ch == 47 {
+            let seg_len: u32 = i - seg_start;
+            if seg_len == 0 {
+                return VFS_ERR_PATH_ESCAPE;
+            }
+            if seg_len == 1 && rel_path[seg_start] == 46 {
+                return VFS_ERR_PATH_ESCAPE;
+            }
+            if seg_len == 2 && rel_path[seg_start] == 46 && rel_path[seg_start + 1] == 46 {
+                return VFS_ERR_PATH_ESCAPE;
+            }
+            seg_start = i + 1;
+        }
+        i = i + 1;
+    }
+    let tail_len: u32 = plen - seg_start;
+    if tail_len == 0 {
+        return VFS_ERR_PATH_ESCAPE;
+    }
+    if tail_len == 1 && rel_path[seg_start] == 46 {
+        return VFS_ERR_PATH_ESCAPE;
+    }
+    if tail_len == 2 && rel_path[seg_start] == 46 && rel_path[seg_start + 1] == 46 {
+        return VFS_ERR_PATH_ESCAPE;
+    }
+    return VFS_OK;
+}
+
+@no_recursion
+export "C" fn fermix_vfs_assets_init(inout mnt: VfsAssetsMount) {
+    mnt.mounted = 0;
+    mnt.dir_cap_id = 0;
+    mnt.entry_count = 0;
+    mnt.total_size = 0;
+    mnt.crc32 = 0;
+    mnt.pkg_phys_addr = 0;
+}
+
+@no_recursion
+export "C" fn fermix_vfs_assets_mount(
+    inout mnt: VfsAssetsMount,
+    dir_cap_id: u32,
+    pkg_phys_addr: u64,
+    total_size: u32,
+    entry_count: u32,
+    crc32: u32,
+    pkg: [u8],
+) -> i64 {
+    fermix_vfs_assets_init(inout mnt);
+    let buf_len: u32 = pkg.len as u32;
+    if dir_cap_id == 0 || buf_len < ASSETS_HEADER_SIZE {
+        return VFS_ERR_BAD_MAGIC;
+    }
+    if total_size < ASSETS_HEADER_SIZE || total_size > buf_len || (total_size & 7) != 0 {
+        return VFS_ERR_BAD_MAGIC;
+    }
+    if entry_count > ASSETS_MAX_ENTRIES {
+        return VFS_ERR_BAD_MAGIC;
+    }
+    if pkg[0] != 0x46 || pkg[1] != 0x4D || pkg[2] != 0x58 || pkg[3] != 0x50 ||
+       pkg[4] != 0x4B || pkg[5] != 0x47 || pkg[6] != 0x31 || pkg[7] != 0x00 {
+        return VFS_ERR_BAD_MAGIC;
+    }
+    let min_toc_end: u32 = ASSETS_HEADER_SIZE + entry_count * ASSETS_TOC_ENTRY_SIZE;
+    if min_toc_end > total_size {
+        return VFS_ERR_BAD_MAGIC;
+    }
+    mnt.mounted = 1;
+    mnt.dir_cap_id = dir_cap_id;
+    mnt.entry_count = entry_count;
+    mnt.total_size = total_size;
+    mnt.crc32 = crc32;
+    mnt.pkg_phys_addr = pkg_phys_addr;
+    return VFS_OK;
+}
+
+@no_recursion
+export "C" fn fermix_vfs_assets_authorize(
+    inout mnt: VfsAssetsMount,
+    dir_cap_obj_id: u64,
+    dir_cap_rights: u32,
+    req_rights: u32,
+    rel_path: [u8],
+) -> i64 {
+    if mnt.mounted == 0 {
+        return VFS_ERR_NOT_MOUNTED;
+    }
+    if dir_cap_obj_id != (mnt.dir_cap_id as u64) {
+        return VFS_ERR_BAD_DIR;
+    }
+    if (req_rights & RIGHT_WRITE) != 0 {
+        return VFS_ERR_CAP_DENIED;
+    }
+    if (dir_cap_rights & RIGHT_READ) == 0 || (dir_cap_rights & req_rights) != req_rights {
+        return VFS_ERR_CAP_DENIED;
+    }
+    return assets_path_is_confined(rel_path);
+}
+
+@no_recursion
+export "C" fn fermix_vfs_assets_list_dir(
+    inout mnt: VfsAssetsMount,
+    dir_cap_obj_id: u64,
+    dir_cap_rights: u32,
+    pkg: [u8],
+    inout out: VfsTextBuf,
+) -> i64 {
+    out.len = 0;
+    if mnt.mounted == 0 {
+        return VFS_ERR_NOT_MOUNTED;
+    }
+    if dir_cap_obj_id != (mnt.dir_cap_id as u64) {
+        return VFS_ERR_BAD_DIR;
+    }
+    if (dir_cap_rights & RIGHT_READ) == 0 {
+        return VFS_ERR_CAP_DENIED;
+    }
+    let buf_len: u32 = pkg.len as u32;
+    var count: i64 = 0;
+    var pos: i64 = 0;
+    var idx: u32 = 0;
+    loop(max = 256) {
+        if idx >= mnt.entry_count {
+            break;
+        }
+        let ent_off: u32 = ASSETS_HEADER_SIZE + idx * ASSETS_TOC_ENTRY_SIZE;
+        if ent_off + ASSETS_TOC_ENTRY_SIZE > buf_len {
+            break;
+        }
+        let plen_lo: u32 = pkg[ent_off + 14] as u32;
+        let plen_hi: u32 = (pkg[ent_off + 15] as u32) << 8;
+        var plen: u32 = plen_lo | plen_hi;
+        if plen > ASSETS_PATH_MAX {
+            plen = ASSETS_PATH_MAX;
+        }
+        if count > 0 && pos < 511 {
+            out.bytes[pos] = 32;
+            pos = pos + 1;
+        }
+        var k: u32 = 0;
+        loop(max = 48) {
+            if k >= plen || pos >= 511 {
+                break;
+            }
+            out.bytes[pos] = pkg[ent_off + 16 + k];
+            pos = pos + 1;
+            k = k + 1;
+        }
+        count = count + 1;
+        idx = idx + 1;
+    }
+    out.len = pos;
+    return count;
+}

@@ -13,6 +13,7 @@ import threading
 from pathlib import Path
 
 from bootstrap_compiler import ROOT, bootstrap_fermix1
+from pack_fmxpkg import build_core_fmxpkg
 
 KERNEL_MODULES: tuple[str, ...] = (
     "pmm",
@@ -69,6 +70,9 @@ EXPECTED_SERIAL_LINES: tuple[str, ...] = (
     "[fermix-os] P1 FMXPKG ok | self_test=1 PASS",
     "[fermix-os] D2 PANEL ok | tabs=8 launchers=4 hit_test=1 telemetry=4P4LPE PASS",
     "[fermix-os] D2 TERMINAL ok | viewports=2 utf8_bs=1 scrollback=64 cap_cmds=5 no_root=1 PASS",
+
+    "[fermix-os] P2 FMXPKG @assets ok | source=multiboot entries=2 "
+    "aa_glyphs=419 zh16_glyphs=257 ro_cap=1 PASS",
     "[fermix-os] M4 ok | K10=PROC K11=VFS+SHELL K12=SMP K13=VIRTIO-NET+DNS PASS",
     "[fermix-os] boot ok | fermix_kmain=0x464d5830 | frames=256 PASS",
 )
@@ -492,6 +496,10 @@ def boot_in_qemu(kernel_elf: Path) -> None:
     virtio_img = kernel_elf.parent / "virtio_blk.img"
     virtio_img.write_bytes(build_virtio_disk_image())
 
+    core_pkg = kernel_elf.parent / "core.fmxpkg"
+    pkg_bytes = build_core_fmxpkg(core_pkg)
+    print(f"[fermix-os] packed {core_pkg} ({len(pkg_bytes)} bytes) for Multiboot @assets")
+
     net_peer = VirtioNetUdpPeer()
     net_peer.start()
 
@@ -500,6 +508,8 @@ def boot_in_qemu(kernel_elf: Path) -> None:
         qemu_bin,
         "-kernel",
         str(kernel_elf),
+        "-initrd",
+        str(core_pkg),
         "-m",
         "128M",
         "-smp",

@@ -15,6 +15,7 @@ import zlib
 from pathlib import Path
 
 from bootstrap_compiler import ROOT, bootstrap_fermix1
+from pack_fmxpkg import build_core_fmxpkg
 
 UEFI_KERNEL_MODULES: tuple[str, ...] = (
     "hybrid_sched",
@@ -23,6 +24,7 @@ UEFI_KERNEL_MODULES: tuple[str, ...] = (
     "wm_comp",
     "cap",
     "vfs",
+    "fmxpkg",
     "shell",
 )
 
@@ -30,6 +32,8 @@ EXPECTED_UEFI_SERIAL_MARKERS: tuple[str, ...] = (
     "[fermix-uefi] x86_64 UEFI live mode active",
     "[fermix-uefi] GOP ok | res=",
     "wc=PAT bb=1",
+    "[fermix-uefi] FMXPKG @assets ok |",
+    "aa_glyphs=419 zh16_glyphs=257 mem=EfiLoaderData PASS",
     "[fermix-uefi] ACPI MADT ok | madt=1",
     "[fermix-uefi] SMP ok | online_cpus=4",
     "[fermix-uefi] XHCI ok | found=1 ports=2 mouse=1 kbd=1",
@@ -290,9 +294,34 @@ def build_uefi_iso(fermix_dir: Path | None = None, requested_cc: str | None = No
         efiboot_img.unlink()
     efiboot_img.write_bytes(b"\x00" * (34 * 1024 * 1024))
     run_cmd([mkfs_vfat, "-F", "32", "-n", "FERMIX_EFI", str(efiboot_img)], cwd=ROOT)
-    run_cmd([mmd_bin, "-i", str(efiboot_img), "::/EFI", "::/EFI/BOOT"], cwd=ROOT)
+    # Pack canonical arch-independent core.fmxpkg and place on ESP at \fermix\assets\core.fmxpkg
+    iso_assets_dir = iso_root / "fermix" / "assets"
+    iso_assets_dir.mkdir(parents=True, exist_ok=True)
+    core_pkg = iso_assets_dir / "core.fmxpkg"
+    pkg_bytes = build_core_fmxpkg(core_pkg)
+    print(
+        f"[fermix-uefi] packed {core_pkg} ({len(pkg_bytes)} bytes) "
+        r"for ESP \fermix\assets\core.fmxpkg"
+    )
+
+    run_cmd(
+        [
+            mmd_bin,
+            "-i",
+            str(efiboot_img),
+            "::/EFI",
+            "::/EFI/BOOT",
+            "::/fermix",
+            "::/fermix/assets",
+        ],
+        cwd=ROOT,
+    )
     run_cmd(
         [mcopy_bin, "-i", str(efiboot_img), str(bootx64_efi), "::/EFI/BOOT/BOOTX64.EFI"],
+        cwd=ROOT,
+    )
+    run_cmd(
+        [mcopy_bin, "-i", str(efiboot_img), str(core_pkg), "::/fermix/assets/core.fmxpkg"],
         cwd=ROOT,
     )
 

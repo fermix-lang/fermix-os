@@ -38,7 +38,7 @@ Following the classic GNU architectural split, `fermix-lang` separates the compi
 | [`kernel/src/spsc.fmx`](kernel/src/spsc.fmx) | M2 · K6 | Lock-free SPSC ring buffer (`CAP = 64`) integrated from `fermix-wheels` (`fmx_spsc`) |
 | [`kernel/src/virtio.fmx`](kernel/src/virtio.fmx) | M2 · K6 | VirtIO 1.0 modern block driver (`virtio-blk-pci`, `@bitfield`, typed `@mmio`, bounded loops, SPSC DMA handoff) |
 | [`kernel/src/cap.fmx`](kernel/src/cap.fmx) | M3 · #11 C1–C4 | Pure capability-based security kernel (`CapTable`, monotonic attenuation, `sink` delegation, O(1) generational revocation, `DirCap` confinement, ephemeral burn; zero `uid`/`root`) |
-| [`kernel/src/elf64.fmx`](kernel/src/elf64.fmx) | M3 · K8 | Minimal ELF64 `x86_64` executable validator and W^X `PT_LOAD` loader |
+| [`kernel/src/elf64.fmx`](kernel/src/elf64.fmx) | M3 · K8 & Compat L1 (`#23`) | Pure-Fermix static ELF64 (`ET_EXEC`/`ET_DYN`) validator and multi-segment W^X `PT_LOAD` planner with overflow-safe bounds & canonical user-VA enforcement |
 | [`kernel/src/domain_drv.fmx`](kernel/src/domain_drv.fmx) | M3 · K9 & #11 D1–D3 | Pluggable `IsolationDomain` (`BareMetal` / `Hardware` / `Language`) and `"FMX1"` resilient ABI live kernel driver hot-upgrade |
 | [`kernel/src/proc.fmx`](kernel/src/proc.fmx) | M4 · K10 | Per-process independent `CR3`/PML4 multi-process lifecycle (`spawn`, `exit`, `wait`), zero-ambient-inheritance `CapTable`, attenuated parent-to-child grants, and capability-gated IPC |
 | [`kernel/src/vfs.fmx`](kernel/src/vfs.fmx) | M4 · K11 | Capability-only VFS (`open_at(dir_cap, rel_path)` with zero global `/`) and persistent block filesystem (`FMXFS001`) over VirtIO-blk (`VIRTIO_BLK_T_IN`/`OUT`) enforcing `DirCap` confinement and monotonic rights |
@@ -53,6 +53,7 @@ Following the classic GNU architectural split, `fermix-lang` separates the compi
 | [`kernel/src/fmxpkg.fmx`](kernel/src/fmxpkg.fmx) | Assets P1 (`#27`) | Pure-Fermix arch-independent `FMXPKG1\0` read-only asset bundle zero-copy parser (8-byte aligned payloads, pre-sorted `O(log N)` TOC binary search, IEEE CRC-32 validation, and bare-metal `fermix_fmxpkg_self_test`) |
 | [`kernel/src/panel.fmx`](kernel/src/panel.fmx) | Mini-Xfce D2 (`#20`) | Pure-Fermix 30px top-bar panel service (`FbPanelLayout`, 4 app launcher slots, up to 8 synced window tabs, 4P+4LPE core/RAM & USB/HID telemetry, clock ticks, and deterministic `panel_hit_test`) |
 | [`kernel/src/terminal.fmx`](kernel/src/terminal.fmx) | Mini-Xfce D2 (`#20`) | Pure-Fermix windowed UTF-8 capability terminal (`FbTermViewport` maximized & floating modes, 64-line scrollback ring, UTF-8 line editing/backspace/wrapping, and capability-scoped `help`/`caps`/`ls @docs`/`sysinfo`/`clear` with zero ambient `/`) |
+| [`kernel/src/host_bridge.fmx`](kernel/src/host_bridge.fmx) | Compat L3 (`#23`) | Pure-Fermix zero-copy `fmx-bridge` Host-Bridge IPC state machine (`BridgeFrame`, `spsc.fmx`-aligned TX/RX rings, `CapTable` generational revocation, explicit per-guest scopes `@guest-share`/`@clipboard`/`@display`, IEEE CRC-32, and multi-guest Linux L3a + Windows L3b isolation) |
 
 ## Quick Start (Linux / WSL with GCC & QEMU)
 

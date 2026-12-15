@@ -38,7 +38,7 @@
 | [`kernel/src/spsc.fmx`](kernel/src/spsc.fmx) | M2 · K6 | 集成自 `fermix-wheels`（`fmx_spsc`）的无锁 SPSC 环形缓冲（`CAP = 64`） |
 | [`kernel/src/virtio.fmx`](kernel/src/virtio.fmx) | M2 · K6 | VirtIO 1.0 现代块设备驱动（`virtio-blk-pci`，`@bitfield`、类型化 `@mmio`、有界轮询与 SPSC DMA 协同） |
 | [`kernel/src/cap.fmx`](kernel/src/cap.fmx) | M3 · #11 C1–C4 | 纯能力安全内核（无 `uid`/`root`、`CapTable` 单调衰减、`sink` 显式移交、O(1) 代际吊销、`DirCap` 逃逸截断、一次性提权即焚） |
-| [`kernel/src/elf64.fmx`](kernel/src/elf64.fmx) | M3 · K8 | 最小 ELF64 `x86_64` 可执行文件校验与 W^X `PT_LOAD` 加载器 |
+| [`kernel/src/elf64.fmx`](kernel/src/elf64.fmx) | M3 · K8 & 兼容 L1（`#23`） | 纯 Fermix 静态 ELF64（`ET_EXEC`/`ET_DYN`）校验与多段 W^X `PT_LOAD` 规划器（防整数溢出边界校验与规范用户态地址空间隔离） |
 | [`kernel/src/domain_drv.fmx`](kernel/src/domain_drv.fmx) | M3 · K9 & #11 D1–D3 | 可插拔 `IsolationDomain`（`BareMetal` / `Hardware` / `Language`）与 `"FMX1"` 弹性 ABI 驱动在线热升级 |
 | [`kernel/src/proc.fmx`](kernel/src/proc.fmx) | M4 · K10 | 每进程独立 `CR3`/PML4 多进程生命周期（`spawn` / `exit` / `wait`）、零环境继承 `CapTable`、单调衰减显式授权与能力门控跨进程 IPC |
 | [`kernel/src/vfs.fmx`](kernel/src/vfs.fmx) | M4 · K11 | 纯能力 VFS（仅 `open_at(dir_cap, rel_path)`、零全局 `/`）与基于 VirtIO-blk（`VIRTIO_BLK_T_IN`/`OUT`）的持久化块文件系统（`FMXFS001`），强制 `DirCap` 路径防逃逸与单调权限校验 |
@@ -53,6 +53,7 @@
 | [`kernel/src/fmxpkg.fmx`](kernel/src/fmxpkg.fmx) | 资源包 P1（`#27`） | 纯 Fermix 架构无关 `FMXPKG1\0` 只读资源包零拷贝解析器（严格 8 字节对齐、预排序 `O(log N)` 二分查找 TOC、标准 IEEE CRC-32 全包校验与裸机自检 `fermix_fmxpkg_self_test`） |
 | [`kernel/src/panel.fmx`](kernel/src/panel.fmx) | Mini-Xfce D2（`#20`） | 纯 Fermix 30px 顶部面板服务（`FbPanelLayout`、4 个快捷启动器、最多 8 个同步窗口标签、4P+4LPE 负载/内存与 USB/HID 状态遥测、时钟滴答及确定性 `panel_hit_test`） |
 | [`kernel/src/terminal.fmx`](kernel/src/terminal.fmx) | Mini-Xfce D2（`#20`） | 纯 Fermix 窗口化 UTF-8 纯能力终端引擎（`FbTermViewport` 最大化/浮动双视口、64 行滚屏环形历史、UTF-8 多字节退格与自动换行，以及零全局 `/` 的 `help`/`caps`/`ls @docs`/`sysinfo`/`clear` 能力命令分发） |
+| [`kernel/src/host_bridge.fmx`](kernel/src/host_bridge.fmx) | 兼容 L3（`#23`） | 纯 Fermix 零拷贝 `fmx-bridge` 宿主桥 IPC 状态机（`BridgeFrame`、对齐 `spsc.fmx` 的有界 TX/RX 环、`CapTable` 代际吊销、显式每 Guest 能力域 `@guest-share`/`@clipboard`/`@display`、IEEE CRC-32 校验与 Linux L3a + Windows L3b 多系统并发隔离） |
 
 ## 快速开始（Linux / WSL，需 GCC 与 QEMU）
 

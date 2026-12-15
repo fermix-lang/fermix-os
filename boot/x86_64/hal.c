@@ -21,6 +21,7 @@
 #include "cap.h"
 #include "domain_drv.h"
 #include "elf64.h"
+#include "host_bridge.h"
 #include "shell.h"
 #include "smp.h"
 #include "vfs.h"
@@ -3222,6 +3223,26 @@ void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
         fermix_os_panic("D2 TERMINAL self-test failed");
     }
     fermix_os_serial_write("[fermix-os] D2 TERMINAL ok | viewports=2 utf8_bs=1 scrollback=64 cap_cmds=5 no_root=1 PASS\n");
+
+    /* Issue #23 · L1: Pure-Fermix static ELF64 validator & multi-segment planner self-test */
+    int64_t elf64_st_rc = fermix_elf64_self_test();
+    if (elf64_st_rc != 0) {
+        fermix_os_serial_write("[fermix-os] L1 ELF64 self_test FAILED rc=");
+        serial_write_i64(elf64_st_rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("L1 ELF64 self-test failed");
+    }
+    fermix_os_serial_write("[fermix-os] L1 ELF64 ok | et_exec=1 et_dyn=1 wx_reject=1 user_va=1 phdr_oob=1 PASS\n");
+
+    /* Issue #23 · L3: Pure-Fermix zero-copy Host-Bridge IPC state machine self-test */
+    int64_t bridge_rc = fermix_host_bridge_self_test();
+    if (bridge_rc != 0) {
+        fermix_os_serial_write("[fermix-os] L3 HOST_BRIDGE self_test FAILED rc=");
+        serial_write_i64(bridge_rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("L3 HOST_BRIDGE self-test failed");
+    }
+    fermix_os_serial_write("[fermix-os] L3 HOST_BRIDGE ok | guests=2 cap_gate=1 no_root=1 crc32=1 revoke=1 PASS\n");
 
     /* Issue #27 · P2: Unified Multiboot (ptr, len) slice -> fmxpkg.fmx + vfs.fmx `@assets` */
     init_and_verify_p2_fmxpkg_assets();

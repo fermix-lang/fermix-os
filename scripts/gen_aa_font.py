@@ -88,7 +88,7 @@ def collect_codepoints(root: Path) -> list[int]:
     for ch in EXTRA_UI_CHARS:
         cps.add(ord(ch))
     cps.update(extract_zh16_bin_codepoints(root / "assets" / "fonts" / "zh16.bin"))
-    cps.update(extract_c_string_codepoints(root / "boot" / "uefi_x86_64" / "efi_boot.c"))
+    cps.update(extract_c_string_codepoints(root / "hal" / "uefi_boot.fmx"))
     return sorted(cps)
 
 

@@ -35,7 +35,9 @@ UEFI_KERNEL_MODULES: tuple[str, ...] = (
 )
 
 UEFI_HAL_MODULES: tuple[str, ...] = (
+    "uefi_abi",
     "xhci",
+    "uefi_boot",
 )
 
 EXPECTED_UEFI_SERIAL_MARKERS: tuple[str, ...] = (
@@ -188,7 +190,6 @@ def build_uefi_iso(fermix_dir: Path | None = None, requested_cc: str | None = No
     for d in (uefi_build, gen_dir, efi_boot_dir):
         d.mkdir(parents=True, exist_ok=True)
 
-    trap_hdr = ROOT / "boot" / "uefi_x86_64" / "uefi_trap.h"
     uefi_cflags = [
         clang_bin,
         "-target",
@@ -197,6 +198,7 @@ def build_uefi_iso(fermix_dir: Path | None = None, requested_cc: str | None = No
         "-O2",
         "-fwrapv",
         "-ffreestanding",
+        "-fno-builtin",
         "-fno-stack-protector",
         "-mno-red-zone",
         "-mno-stack-arg-probe",
@@ -231,8 +233,6 @@ def build_uefi_iso(fermix_dir: Path | None = None, requested_cc: str | None = No
         run_cmd(
             [
                 *uefi_cflags,
-                "-include",
-                str(trap_hdr),
                 f"-I{gen_dir}",
                 "-c",
                 str(out_c),
@@ -268,8 +268,6 @@ def build_uefi_iso(fermix_dir: Path | None = None, requested_cc: str | None = No
         run_cmd(
             [
                 *uefi_cflags,
-                "-include",
-                str(trap_hdr),
                 f"-I{gen_dir}",
                 "-c",
                 str(out_c),
@@ -282,7 +280,6 @@ def build_uefi_iso(fermix_dir: Path | None = None, requested_cc: str | None = No
 
     boot_dir = ROOT / "boot" / "uefi_x86_64"
     tramp_o = uefi_build / "uefi_ap_tramp.o"
-    efi_boot_o = uefi_build / "efi_boot.o"
 
     print("[fermix-uefi] assembling relocatable UEFI AP trampoline...")
     run_cmd(
@@ -297,20 +294,7 @@ def build_uefi_iso(fermix_dir: Path | None = None, requested_cc: str | None = No
         ],
         cwd=ROOT,
     )
-    print("[fermix-uefi] compiling UEFI bootloader...")
-    run_cmd(
-        [
-            *uefi_cflags,
-            f"-I{boot_dir}",
-            f"-I{gen_dir}",
-            "-c",
-            str(boot_dir / "efi_boot.c"),
-            "-o",
-            str(efi_boot_o),
-        ],
-        cwd=ROOT,
-    )
-    objs.extend([tramp_o, efi_boot_o])
+    objs.append(tramp_o)
 
     bootx64_efi = efi_boot_dir / "BOOTX64.EFI"
     print("[fermix-uefi] linking PE32+ EFI/BOOT/BOOTX64.EFI via lld...")

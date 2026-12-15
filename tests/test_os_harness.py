@@ -185,21 +185,21 @@ class FermixOsHarnessTests(unittest.TestCase):
 
     def test_uefi_live_iso_layout_and_ppm_png_converter(self) -> None:
         for rel in (
-            "boot/uefi_x86_64/uefi_trap.h",
-            "boot/uefi_x86_64/uefi_types.h",
-            "boot/uefi_x86_64/uefi_fs.h",
             "assets/fonts/aa_noto_cjk15.bin",
             "assets/fonts/zh16.bin",
             "boot/uefi_x86_64/uefi_ap_tramp.S",
-            "boot/uefi_x86_64/xhci.h",
+            "hal/uefi_abi.fmx",
             "hal/xhci.fmx",
-            "boot/uefi_x86_64/efi_boot.c",
+            "hal/uefi_boot.fmx",
             "scripts/build_uefi_iso.py",
             "scripts/gen_aa_font.py",
         ):
             self.assertTrue((ROOT / rel).is_file(), f"Missing UEFI file: {rel}")
-        self.assertFalse((ROOT / "boot" / "uefi_x86_64" / "xhci.c").exists())
-        self.assertIn("xhci", uefi_build.UEFI_HAL_MODULES)
+        uefi_dir = ROOT / "boot" / "uefi_x86_64"
+        self.assertEqual(sorted(p.name for p in uefi_dir.glob("*.c")), [])
+        self.assertEqual(sorted(p.name for p in uefi_dir.glob("*.h")), [])
+        for mod in ("uefi_abi", "xhci", "uefi_boot"):
+            self.assertIn(mod, uefi_build.UEFI_HAL_MODULES)
         for mod in ("hybrid_sched", "hid", "fb", "wm_comp", "cap", "vfs", "shell"):
             self.assertIn(mod, uefi_build.UEFI_KERNEL_MODULES)
         self.assertTrue(
@@ -215,17 +215,20 @@ class FermixOsHarnessTests(unittest.TestCase):
         self.assertEqual(codepoints, sorted(set(codepoints)))
         defined_set = set(codepoints)
 
-        boot_text = (ROOT / "boot" / "uefi_x86_64" / "efi_boot.c").read_text(encoding="utf-8")
+        boot_text = (ROOT / "hal" / "uefi_boot.fmx").read_text(encoding="utf-8")
         used_cjk: set[int] = set()
         for match in re.finditer(r'"((?:[^"\\]|\\.)*)"', boot_text):
             lit = match.group(1)
-            if "\\x" not in lit:
-                continue
-            decoded = lit.encode("latin1").decode("unicode_escape").encode("latin1").decode("utf-8")
+            if "\\x" in lit:
+                decoded = (
+                    lit.encode("latin1").decode("unicode_escape").encode("latin1").decode("utf-8")
+                )
+            else:
+                decoded = lit
             for ch in decoded:
                 if ord(ch) > 0x7F:
                     used_cjk.add(ord(ch))
-        self.assertTrue(used_cjk, "Expected UTF-8 CJK UI strings in efi_boot.c")
+        self.assertTrue(used_cjk, "Expected UTF-8 CJK UI strings in hal/uefi_boot.fmx")
         self.assertEqual(sorted(used_cjk - defined_set), [])
 
         with tempfile.TemporaryDirectory() as td:
@@ -355,6 +358,21 @@ class FermixOsHarnessTests(unittest.TestCase):
             (root / "hal" / "bad.c").write_text("int x;\n", encoding="utf-8")
             errs = gov.check_hal_fmx_governance(root)
             self.assertTrue(any("hal/bad.c" in e for e in errs), errs)
+            (root / "hal" / "bad.c").unlink()
+
+            # C and H files under boot/uefi_x86_64/ must be rejected (0-C UEFI target)
+            (root / "boot" / "uefi_x86_64").mkdir(parents=True)
+            (root / "boot" / "uefi_x86_64" / "uefi_ap_tramp.S").write_text(
+                ".globl uefi_ap_tramp_start\n", encoding="utf-8"
+            )
+            self.assertEqual(gov.check_hal_fmx_governance(root), [])
+            (root / "boot" / "uefi_x86_64" / "legacy.c").write_text("int y;\n", encoding="utf-8")
+            (root / "boot" / "uefi_x86_64" / "legacy.h").write_text(
+                "#pragma once\n", encoding="utf-8"
+            )
+            u_errs = gov.check_hal_fmx_governance(root)
+            self.assertTrue(any("boot/uefi_x86_64/legacy.c" in e for e in u_errs), u_errs)
+            self.assertTrue(any("boot/uefi_x86_64/legacy.h" in e for e in u_errs), u_errs)
 
             # raw(Asm) under kernel/src/ must still be rejected
             (root / "kernel" / "src" / "bad.fmx").write_text(

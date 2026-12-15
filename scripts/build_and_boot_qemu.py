@@ -39,6 +39,7 @@ KERNEL_MODULES: tuple[str, ...] = (
     "panel",
     "terminal",
     "host_bridge",
+    "filer",
     "kmain",
 )
 
@@ -73,6 +74,7 @@ EXPECTED_SERIAL_LINES: tuple[str, ...] = (
     "[fermix-os] D2 TERMINAL ok | viewports=2 utf8_bs=1 scrollback=64 cap_cmds=5 no_root=1 PASS",
     "[fermix-os] L1 ELF64 ok | et_exec=1 et_dyn=1 wx_reject=1 user_va=1 phdr_oob=1 PASS",
     "[fermix-os] L3 HOST_BRIDGE ok | guests=2 cap_gate=1 no_root=1 crc32=1 revoke=1 PASS",
+    "[fermix-os] D3 FILER ok | caps=4 ro_dual=1 no_root=1 traversal_deny=1 tmp_rw=1 PASS",
 
     "[fermix-os] P2 FMXPKG @assets ok | source=multiboot entries=3 "
     "aa_glyphs=419 zh16_glyphs=257 ro_cap=1 PASS",

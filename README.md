@@ -54,6 +54,7 @@ Following the classic GNU architectural split, `fermix-lang` separates the compi
 | [`kernel/src/panel.fmx`](kernel/src/panel.fmx) | Mini-Xfce D2 (`#20`) | Pure-Fermix 30px top-bar panel service (`FbPanelLayout`, 4 app launcher slots, up to 8 synced window tabs, 4P+4LPE core/RAM & USB/HID telemetry, clock ticks, and deterministic `panel_hit_test`) |
 | [`kernel/src/terminal.fmx`](kernel/src/terminal.fmx) | Mini-Xfce D2 (`#20`) | Pure-Fermix windowed UTF-8 capability terminal (`FbTermViewport` maximized & floating modes, 64-line scrollback ring, UTF-8 line editing/backspace/wrapping, and capability-scoped `help`/`caps`/`ls @docs`/`sysinfo`/`clear` with zero ambient `/`) |
 | [`kernel/src/host_bridge.fmx`](kernel/src/host_bridge.fmx) | Compat L3 (`#23`) | Pure-Fermix zero-copy `fmx-bridge` Host-Bridge IPC state machine (`BridgeFrame`, `spsc.fmx`-aligned TX/RX rings, `CapTable` generational revocation, explicit per-guest scopes `@guest-share`/`@clipboard`/`@display`, IEEE CRC-32, and multi-guest Linux L3a + Windows L3b isolation) |
+| [`kernel/src/filer.fmx`](kernel/src/filer.fmx) | Mini-Xfce D3 (`#20`) | Pure-Fermix Thunar-style capability graphical file manager (explicit sidebar handles `@docs`/`@docs:ro`/`@tmp`/`@assets` with zero ambient `/`, dual-layer UI + kernel read-only enforcement via `filer_can_write`, confined path checks, and `fermix_filer_self_test`) |
 
 ## Quick Start (Linux / WSL with GCC & QEMU)
 

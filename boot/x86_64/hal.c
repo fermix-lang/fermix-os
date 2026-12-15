@@ -28,6 +28,7 @@
 #include "fmxpkg.h"
 #include "panel.h"
 #include "terminal.h"
+#include "filer.h"
 #include "virtio.h"
 #include "virtio_net.h"
 #include "vmm.h"
@@ -3436,6 +3437,16 @@ void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
         fermix_os_panic("L3 HOST_BRIDGE self-test failed");
     }
     fermix_os_serial_write("[fermix-os] L3 HOST_BRIDGE ok | guests=2 cap_gate=1 no_root=1 crc32=1 revoke=1 PASS\n");
+
+    /* Issue #20 · D3: Pure-Fermix Thunar-style capability graphical file manager self-test */
+    int64_t filer_rc = fermix_filer_self_test();
+    if (filer_rc != 0) {
+        fermix_os_serial_write("[fermix-os] D3 FILER self_test FAILED rc=");
+        serial_write_i64(filer_rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("D3 FILER self-test failed");
+    }
+    fermix_os_serial_write("[fermix-os] D3 FILER ok | caps=4 ro_dual=1 no_root=1 traversal_deny=1 tmp_rw=1 PASS\n");
 
     /* Issue #27 · P2: Unified Multiboot (ptr, len) slice -> fmxpkg.fmx + vfs.fmx `@assets` */
     init_and_verify_p2_fmxpkg_assets();

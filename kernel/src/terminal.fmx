@@ -38,6 +38,8 @@ const TERM_CMD_CAPS: i64 = 2;
 const TERM_CMD_LS: i64 = 3;
 const TERM_CMD_SYSINFO: i64 = 4;
 const TERM_CMD_CLEAR: i64 = 5;
+const TERM_CMD_RUN_L1: i64 = 6;
+const TERM_CMD_HOT_UPGRADE: i64 = 7;
 
 const TERM_ERR_EMPTY: i64 = -1;
 const TERM_ERR_UNKNOWN_CMD: i64 = -2;
@@ -95,6 +97,7 @@ pub resilient struct TerminalState {
     // Command telemetry
     cmd_executed: i64,
     last_cmd_rc: i64,
+    last_ls_cap_idx: i64,
     dirty: i64,
 }
 
@@ -211,6 +214,7 @@ export "C" fn fermix_term_init(
     t.wrap_count = 0;
     t.cmd_executed = 0;
     t.last_cmd_rc = TERM_CMD_NONE;
+    t.last_ls_cap_idx = -1;
     t.dirty = 1;
 
     var i: i64 = 0;
@@ -609,6 +613,7 @@ export "C" fn fermix_term_dispatch_cmd(inout t: TerminalState) -> i64 {
     let arg_len: i64 = pos - arg_start;
 
     var rc: i64 = TERM_ERR_UNKNOWN_CMD;
+    t.last_ls_cap_idx = -1;
 
     // Reject `sudo` physically (115, 117, 100, 111)
     if eq_input_token(inout t, cmd_start, cmd_len, 115, 117, 100, 111, 0, 0, 0, 4) == 1 {
@@ -656,11 +661,22 @@ export "C" fn fermix_term_dispatch_cmd(inout t: TerminalState) -> i64 {
                 push_short_tag(inout t, TERM_KIND_ERR, 68, 69, 78, 73, 69, 68, 0, 0, 6);
                 rc = TERM_ERR_DENIED;
             } else {
-                push_short_tag(inout t, TERM_KIND_OK, 76, 83, 95, 68, 79, 67, 83, 0, 7);
+                t.last_ls_cap_idx = cap_idx;
+                push_short_tag(inout t, TERM_KIND_OK, 76, 83, 95, 79, 75, 0, 0, 0, 5);
                 t.cmd_executed = t.cmd_executed + 1;
                 rc = TERM_CMD_LS;
             }
         }
+    } else if eq_input_token(inout t, cmd_start, cmd_len, 114, 117, 110, 45, 108, 49, 0, 6) == 1 {
+        // `run-l1` — L1 static ELF64 W^X validation & status
+        push_short_tag(inout t, TERM_KIND_OK, 76, 49, 95, 79, 75, 0, 0, 0, 5);
+        t.cmd_executed = t.cmd_executed + 1;
+        rc = TERM_CMD_RUN_L1;
+    } else if cmd_len == 11 && eq_input_token(inout t, cmd_start, 7, 104, 111, 116, 45, 117, 112, 103, 7) == 1 && eq_input_token(inout t, cmd_start + 7, 4, 114, 97, 100, 101, 0, 0, 0, 4) == 1 {
+        // `hot-upgrade` — D4 "FMX1" resilient VWT live version bump
+        push_short_tag(inout t, TERM_KIND_OK, 70, 77, 88, 49, 95, 79, 75, 0, 7);
+        t.cmd_executed = t.cmd_executed + 1;
+        rc = TERM_CMD_HOT_UPGRADE;
     } else {
         push_short_tag(inout t, TERM_KIND_ERR, 85, 78, 75, 95, 67, 77, 68, 0, 7);
         rc = TERM_ERR_UNKNOWN_CMD;
@@ -802,6 +818,31 @@ export "C" fn fermix_terminal_self_test() -> i64 {
     if fermix_term_dispatch_cmd(inout term) != TERM_CMD_SYSINFO {
         return -26;
     }
+    // `run-l1`
+    fermix_term_input_byte(inout term, 114);
+    fermix_term_input_byte(inout term, 117);
+    fermix_term_input_byte(inout term, 110);
+    fermix_term_input_byte(inout term, 45);
+    fermix_term_input_byte(inout term, 108);
+    fermix_term_input_byte(inout term, 49);
+    if fermix_term_dispatch_cmd(inout term) != TERM_CMD_RUN_L1 {
+        return -36;
+    }
+    // `hot-upgrade`
+    fermix_term_input_byte(inout term, 104);
+    fermix_term_input_byte(inout term, 111);
+    fermix_term_input_byte(inout term, 116);
+    fermix_term_input_byte(inout term, 45);
+    fermix_term_input_byte(inout term, 117);
+    fermix_term_input_byte(inout term, 112);
+    fermix_term_input_byte(inout term, 103);
+    fermix_term_input_byte(inout term, 114);
+    fermix_term_input_byte(inout term, 97);
+    fermix_term_input_byte(inout term, 100);
+    fermix_term_input_byte(inout term, 101);
+    if fermix_term_dispatch_cmd(inout term) != TERM_CMD_HOT_UPGRADE {
+        return -37;
+    }
 
     // 7. Zero ambient root `/` and zero `sudo` enforcement
     // `ls /` -> TERM_ERR_NO_AMBIENT_ROOT
@@ -863,7 +904,7 @@ export "C" fn fermix_terminal_self_test() -> i64 {
     if fermix_term_dispatch_cmd(inout term) != TERM_CMD_CLEAR || term.ring_count != 0 || term.scroll_offset != 0 {
         return -34;
     }
-    if term.cmd_executed != 5 {
+    if term.cmd_executed != 7 {
         return -35;
     }
     return 0;

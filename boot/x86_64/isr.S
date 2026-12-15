@@ -71,6 +71,7 @@ isr_stub_default:
     jmp isr_common_stub
 
 isr_common_stub:
+    cld
     pushq %r15
     pushq %r14
     pushq %r13
@@ -115,6 +116,7 @@ isr_common_stub:
 /* IDT vector 32: 8259 PIC Master IRQ0 (PIT Channel 0 periodic timer). */
 .global irq0_stub
 irq0_stub:
+    cld
     pushq %r15
     pushq %r14
     pushq %r13
@@ -156,6 +158,7 @@ irq0_stub:
 /* IDT vector 48 (0x30): Local APIC Periodic Timer IRQ. */
 .global apic_timer_stub
 apic_timer_stub:
+    cld
     pushq %r15
     pushq %r14
     pushq %r13
@@ -316,6 +319,7 @@ hal_enter_ring3:
  */
 .global syscall_entry
 syscall_entry:
+    cld
     movq %rsp, g_ring3_user_rsp(%rip)
     movq g_syscall_stack_top(%rip), %rsp
 
@@ -364,8 +368,23 @@ syscall_entry:
     popq %rbp
     popq %r11
     popq %rcx
+
+    /* CVE-2012-0217 mitigation: validate canonical lower-half user RIP
+     * (%rcx < 0x0000800000000000) before sysretq; otherwise fall back to iretq. */
+    movq %rcx, %rdx
+    shrq $47, %rdx
+    testq %rdx, %rdx
+    jnz 2f
+
     movq g_ring3_user_rsp(%rip), %rsp
     sysretq
+2:
+    pushq $0x1B                  /* User SS (g_gdt[3] | RPL=3) */
+    pushq g_ring3_user_rsp(%rip) /* User RSP */
+    pushq %r11                   /* User RFLAGS */
+    pushq $0x23                  /* User CS (g_gdt[4] | RPL=3) */
+    pushq %rcx                   /* User RIP */
+    iretq
 
 .section .rodata
 .align 8

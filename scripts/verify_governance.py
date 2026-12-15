@@ -34,6 +34,8 @@ REQUIRED_FILES: tuple[str, ...] = (
 FORBIDDEN_KERNEL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("raw(FFI)", re.compile(r"\braw\s*\(\s*FFI\s*\)")),
     ("using(FFI)", re.compile(r"\busing\s*\(\s*FFI\s*\)")),
+    ("raw(Asm)", re.compile(r"\braw\s*\(\s*Asm\s*\)")),
+    ("using(Asm)", re.compile(r"\busing\s*\(\s*Asm\s*\)")),
     ('extern "C"', re.compile(r'\bextern\s+"C"')),
     ("as *void", re.compile(r"\bas\s+\*void\b")),
 )
@@ -102,6 +104,25 @@ def check_toolchain_contract(root: Path = ROOT) -> list[str]:
     except (OSError, ValueError) as exc:
         return [f"Invalid TOOLCHAIN.toml: {exc}"]
     return []
+
+
+def check_hal_fmx_governance(root: Path = ROOT) -> list[str]:
+    """Verify the designated `hal/` Fermix HAL tier (raw(Asm)/raw(FFI)/MMIO allowed, no C)."""
+    errors: list[str] = []
+    hal_dir = root / "hal"
+    if not hal_dir.is_dir():
+        return ["Missing hal/ Fermix HAL directory."]
+    fmx_files = sorted(hal_dir.rglob("*.fmx"))
+    if not fmx_files:
+        errors.append("hal/ directory must contain at least one Fermix HAL module (*.fmx).")
+    for c_file in sorted(hal_dir.rglob("*.c")):
+        rel = c_file.relative_to(root).as_posix()
+        errors.append(f"{rel}: C source files are forbidden under hal/ (use Fermix *.fmx)")
+    if (root / "boot" / "uefi_x86_64" / "xhci.c").exists():
+        errors.append(
+            "boot/uefi_x86_64/xhci.c is forbidden after migration to hal/xhci.fmx (#37)."
+        )
+    return errors
 
 
 def check_kernel_fmx_hygiene(root: Path = ROOT) -> list[str]:
@@ -352,6 +373,7 @@ def main() -> int:
     all_errors.extend(check_required_and_forbidden_files())
     all_errors.extend(check_toolchain_contract())
     all_errors.extend(check_kernel_fmx_hygiene())
+    all_errors.extend(check_hal_fmx_governance())
     all_errors.extend(check_boot_asset_governance())
     all_errors.extend(check_actions_sha_pinning())
     all_errors.extend(check_doc_ssot_invariants())

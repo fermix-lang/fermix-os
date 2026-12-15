@@ -25,6 +25,7 @@
 #include "terminal.h"
 #include "vfs.h"
 #include "wm_comp.h"
+#include "uefi_desktop.h"
 
 /* Required by Clang PE32+ freestanding builds when structs are zeroed/copied */
 void *memset(void *dst, int c, size_t n) {
@@ -719,6 +720,7 @@ static void sb_put_u64(StrBuf *sb, uint64_t v) {
     while (n > 0) sb_putc(sb, tmp[--n]);
 }
 
+
 static void sb_put_u2(StrBuf *sb, uint64_t v) {
     sb_putc(sb, (char)('0' + ((v / 10ULL) % 10ULL)));
     sb_putc(sb, (char)('0' + (v % 10ULL)));
@@ -746,134 +748,18 @@ static VfsState g_vfs;
 static VfsAssetsMount g_assets_mnt;
 static FermixBootInfo g_boot_info;
 
-/* Runtime zero-copy font atlas pointers bound from FMXPKG `@assets` (EfiLoaderData). */
-static const AaGlyph *g_aa_glyphs = NULL;
+/* Pure-Fermix `uefi_desktop.fmx` renderer context & `@assets` font blob slice */
+static DesktopCtx g_desk;
+static const uint8_t k_empty_u8[1] = {0};
+static uint32_t g_dummy_vram[1] = {0};
+static const uint8_t *g_aa_blob = NULL;
+static size_t g_aa_blob_len = 0U;
 static uint32_t g_aa_glyph_count = 0U;
-static const uint8_t *g_aa_pixels = NULL;
-static uint32_t g_aa_pixel_bytes = 0U;
 static uint32_t g_zh16_glyph_count = 0U;
-
-/* Tiny emergency 8x8 ASCII font (95 * 8 = 760 bytes <= 2 KiB, rendered 8x16 on fallback).
- * Used ONLY when external `\fermix\assets\core.fmxpkg` is missing or fails CRC-32. */
-static const uint8_t FERMIX_EMERGENCY_ASCII_FONT[95][8] = {
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00},
-    {0x18,0x3C,0x3C,0x18,0x18,0x00,0x18,0x00},
-    {0x6C,0x6C,0x24,0x00,0x00,0x00,0x00,0x00},
-    {0x6C,0x6C,0xFE,0x6C,0xFE,0x6C,0x6C,0x00},
-    {0x18,0x7E,0xC0,0x7C,0x06,0xFC,0x18,0x00},
-    {0x00,0xC6,0xCC,0x18,0x30,0x66,0xC6,0x00},
-    {0x38,0x6C,0x38,0x76,0xDC,0xCC,0x76,0x00},
-    {0x18,0x18,0x30,0x00,0x00,0x00,0x00,0x00},
-    {0x0C,0x18,0x30,0x30,0x30,0x18,0x0C,0x00},
-    {0x30,0x18,0x0C,0x0C,0x0C,0x18,0x30,0x00},
-    {0x00,0x66,0x3C,0xFF,0x3C,0x66,0x00,0x00},
-    {0x00,0x18,0x18,0x7E,0x18,0x18,0x00,0x00},
-    {0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x30},
-    {0x00,0x00,0x00,0x7E,0x00,0x00,0x00,0x00},
-    {0x00,0x00,0x00,0x00,0x00,0x18,0x18,0x00},
-    {0x06,0x0C,0x18,0x30,0x60,0xC0,0x80,0x00},
-    {0x7C,0xC6,0xCE,0xDE,0xF6,0xE6,0x7C,0x00},
-    {0x18,0x38,0x18,0x18,0x18,0x18,0x7E,0x00},
-    {0x7C,0xC6,0x06,0x1C,0x30,0x66,0xFE,0x00},
-    {0x7C,0xC6,0x06,0x3C,0x06,0xC6,0x7C,0x00},
-    {0x1C,0x3C,0x6C,0xCC,0xFE,0x0C,0x1E,0x00},
-    {0xFE,0xC0,0xFC,0x06,0x06,0xC6,0x7C,0x00},
-    {0x38,0x60,0xC0,0xFC,0xC6,0xC6,0x7C,0x00},
-    {0xFE,0xC6,0x0C,0x18,0x30,0x30,0x30,0x00},
-    {0x7C,0xC6,0xC6,0x7C,0xC6,0xC6,0x7C,0x00},
-    {0x7C,0xC6,0xC6,0x7E,0x06,0x0C,0x78,0x00},
-    {0x00,0x18,0x18,0x00,0x00,0x18,0x18,0x00},
-    {0x00,0x18,0x18,0x00,0x00,0x18,0x18,0x30},
-    {0x0C,0x18,0x30,0x60,0x30,0x18,0x0C,0x00},
-    {0x00,0x00,0x7E,0x00,0x00,0x7E,0x00,0x00},
-    {0x60,0x30,0x18,0x0C,0x18,0x30,0x60,0x00},
-    {0x7C,0xC6,0x0C,0x18,0x18,0x00,0x18,0x00},
-    {0x7C,0xC6,0xDE,0xDE,0xDE,0xC0,0x78,0x00},
-    {0x38,0x6C,0xC6,0xFE,0xC6,0xC6,0xC6,0x00},
-    {0xFC,0x66,0x66,0x7C,0x66,0x66,0xFC,0x00},
-    {0x3C,0x66,0xC0,0xC0,0xC0,0x66,0x3C,0x00},
-    {0xF8,0x6C,0x66,0x66,0x66,0x6C,0xF8,0x00},
-    {0xFE,0x62,0x68,0x78,0x68,0x62,0xFE,0x00},
-    {0xFE,0x62,0x68,0x78,0x68,0x60,0xF0,0x00},
-    {0x3C,0x66,0xC0,0xC0,0xCE,0x66,0x3E,0x00},
-    {0xC6,0xC6,0xC6,0xFE,0xC6,0xC6,0xC6,0x00},
-    {0x3C,0x18,0x18,0x18,0x18,0x18,0x3C,0x00},
-    {0x1E,0x0C,0x0C,0x0C,0xCC,0xCC,0x78,0x00},
-    {0xE6,0x66,0x6C,0x78,0x6C,0x66,0xE6,0x00},
-    {0xF0,0x60,0x60,0x60,0x62,0x66,0xFE,0x00},
-    {0xC6,0xEE,0xFE,0xFE,0xD6,0xC6,0xC6,0x00},
-    {0xC6,0xE6,0xF6,0xDE,0xCE,0xC6,0xC6,0x00},
-    {0x7C,0xC6,0xC6,0xC6,0xC6,0xC6,0x7C,0x00},
-    {0xFC,0x66,0x66,0x7C,0x60,0x60,0xF0,0x00},
-    {0x7C,0xC6,0xC6,0xC6,0xD6,0xDE,0x7C,0x06},
-    {0xFC,0x66,0x66,0x7C,0x6C,0x66,0xE6,0x00},
-    {0x7C,0xC6,0x60,0x38,0x0C,0xC6,0x7C,0x00},
-    {0x7E,0x7E,0x5A,0x18,0x18,0x18,0x3C,0x00},
-    {0xC6,0xC6,0xC6,0xC6,0xC6,0xC6,0x7C,0x00},
-    {0xC6,0xC6,0xC6,0xC6,0x6C,0x38,0x10,0x00},
-    {0xC6,0xC6,0xC6,0xD6,0xFE,0xEE,0xC6,0x00},
-    {0xC6,0x6C,0x38,0x38,0x6C,0xC6,0xC6,0x00},
-    {0x66,0x66,0x66,0x3C,0x18,0x18,0x3C,0x00},
-    {0xFE,0xC6,0x8C,0x18,0x32,0x66,0xFE,0x00},
-    {0x3C,0x30,0x30,0x30,0x30,0x30,0x3C,0x00},
-    {0xC0,0x60,0x30,0x18,0x0C,0x06,0x02,0x00},
-    {0x3C,0x0C,0x0C,0x0C,0x0C,0x0C,0x3C,0x00},
-    {0x10,0x38,0x6C,0xC6,0x00,0x00,0x00,0x00},
-    {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0xFF},
-    {0x30,0x18,0x0C,0x00,0x00,0x00,0x00,0x00},
-    {0x00,0x00,0x78,0x0C,0x7C,0xCC,0x76,0x00},
-    {0xE0,0x60,0x7C,0x66,0x66,0x66,0xDC,0x00},
-    {0x00,0x00,0x7C,0xC6,0xC0,0xC6,0x7C,0x00},
-    {0x1C,0x0C,0x7C,0xCC,0xCC,0xCC,0x76,0x00},
-    {0x00,0x00,0x7C,0xC6,0xFE,0xC0,0x7C,0x00},
-    {0x38,0x6C,0x60,0xF8,0x60,0x60,0xF0,0x00},
-    {0x00,0x00,0x76,0xCC,0xCC,0x7C,0x0C,0xF8},
-    {0xE0,0x60,0x6C,0x76,0x66,0x66,0xE6,0x00},
-    {0x18,0x00,0x38,0x18,0x18,0x18,0x3C,0x00},
-    {0x06,0x00,0x0E,0x06,0x06,0x66,0x66,0x3C},
-    {0xE0,0x60,0x66,0x6C,0x78,0x6C,0xE6,0x00},
-    {0x38,0x18,0x18,0x18,0x18,0x18,0x3C,0x00},
-    {0x00,0x00,0xCC,0xFE,0xFE,0xD6,0xC6,0x00},
-    {0x00,0x00,0xDC,0x66,0x66,0x66,0x66,0x00},
-    {0x00,0x00,0x7C,0xC6,0xC6,0xC6,0x7C,0x00},
-    {0x00,0x00,0xDC,0x66,0x66,0x7C,0x60,0xF0},
-    {0x00,0x00,0x76,0xCC,0xCC,0x7C,0x0C,0x1E},
-    {0x00,0x00,0xDC,0x76,0x60,0x60,0xF0,0x00},
-    {0x00,0x00,0x7C,0xC0,0x7C,0x06,0xFC,0x00},
-    {0x30,0x30,0x7C,0x30,0x30,0x34,0x18,0x00},
-    {0x00,0x00,0xCC,0xCC,0xCC,0xCC,0x76,0x00},
-    {0x00,0x00,0xC6,0xC6,0x6C,0x38,0x10,0x00},
-    {0x00,0x00,0xC6,0xD6,0xFE,0xFE,0x6C,0x00},
-    {0x00,0x00,0xC6,0x6C,0x38,0x6C,0xC6,0x00},
-    {0x00,0x00,0xC6,0xC6,0xC6,0x7E,0x06,0xFC},
-    {0x00,0x00,0xFE,0x8C,0x18,0x32,0xFE,0x00},
-    {0x0E,0x18,0x18,0x70,0x18,0x18,0x0E,0x00},
-    {0x18,0x18,0x18,0x00,0x18,0x18,0x18,0x00},
-    {0x70,0x18,0x18,0x0E,0x18,0x18,0x70,0x00},
-    {0x76,0xDC,0x00,0x00,0x00,0x00,0x00,0x00},
-};
 
 static inline uint32_t uefi_read_le32(const uint8_t *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
            ((uint32_t)p[3] << 24);
-}
-
-static inline const AaGlyph *fermix_aa_lookup(uint32_t cp) {
-    if (!g_aa_glyphs || g_aa_glyph_count == 0U) return NULL;
-    if (cp >= 0x20U && cp <= 0x7EU && (cp - 0x20U) < g_aa_glyph_count &&
-        g_aa_glyphs[cp - 0x20U].codepoint == cp) {
-        return &g_aa_glyphs[cp - 0x20U];
-    }
-    size_t lo = 0U;
-    size_t hi = (size_t)g_aa_glyph_count;
-    while (lo < hi) {
-        size_t mid = lo + ((hi - lo) >> 1);
-        uint32_t cur = g_aa_glyphs[mid].codepoint;
-        if (cur == cp) return &g_aa_glyphs[mid];
-        if (cur < cp) lo = mid + 1U;
-        else hi = mid;
-    }
-    return NULL;
 }
 
 static void uefi_load_fmxpkg_before_ebs(EFI_HANDLE ImageHandle, EFI_BOOT_SERVICES *bs,
@@ -980,10 +866,9 @@ static void uefi_load_fmxpkg_before_ebs(EFI_HANDLE ImageHandle, EFI_BOOT_SERVICE
 
 static void init_uefi_fmxpkg_assets(void) {
     fermix_vfs_assets_init(&g_assets_mnt);
-    g_aa_glyphs = NULL;
+    g_aa_blob = NULL;
+    g_aa_blob_len = 0U;
     g_aa_glyph_count = 0U;
-    g_aa_pixels = NULL;
-    g_aa_pixel_bytes = 0U;
     g_zh16_glyph_count = 0U;
 
     if (!g_boot_info.assets_valid || g_boot_info.assets_phys_addr == 0ULL ||
@@ -1010,18 +895,10 @@ static void init_uefi_fmxpkg_assets(void) {
         FmxPkgSliceBounds aa_b =
             fmxpkg_read_slice_bounds(pkg_ptr, pkg_len, k_path_aa, sizeof(k_path_aa) - 1U);
         if (aa_b.err == FmxPkgError_Ok && aa_b.valid == 1 && aa_b.len >= 24U) {
-            const uint8_t *aa = pkg_ptr + aa_b.offset;
-            if (aa[0] == 'F' && aa[1] == 'M' && aa[2] == 'X' && aa[3] == 'A' &&
-                aa[4] == 'A' && aa[5] == 'F' && aa[6] == 'T' && aa[7] == 0) {
-                uint32_t gcnt = uefi_read_le32(aa + 8);
-                uint32_t pbytes = uefi_read_le32(aa + 12);
-                uint64_t need = 24ULL + (uint64_t)gcnt * (uint64_t)sizeof(AaGlyph) + (uint64_t)pbytes;
-                if (gcnt > 0U && need <= (uint64_t)aa_b.len) {
-                    g_aa_glyphs = (const AaGlyph *)(aa + 24U);
-                    g_aa_glyph_count = gcnt;
-                    g_aa_pixels = aa + 24U + (size_t)gcnt * sizeof(AaGlyph);
-                    g_aa_pixel_bytes = pbytes;
-                }
+            g_aa_blob = pkg_ptr + aa_b.offset;
+            g_aa_blob_len = (size_t)aa_b.len;
+            if (fermix_desktop_bind_aa_font(&g_desk, g_aa_blob, g_aa_blob_len) > 0) {
+                g_aa_glyph_count = g_desk.aa_glyph_count;
             }
         }
     }
@@ -1075,40 +952,10 @@ static uint64_t g_ram_total_mb = 0;
 static int g_rtc_valid = 0;
 static uint32_t g_rtc_base_sec = 0; /* Seconds since midnight at boot */
 
-/* Mint Cinnamon UI State */
-static int g_start_menu_open = 0;
-static int g_start_menu_hover = -1; /* 0..4 app rows, 10..13 left fav rail */
-static int g_panel_hover_task = -1; /* 0..2 taskbar window slots */
-static char g_fm_preview[160];
-
 /* Window IDs managed by wm_comp.fmx */
 #define MINT_WIN_ID_TERM  1
 #define MINT_WIN_ID_MON   2
 #define MINT_WIN_ID_FILES 3
-
-/* Mint-Y-Dark Palette (Linux Mint Cinnamon 1:1) */
-#define MINT_PANEL_BG       0x222222U
-#define MINT_PANEL_BORDER   0x363636U
-#define MINT_PANEL_HOVER    0x353535U
-#define MINT_ACCENT_GREEN   0x8FA876U
-#define MINT_ACCENT_BRIGHT  0x92B372U
-#define MINT_ACCENT_BADGE   0x66A86BU
-#define MINT_HDR_FOCUSED    0x2F2F2FU
-#define MINT_HDR_UNFOCUSED  0x252525U
-#define MINT_WIN_BORDER     0x3E3E3EU
-#define MINT_WIN_BORDER_UF  0x2E2E2EU
-#define MINT_WIN_BG_TERM    0x1E1E1EU
-#define MINT_WIN_BG_APP     0x242424U
-#define MINT_SIDEBAR_BG     0x202020U
-#define MINT_CARD_BG        0x2B2B2BU
-#define MINT_CARD_BORDER    0x3A3A3AU
-#define MINT_TEXT_PRIMARY   0xEAEAEAU
-#define MINT_TEXT_SECONDARY 0xA8B0B5U
-#define MINT_TEXT_MUTED     0x7C8489U
-#define MINT_BTN_CIRCLE     0x3D3D3DU
-#define MINT_BTN_CLOSE_HOV  0xCC575DU
-#define MINT_WARN_AMBER     0xD99B26U
-#define MINT_ERR_CORAL      0xE05A47U
 
 static void put_le32(uint8_t *p, uint32_t v) {
     p[0] = (uint8_t)(v & 0xFFU);
@@ -1138,7 +985,7 @@ static void console_log_line(const char *s) {
 }
 
 /* =========================================================================
- * UEFI GOP RAM Backbuffer + Dirty-Rect `rep movsq` Compositor Engine
+ * Thin GOP Framebuffer Bridge -> Pure-Fermix `kernel/src/uefi_desktop.fmx`
  * ========================================================================= */
 static uint32_t *g_fb_vram = NULL;
 static uint32_t *g_backbuf = NULL;
@@ -1147,494 +994,16 @@ static uint32_t g_fb_w = 0;
 static uint32_t g_fb_h = 0;
 static uint32_t g_fb_stride = 0;
 static uint32_t g_fb_fmt = 1; /* 1=BGRX, 0=RGBX */
-static uint64_t g_present_count = 0;
+static size_t g_fb_pixels = 0;
 
-/* Cursor background save/restore (strictly from WB RAM Backbuffer, never reads VRAM!) */
-static uint32_t g_cursor_bg[24 * 36];
-static int g_cursor_drawn = 0;
-static int64_t g_cursor_saved_x = 0;
-static int64_t g_cursor_saved_y = 0;
-
-static inline uint32_t pack_rgb(uint32_t rgb) {
-    return fermix_fb_pack_color(g_fb_fmt, rgb);
+static inline const uint8_t *aa_blob_ptr(void) {
+    return g_aa_blob ? g_aa_blob : k_empty_u8;
 }
 
-static inline void blend_pixel_fast(uint32_t *dst_ptr, uint32_t fg_r, uint32_t fg_g,
-                                    uint32_t fg_b, uint32_t alpha255) {
-    if (alpha255 == 0U) return;
-    if (alpha255 >= 255U) {
-        if (g_fb_fmt == 0U) {
-            *dst_ptr = fg_r | (fg_g << 8) | (fg_b << 16);
-        } else {
-            *dst_ptr = fg_b | (fg_g << 8) | (fg_r << 16);
-        }
-        return;
-    }
-    uint32_t bg = *dst_ptr;
-    uint32_t bg_r, bg_g, bg_b;
-    if (g_fb_fmt == 0U) {
-        bg_r = bg & 0xFFU;
-        bg_g = (bg >> 8) & 0xFFU;
-        bg_b = (bg >> 16) & 0xFFU;
-    } else {
-        bg_b = bg & 0xFFU;
-        bg_g = (bg >> 8) & 0xFFU;
-        bg_r = (bg >> 16) & 0xFFU;
-    }
-    uint32_t inv = 255U - alpha255;
-    uint32_t r = (bg_r * inv + fg_r * alpha255 + 127U) / 255U;
-    uint32_t g = (bg_g * inv + fg_g * alpha255 + 127U) / 255U;
-    uint32_t b = (bg_b * inv + fg_b * alpha255 + 127U) / 255U;
-    if (g_fb_fmt == 0U) {
-        *dst_ptr = r | (g << 8) | (b << 16);
-    } else {
-        *dst_ptr = b | (g << 8) | (r << 16);
-    }
+static inline size_t aa_blob_len(void) {
+    return g_aa_blob ? g_aa_blob_len : 0U;
 }
 
-static inline void fb_mark_dirty(int64_t x, int64_t y, int64_t w, int64_t h) {
-    (void)fermix_fb_dirty_union(&g_dirty, (int64_t)g_fb_w, (int64_t)g_fb_h, x, y, w, h);
-}
-
-static int64_t g_clip_x0 = 0;
-static int64_t g_clip_y0 = 0;
-static int64_t g_clip_x1 = 0;
-static int64_t g_clip_y1 = 0;
-
-static void fb_reset_clip(void) {
-    g_clip_x0 = 0;
-    g_clip_y0 = 0;
-    g_clip_x1 = (int64_t)g_fb_w;
-    g_clip_y1 = (int64_t)g_fb_h;
-}
-
-static void fb_set_clip(int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > (int64_t)g_fb_w) x1 = (int64_t)g_fb_w;
-    if (y1 > (int64_t)g_fb_h) y1 = (int64_t)g_fb_h;
-    g_clip_x0 = x0;
-    g_clip_y0 = y0;
-    g_clip_x1 = x1;
-    g_clip_y1 = y1;
-}
-
-static void fb_present_rect(int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
-    if (!g_fb_vram || !g_backbuf) return;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > (int64_t)g_fb_w) x1 = (int64_t)g_fb_w;
-    if (y1 > (int64_t)g_fb_h) y1 = (int64_t)g_fb_h;
-    int64_t span_px = x1 - x0;
-    if (span_px <= 0 || y1 <= y0) return;
-
-    uint64_t qwords = (uint64_t)span_px >> 1;
-    int has_tail = (span_px & 1) != 0;
-
-    for (int64_t y = y0; y < y1; y++) {
-        size_t row_off = (size_t)y * (size_t)g_fb_stride + (size_t)x0;
-        uint32_t *dst = g_fb_vram + row_off;
-        const uint32_t *src = g_backbuf + row_off;
-        if (qwords > 0) {
-            void *d = dst;
-            const void *s = src;
-            uint64_t cnt = qwords;
-            __asm__ volatile("cld; rep movsq"
-                             : "+D"(d), "+S"(s), "+c"(cnt)
-                             :
-                             : "memory");
-        }
-        if (has_tail) {
-            dst[span_px - 1] = src[span_px - 1];
-        }
-    }
-    __asm__ volatile("sfence" : : : "memory");
-    g_present_count++;
-}
-
-static void fb_present(void) {
-    if (!g_fb_vram || !g_backbuf) return;
-    if (fermix_fb_dirty_is_empty(&g_dirty)) return;
-
-    int64_t x0 = g_dirty.x0;
-    int64_t y0 = g_dirty.y0;
-    int64_t x1 = g_dirty.x1;
-    int64_t y1 = g_dirty.y1;
-    if (x0 < 0) x0 = 0;
-    if (y0 < 0) y0 = 0;
-    if (x1 > (int64_t)g_fb_w) x1 = (int64_t)g_fb_w;
-    if (y1 > (int64_t)g_fb_h) y1 = (int64_t)g_fb_h;
-
-    int64_t span_px = x1 - x0;
-    if (span_px <= 0 || y1 <= y0) {
-        fermix_fb_dirty_reset(&g_dirty);
-        return;
-    }
-
-    uint64_t qwords = (uint64_t)span_px >> 1;
-    int has_tail = (span_px & 1) != 0;
-
-    for (int64_t y = y0; y < y1; y++) {
-        size_t row_off = (size_t)y * (size_t)g_fb_stride + (size_t)x0;
-        uint32_t *dst = g_fb_vram + row_off;
-        const uint32_t *src = g_backbuf + row_off;
-        if (qwords > 0) {
-            void *d = dst;
-            const void *s = src;
-            uint64_t cnt = qwords;
-            __asm__ volatile("cld; rep movsq"
-                             : "+D"(d), "+S"(s), "+c"(cnt)
-                             :
-                             : "memory");
-        }
-        if (has_tail) {
-            dst[span_px - 1] = src[span_px - 1];
-        }
-    }
-
-    __asm__ volatile("sfence" : : : "memory");
-    fermix_fb_dirty_reset(&g_dirty);
-    g_present_count++;
-}
-
-static void fb_fill_rect(int64_t x, int64_t y, int64_t w, int64_t h, uint32_t rgb) {
-    if (!g_render_buf || w <= 0 || h <= 0) return;
-    int64_t x1 = x + w;
-    int64_t y1 = y + h;
-    if (x < g_clip_x0) x = g_clip_x0;
-    if (y < g_clip_y0) y = g_clip_y0;
-    if (x1 > g_clip_x1) x1 = g_clip_x1;
-    if (y1 > g_clip_y1) y1 = g_clip_y1;
-    w = x1 - x;
-    h = y1 - y;
-    if (w <= 0 || h <= 0) return;
-
-    uint32_t px = pack_rgb(rgb);
-    uint64_t px2 = ((uint64_t)px << 32) | (uint64_t)px;
-    for (int64_t row = 0; row < h; row++) {
-        uint32_t *dst = g_render_buf + (size_t)(y + row) * (size_t)g_fb_stride + (size_t)x;
-        int64_t col = 0;
-        if ((((uintptr_t)dst) & 7U) != 0 && col < w) {
-            dst[col++] = px;
-        }
-        uint64_t *dst64 = (uint64_t *)(dst + col);
-        int64_t pairs = (w - col) >> 1;
-        for (int64_t k = 0; k < pairs; k++) {
-            dst64[k] = px2;
-        }
-        col += pairs * 2;
-        if (col < w) {
-            dst[col] = px;
-        }
-    }
-    fb_mark_dirty(x, y, w, h);
-}
-
-static void fb_fill_rect_alpha(int64_t x, int64_t y, int64_t w, int64_t h, uint32_t rgb,
-                               uint8_t alpha255) {
-    if (!g_render_buf || w <= 0 || h <= 0 || alpha255 == 0U) return;
-    int64_t x1 = x + w;
-    int64_t y1 = y + h;
-    if (x < g_clip_x0) x = g_clip_x0;
-    if (y < g_clip_y0) y = g_clip_y0;
-    if (x1 > g_clip_x1) x1 = g_clip_x1;
-    if (y1 > g_clip_y1) y1 = g_clip_y1;
-    if (x1 <= x || y1 <= y) return;
-
-    uint32_t fg_r = (rgb >> 16) & 0xFFU;
-    uint32_t fg_g = (rgb >> 8) & 0xFFU;
-    uint32_t fg_b = rgb & 0xFFU;
-    for (int64_t py = y; py < y1; py++) {
-        uint32_t *row = g_render_buf + (size_t)py * (size_t)g_fb_stride;
-        for (int64_t px = x; px < x1; px++) {
-            blend_pixel_fast(&row[px], fg_r, fg_g, fg_b, alpha255);
-        }
-    }
-    fb_mark_dirty(x, y, x1 - x, y1 - y);
-}
-
-static void fb_fill_circle(int64_t cx, int64_t cy, int64_t r, uint32_t rgb) {
-    if (!g_render_buf || r <= 0) return;
-    int64_t y0 = cy - r - 1;
-    int64_t y1 = cy + r + 1;
-    int64_t x0 = cx - r - 1;
-    int64_t x1 = cx + r + 1;
-    if (x0 < g_clip_x0) x0 = g_clip_x0;
-    if (y0 < g_clip_y0) y0 = g_clip_y0;
-    if (x1 > g_clip_x1) x1 = g_clip_x1;
-    if (y1 > g_clip_y1) y1 = g_clip_y1;
-    if (x1 <= x0 || y1 <= y0) return;
-
-    uint32_t fg_r = (rgb >> 16) & 0xFFU;
-    uint32_t fg_g = (rgb >> 8) & 0xFFU;
-    uint32_t fg_b = rgb & 0xFFU;
-    int64_t r_in2 = (r - 1) * (r - 1);
-    int64_t r_out2 = (r + 1) * (r + 1);
-    int64_t span = r_out2 - r_in2;
-    if (span < 1) span = 1;
-
-    for (int64_t py = y0; py < y1; py++) {
-        int64_t dy = py - cy;
-        int64_t dy2 = dy * dy;
-        uint32_t *row = g_render_buf + (size_t)py * (size_t)g_fb_stride;
-        for (int64_t px = x0; px < x1; px++) {
-            int64_t dx = px - cx;
-            int64_t d2 = dx * dx + dy2;
-            if (d2 <= r_in2) {
-                blend_pixel_fast(&row[px], fg_r, fg_g, fg_b, 255U);
-            } else if (d2 < r_out2) {
-                uint32_t a = (uint32_t)(((r_out2 - d2) * 255) / span);
-                blend_pixel_fast(&row[px], fg_r, fg_g, fg_b, a);
-            }
-        }
-    }
-    fb_mark_dirty(x0, y0, x1 - x0, y1 - y0);
-}
-
-static void fb_fill_rounded_rect(int64_t x, int64_t y, int64_t w, int64_t h, int64_t r,
-                                 uint32_t rgb) {
-    if (w <= 0 || h <= 0) return;
-    if (r <= 0) {
-        fb_fill_rect(x, y, w, h, rgb);
-        return;
-    }
-    if (r * 2 > w) r = w / 2;
-    if (r * 2 > h) r = h / 2;
-    fb_fill_rect(x + r, y, w - 2 * r, h, rgb);
-    fb_fill_rect(x, y + r, r, h - 2 * r, rgb);
-    fb_fill_rect(x + w - r, y + r, r, h - 2 * r, rgb);
-    fb_fill_circle(x + r, y + r, r, rgb);
-    fb_fill_circle(x + w - r - 1, y + r, r, rgb);
-    fb_fill_circle(x + r, y + h - r - 1, r, rgb);
-    fb_fill_circle(x + w - r - 1, y + h - r - 1, r, rgb);
-}
-
-/* =========================================================================
- * Crisp 4-Bit Grayscale Anti-Aliased Noto Sans CJK SC Text Renderer
- * - 1x (1280x800 QEMU): direct 1:1 per-pixel 4-bit alpha blending
- * - 2x (2880x1800 HiDPI): integer 2x bilinear upsampling of 4-bit alpha
- * ========================================================================= */
-static inline uint32_t aa_glyph_sample4(const AaGlyph *g, int64_t gx, int64_t gy) {
-    if (!g_aa_pixels || gx < 0 || gy < 0 || gx >= (int64_t)g->w || gy >= (int64_t)g->h) return 0U;
-    uint32_t idx = (uint32_t)(gy * (int64_t)g->w + gx);
-    uint32_t byte_off = g->data_off + (idx >> 1);
-    if (byte_off >= g_aa_pixel_bytes) return 0U;
-    uint8_t packed = g_aa_pixels[byte_off];
-    return (idx & 1U) ? (uint32_t)(packed & 0x0FU) : (uint32_t)(packed >> 4);
-}
-
-static void fb_draw_emergency_ascii(int64_t x, int64_t y, uint32_t cp, uint32_t fg_rgb, int64_t sc) {
-    if (!g_render_buf) return;
-    uint32_t ch = (cp >= 0x20U && cp <= 0x7EU) ? (cp - 0x20U) : ((uint32_t)'?' - 0x20U);
-    const uint8_t *rows = FERMIX_EMERGENCY_ASCII_FONT[ch];
-    for (int64_t r = 0; r < 8; r++) {
-        uint8_t bits = rows[r];
-        for (int64_t c = 0; c < 8; c++) {
-            if ((bits & (0x80U >> c)) == 0U) continue;
-            fb_fill_rect(x + c * sc, y + (r * 2 + 1) * sc, sc, 2 * sc, fg_rgb);
-        }
-    }
-}
-
-static void fb_draw_aa_glyph(int64_t x, int64_t y, const AaGlyph *g, uint32_t fg_rgb, int64_t sc) {
-    if (!g_render_buf || !g || g->w == 0 || g->h == 0) return;
-    uint32_t fg_r = (fg_rgb >> 16) & 0xFFU;
-    uint32_t fg_g = (fg_rgb >> 8) & 0xFFU;
-    uint32_t fg_b = fg_rgb & 0xFFU;
-
-    int64_t gx0 = x + (int64_t)g->xoff * sc;
-    int64_t gy0 = y + (int64_t)g->yoff * sc;
-    int64_t gw = (int64_t)g->w;
-    int64_t gh = (int64_t)g->h;
-
-    if (sc == 1) {
-        for (int64_t row = 0; row < gh; row++) {
-            int64_t py = gy0 + row;
-            if (py < g_clip_y0 || py >= g_clip_y1) continue;
-            uint32_t *dst = g_render_buf + (size_t)py * (size_t)g_fb_stride;
-            for (int64_t col = 0; col < gw; col++) {
-                int64_t px = gx0 + col;
-                if (px < g_clip_x0 || px >= g_clip_x1) continue;
-                uint32_t a4 = aa_glyph_sample4(g, col, row);
-                if (a4 == 0U) continue;
-                blend_pixel_fast(&dst[px], fg_r, fg_g, fg_b, a4 * 17U);
-            }
-        }
-        return;
-    }
-
-    /* Smooth integer bilinear upsampling for 2x+ HiDPI (e.g. 2880x1800 Lunar Lake) */
-    int64_t out_w = gw * sc;
-    int64_t out_h = gh * sc;
-    int64_t denom = sc * 2;
-    for (int64_t oy = 0; oy < out_h; oy++) {
-        int64_t py = gy0 + oy;
-        if (py < g_clip_y0 || py >= g_clip_y1) continue;
-        int64_t fy = oy * 2 + 1 - sc;
-        int64_t sy0 = (fy >= 0) ? (fy / denom) : 0;
-        int64_t sy1 = (sy0 + 1 < gh) ? (sy0 + 1) : (gh - 1);
-        int64_t wy1 = (fy >= 0) ? (fy % denom) : 0;
-        if (sy0 >= gh - 1) {
-            sy0 = gh - 1;
-            sy1 = gh - 1;
-            wy1 = 0;
-        }
-        int64_t wy0 = denom - wy1;
-        uint32_t *dst = g_render_buf + (size_t)py * (size_t)g_fb_stride;
-
-        for (int64_t ox = 0; ox < out_w; ox++) {
-            int64_t px = gx0 + ox;
-            if (px < g_clip_x0 || px >= g_clip_x1) continue;
-            int64_t fx = ox * 2 + 1 - sc;
-            int64_t sx0 = (fx >= 0) ? (fx / denom) : 0;
-            int64_t sx1 = (sx0 + 1 < gw) ? (sx0 + 1) : (gw - 1);
-            int64_t wx1 = (fx >= 0) ? (fx % denom) : 0;
-            if (sx0 >= gw - 1) {
-                sx0 = gw - 1;
-                sx1 = gw - 1;
-                wx1 = 0;
-            }
-            int64_t wx0 = denom - wx1;
-
-            uint32_t a00 = aa_glyph_sample4(g, sx0, sy0);
-            uint32_t a01 = aa_glyph_sample4(g, sx1, sy0);
-            uint32_t a10 = aa_glyph_sample4(g, sx0, sy1);
-            uint32_t a11 = aa_glyph_sample4(g, sx1, sy1);
-            uint32_t top = (uint32_t)wx0 * a00 + (uint32_t)wx1 * a01;
-            uint32_t bot = (uint32_t)wx0 * a10 + (uint32_t)wx1 * a11;
-            uint32_t area = (uint32_t)(denom * denom);
-            uint32_t a255 = (((uint32_t)wy0 * top + (uint32_t)wy1 * bot) * 17U + (area >> 1)) / area;
-            if (a255 == 0U) continue;
-            if (a255 > 255U) a255 = 255U;
-            blend_pixel_fast(&dst[px], fg_r, fg_g, fg_b, a255);
-        }
-    }
-}
-
-static uint32_t utf8_next_cp(const uint8_t **pp) {
-    const uint8_t *p = *pp;
-    uint8_t c0 = p[0];
-    if (c0 < 0x80U) {
-        *pp = p + 1;
-        return (uint32_t)c0;
-    }
-    if ((c0 & 0xE0U) == 0xC0U && p[1] != 0) {
-        *pp = p + 2;
-        return ((uint32_t)(c0 & 0x1FU) << 6) | (uint32_t)(p[1] & 0x3FU);
-    }
-    if ((c0 & 0xF0U) == 0xE0U && p[1] != 0 && p[2] != 0) {
-        *pp = p + 3;
-        return ((uint32_t)(c0 & 0x0FU) << 12) | ((uint32_t)(p[1] & 0x3FU) << 6) |
-               (uint32_t)(p[2] & 0x3FU);
-    }
-    if ((c0 & 0xF8U) == 0xF0U && p[1] != 0 && p[2] != 0 && p[3] != 0) {
-        *pp = p + 4;
-        return ((uint32_t)(c0 & 0x07U) << 18) | ((uint32_t)(p[1] & 0x3FU) << 12) |
-               ((uint32_t)(p[2] & 0x3FU) << 6) | (uint32_t)(p[3] & 0x3FU);
-    }
-    *pp = p + 1;
-    return (uint32_t)'?';
-}
-
-static int64_t fb_measure_utf8(const char *s, int64_t sc) {
-    if (!s) return 0;
-    int64_t w = 0;
-    const uint8_t *p = (const uint8_t *)s;
-    while (*p) {
-        uint32_t cp = utf8_next_cp(&p);
-        const AaGlyph *g = fermix_aa_lookup(cp);
-        if (g) {
-            w += (int64_t)g->advance * sc;
-        } else {
-            w += ((cp < 0x80U) ? 8 : 15) * sc;
-        }
-    }
-    return w;
-}
-
-static int64_t fb_draw_utf8(int64_t x, int64_t y, const char *s, uint32_t fg_rgb, int64_t sc) {
-    if (!g_render_buf || !s) return x;
-    int64_t start_x = x;
-    int64_t cx = x;
-    const uint8_t *p = (const uint8_t *)s;
-    while (*p) {
-        uint32_t cp = utf8_next_cp(&p);
-        const AaGlyph *g = fermix_aa_lookup(cp);
-        if (g) {
-            fb_draw_aa_glyph(cx, y, g, fg_rgb, sc);
-            cx += (int64_t)g->advance * sc;
-        } else {
-            const AaGlyph *q = fermix_aa_lookup((uint32_t)'?');
-            if (q) {
-                fb_draw_aa_glyph(cx, y, q, fg_rgb, sc);
-                cx += (int64_t)q->advance * sc;
-            } else {
-                fb_draw_emergency_ascii(cx, y, cp, fg_rgb, sc);
-                cx += 8 * sc;
-            }
-        }
-    }
-    if (cx > start_x) {
-        fb_mark_dirty(start_x, y, cx - start_x, FERMIX_AA_FONT_HEIGHT * sc);
-    }
-    return cx;
-}
-
-/* =========================================================================
- * Software Arrow Cursor (Zero VRAM Reads)
- * ========================================================================= */
-static void cursor_restore(void) {
-    if (!g_cursor_drawn || !g_render_buf) return;
-    int64_t sc = g_layout.scale;
-    int64_t cw = 12 * sc;
-    int64_t ch = 18 * sc;
-    for (int64_t dy = 0; dy < ch; dy++) {
-        int64_t py = g_cursor_saved_y + dy;
-        if (py < 0 || py >= (int64_t)g_fb_h) continue;
-        uint32_t *dst = g_render_buf + (size_t)py * (size_t)g_fb_stride;
-        for (int64_t dx = 0; dx < cw; dx++) {
-            int64_t px = g_cursor_saved_x + dx;
-            if (px < 0 || px >= (int64_t)g_fb_w) continue;
-            dst[px] = g_cursor_bg[dy * cw + dx];
-        }
-    }
-    fb_mark_dirty(g_cursor_saved_x, g_cursor_saved_y, cw, ch);
-    g_cursor_drawn = 0;
-}
-
-static void cursor_draw(int64_t cx, int64_t cy) {
-    if (!g_render_buf) return;
-    int64_t sc = g_layout.scale;
-    int64_t cw = 12 * sc;
-    int64_t ch = 18 * sc;
-    uint32_t col_border = pack_rgb(0x111111U);
-    uint32_t col_fill = pack_rgb(0xFFFFFFU);
-
-    g_cursor_saved_x = cx;
-    g_cursor_saved_y = cy;
-    for (int64_t dy = 0; dy < ch; dy++) {
-        int64_t py = cy + dy;
-        for (int64_t dx = 0; dx < cw; dx++) {
-            int64_t px = cx + dx;
-            uint32_t saved = 0;
-            if (px >= 0 && px < (int64_t)g_fb_w && py >= 0 && py < (int64_t)g_fb_h) {
-                saved = g_render_buf[(size_t)py * (size_t)g_fb_stride + (size_t)px];
-            }
-            g_cursor_bg[dy * cw + dx] = saved;
-            uint8_t k = fermix_fb_cursor_pixel(dx / sc, dy / sc);
-            if (k != 0 && px >= 0 && px < (int64_t)g_fb_w && py >= 0 && py < (int64_t)g_fb_h) {
-                g_render_buf[(size_t)py * (size_t)g_fb_stride + (size_t)px] =
-                    (k == 1) ? col_border : col_fill;
-            }
-        }
-    }
-    fb_mark_dirty(cx, cy, cw, ch);
-    g_cursor_drawn = 1;
-}
-
-/* =========================================================================
- * Mint-Y-Dark Desktop Wallpaper + Minimalist Centered Mint/Fermix Emblem
- * ========================================================================= */
 static inline int64_t mint_panel_height(void) {
     return 40 * g_layout.scale;
 }
@@ -1643,175 +1012,29 @@ static inline int64_t mint_panel_y(void) {
     return (int64_t)g_fb_h - mint_panel_height();
 }
 
-static void render_wallpaper_rect(int64_t rx0, int64_t ry0, int64_t rx1, int64_t ry1) {
+static void fb_present_rect(int64_t x0, int64_t y0, int64_t x1, int64_t y1) {
+    if (!g_fb_vram || !g_backbuf) return;
+    if (fermix_desktop_present_rect(&g_desk, g_fb_vram, g_fb_pixels, g_backbuf, g_fb_pixels, x0,
+                                    y0, x1, y1) > 0) {
+        __asm__ volatile("sfence" ::: "memory");
+    }
+}
+
+static void fb_present(void) {
+    if (!g_fb_vram || !g_backbuf) return;
+    if (fermix_desktop_present(&g_desk, g_fb_vram, g_fb_pixels, g_backbuf, g_fb_pixels) > 0) {
+        __asm__ volatile("sfence" ::: "memory");
+    }
+}
+
+static void cursor_restore(void) {
     if (!g_render_buf) return;
-    int64_t work_h = mint_panel_y();
-    if (rx0 < 0) rx0 = 0;
-    if (ry0 < 0) ry0 = 0;
-    if (rx1 > (int64_t)g_fb_w) rx1 = (int64_t)g_fb_w;
-    if (ry1 > work_h) ry1 = work_h;
-    if (rx1 <= rx0 || ry1 <= ry0) return;
-
-    int64_t w = (int64_t)g_fb_w;
-    int64_t cx = w / 2;
-    int64_t cy = work_h / 2;
-    int64_t max_r2 = (cx * cx) / 2 + (cy * cy) / 2;
-    if (max_r2 < 1) max_r2 = 1;
-
-    /* Smooth vertical + radial Mint-Y-Dark gradient (#182022 -> #1E2B27 -> #12181A) */
-    for (int64_t py = ry0; py < ry1; py++) {
-        int64_t t = (py * 256) / (work_h > 0 ? work_h : 1);
-        /* Base vertical lerp from #182022 (24,32,34) to #12181A (18,24,26) */
-        int64_t vr = 24 - (6 * t) / 256;
-        int64_t vg = 32 - (8 * t) / 256;
-        int64_t vb = 34 - (8 * t) / 256;
-        int64_t dy = py - cy;
-        int64_t dy2 = dy * dy;
-        uint32_t *row = g_render_buf + (size_t)py * (size_t)g_fb_stride;
-
-        for (int64_t px = rx0; px < rx1; px++) {
-            int64_t dx = px - cx;
-            int64_t d2 = dx * dx + dy2;
-            int64_t glow = 0;
-            if (d2 < max_r2) {
-                glow = ((max_r2 - d2) * 256) / max_r2;
-                glow = (glow * glow) >> 8; /* quadratic soft radial falloff */
-            }
-            /* Center emerald tint toward #1E2B27 (+10 R, +18 G, +12 B at peak) */
-            uint32_t r = (uint32_t)(vr + (10 * glow) / 256);
-            uint32_t g = (uint32_t)(vg + (18 * glow) / 256);
-            uint32_t b = (uint32_t)(vb + (12 * glow) / 256);
-            if (g_fb_fmt == 0U) {
-                row[px] = r | (g << 8) | (b << 16);
-            } else {
-                row[px] = b | (g << 8) | (r << 16);
-            }
-        }
-    }
-
-    /* Centered minimalist Linux Mint / Fermix circular green-accent watermark */
-    int64_t sc = g_layout.scale;
-    int64_t rad = 64 * sc;
-    if (rx1 > cx - rad - 4 * sc && rx0 < cx + rad + 4 * sc &&
-        ry1 > cy - rad - 4 * sc && ry0 < cy + rad + 4 * sc) {
-        int64_t saved_x0 = g_clip_x0, saved_y0 = g_clip_y0;
-        int64_t saved_x1 = g_clip_x1, saved_y1 = g_clip_y1;
-        fb_set_clip(rx0, ry0, rx1, ry1);
-
-        /* Subtle outer ring */
-        int64_t r_out = rad;
-        int64_t r_in = rad - 5 * sc;
-        int64_t y0 = cy - r_out - 1;
-        int64_t y1 = cy + r_out + 1;
-        int64_t x0 = cx - r_out - 1;
-        int64_t x1 = cx + r_out + 1;
-        if (x0 < g_clip_x0) x0 = g_clip_x0;
-        if (y0 < g_clip_y0) y0 = g_clip_y0;
-        if (x1 > g_clip_x1) x1 = g_clip_x1;
-        if (y1 > g_clip_y1) y1 = g_clip_y1;
-        int64_t ro2 = r_out * r_out;
-        int64_t ri2 = r_in * r_in;
-        for (int64_t py = y0; py < y1; py++) {
-            int64_t dy = py - cy;
-            uint32_t *row = g_render_buf + (size_t)py * (size_t)g_fb_stride;
-            for (int64_t px = x0; px < x1; px++) {
-                int64_t dx = px - cx;
-                int64_t d2 = dx * dx + dy * dy;
-                if (d2 <= ro2 && d2 >= ri2) {
-                    blend_pixel_fast(&row[px], 0x66U, 0xA8U, 0x6BU, 88U);
-                } else if (d2 < ri2) {
-                    blend_pixel_fast(&row[px], 0x1AU, 0x28U, 0x22U, 50U);
-                }
-            }
-        }
-        /* Minimalist "LM / F" mint leaf monogram inside ring */
-        fb_fill_rect_alpha(cx - 26 * sc, cy - 22 * sc, 7 * sc, 44 * sc, 0x8FA876U, 96U);
-        fb_fill_rect_alpha(cx - 26 * sc, cy + 15 * sc, 48 * sc, 7 * sc, 0x8FA876U, 96U);
-        fb_fill_rect_alpha(cx - 10 * sc, cy - 12 * sc, 7 * sc, 24 * sc, 0x8FA876U, 96U);
-        fb_fill_rect_alpha(cx + 4 * sc, cy - 12 * sc, 7 * sc, 24 * sc, 0x8FA876U, 96U);
-        fb_fill_rect_alpha(cx + 18 * sc, cy - 12 * sc, 7 * sc, 28 * sc, 0x8FA876U, 96U);
-        fb_fill_rect_alpha(cx - 10 * sc, cy - 12 * sc, 35 * sc, 6 * sc, 0x8FA876U, 96U);
-
-        fb_set_clip(saved_x0, saved_y0, saved_x1, saved_y1);
-    }
-
-    fb_mark_dirty(rx0, ry0, rx1 - rx0, ry1 - ry0);
+    fermix_desktop_cursor_restore(&g_desk, g_render_buf, g_fb_pixels);
 }
 
-/* =========================================================================
- * Vector/Pixel Mini Icons for Panel, Quick Launchers, Taskbar & Start Menu
- * ========================================================================= */
-static void draw_icon_terminal(int64_t x, int64_t y, int64_t sz) {
-    int64_t sc = g_layout.scale;
-    fb_fill_rounded_rect(x, y, sz, sz, 3 * sc, 0x2B2F33U);
-    fb_fill_rect(x + sc, y + sc, sz - 2 * sc, sz - 2 * sc, 0x16191CU);
-    /* Mint green ">_" prompt glyph */
-    int64_t p = sz / 5;
-    fb_fill_rect(x + p, y + p + sc, 2 * sc, 2 * sc, MINT_ACCENT_BRIGHT);
-    fb_fill_rect(x + p + 2 * sc, y + p + 3 * sc, 2 * sc, 2 * sc, MINT_ACCENT_BRIGHT);
-    fb_fill_rect(x + p, y + p + 5 * sc, 2 * sc, 2 * sc, MINT_ACCENT_BRIGHT);
-    fb_fill_rect(x + p + 6 * sc, y + p + 6 * sc, 5 * sc, 2 * sc, 0xEAEAEAU);
-}
-
-static void draw_icon_files(int64_t x, int64_t y, int64_t sz) {
-    int64_t sc = g_layout.scale;
-    /* Nemo Mint-Y folder icon */
-    fb_fill_rounded_rect(x + sc, y + 2 * sc, sz / 2, 5 * sc, 2 * sc, 0x6F8F5AU);
-    fb_fill_rounded_rect(x + sc, y + 5 * sc, sz - 2 * sc, sz - 7 * sc, 2 * sc, MINT_ACCENT_GREEN);
-    fb_fill_rect(x + 2 * sc, y + 8 * sc, sz - 4 * sc, 2 * sc, 0xA8C090U);
-}
-
-static void draw_icon_monitor(int64_t x, int64_t y, int64_t sz) {
-    int64_t sc = g_layout.scale;
-    fb_fill_rounded_rect(x, y, sz, sz, 3 * sc, 0x2A322EU);
-    fb_fill_rect(x + sc, y + sc, sz - 2 * sc, sz - 2 * sc, 0x19201DU);
-    int64_t mid = y + sz / 2;
-    fb_fill_rect(x + 2 * sc, mid, 4 * sc, 2 * sc, MINT_ACCENT_BADGE);
-    fb_fill_rect(x + 6 * sc, mid - 5 * sc, 2 * sc, 7 * sc, MINT_ACCENT_BRIGHT);
-    fb_fill_rect(x + 8 * sc, mid - 5 * sc, 2 * sc, 10 * sc, MINT_ACCENT_BRIGHT);
-    fb_fill_rect(x + 10 * sc, mid + 1 * sc, 2 * sc, 4 * sc, MINT_ACCENT_BADGE);
-    fb_fill_rect(x + 12 * sc, mid, sz - 14 * sc, 2 * sc, MINT_ACCENT_BADGE);
-}
-
-static void draw_icon_power(int64_t x, int64_t y, int64_t sz, uint32_t col) {
-    int64_t sc = g_layout.scale;
-    int64_t cx = x + sz / 2;
-    int64_t cy = y + sz / 2;
-    int64_t r = (sz / 2) - 2 * sc;
-    if (r < 4 * sc) r = 4 * sc;
-    /* Power ring with top gap + vertical stem */
-    fb_fill_circle(cx, cy, r, col);
-    fb_fill_circle(cx, cy, r - 2 * sc, MINT_PANEL_BG);
-    fb_fill_rect(cx - 2 * sc, cy - r - sc, 5 * sc, 4 * sc, MINT_PANEL_BG);
-    fb_fill_rect(cx - sc, cy - r - sc, 2 * sc, r + sc, col);
-}
-
-/* =========================================================================
- * Bottom Panel (40px * sc), Taskbar & System Tray (Mint-Y-Dark 1:1)
- * ========================================================================= */
-static void format_clock_hm(char out[12]) {
-    uint64_t elapsed_sec = 0;
-    if (g_tsc_per_us > 0) {
-        elapsed_sec = (rdtsc_now() - g_boot_tsc) / (g_tsc_per_us * 1000000ULL);
-    }
-    uint64_t sec_total = (g_rtc_valid ? (uint64_t)g_rtc_base_sec : 0ULL) + elapsed_sec;
-    uint64_t hh = (sec_total / 3600ULL) % 24ULL;
-    uint64_t mm = (sec_total / 60ULL) % 60ULL;
-
-    StrBuf sb;
-    sb_init(&sb, out, 12);
-    sb_put_u2(&sb, hh);
-    sb_putc(&sb, ':');
-    sb_put_u2(&sb, mm);
-}
-
-static int64_t taskbar_start_x(void) {
-    int64_t sc = g_layout.scale;
-    return 4 * sc + 88 * sc + 10 * sc + 3 * (36 * sc + 4 * sc) + 10 * sc;
-}
-
-static int64_t taskbar_item_w(void) {
-    return 148 * g_layout.scale;
+static void cursor_draw(int64_t cx, int64_t cy) {
+    if (!g_render_buf) return;
+    fermix_desktop_cursor_draw(&g_desk, g_render_buf, g_fb_pixels, cx, cy);
 }
 
 static void sync_panel_state(void) {
@@ -1831,8 +1054,8 @@ static void sync_panel_state(void) {
 
     int64_t p_cores = (g_hybrid.p_core_count > 0) ? g_hybrid.p_core_count : g_hybrid.online_cpus;
     int64_t lpe_cores = g_hybrid.lpe_core_count;
-    int64_t p_load = (int64_t)(18ULL + ((g_present_count + g_hybrid.p_tasks_completed) * 7ULL) % 52ULL);
-    int64_t lpe_load = (int64_t)(12ULL + ((g_present_count + g_hybrid.lpe_tasks_completed) * 5ULL) % 36ULL);
+    int64_t p_load = (int64_t)(18ULL + ((g_desk.present_count + g_hybrid.p_tasks_completed) * 7ULL) % 52ULL);
+    int64_t lpe_load = (int64_t)(12ULL + ((g_desk.present_count + g_hybrid.lpe_tasks_completed) * 5ULL) % 36ULL);
     int64_t ram_total = (g_ram_total_mb > 64ULL) ? (int64_t)g_ram_total_mb : 256;
     (void)panel_update_telemetry(&g_panel, p_cores, lpe_cores, p_load, lpe_load, 42, ram_total,
                                  g_xhci_info.found ? 1 : 0, g_xhci_info.mouse_bound ? 1 : 0,
@@ -1850,531 +1073,57 @@ static void sync_panel_state(void) {
 static void render_bottom_panel(int present_now) {
     if (!g_render_buf) return;
     sync_panel_state();
-    int restore_cur = g_cursor_drawn;
-    if (restore_cur) cursor_restore();
+    g_desk.hovered_btn = g_hid.hovered_btn;
+    g_desk.cursor_x = g_hid.cursor_x;
+    g_desk.cursor_y = g_hid.cursor_y;
 
-    fb_reset_clip();
-    int64_t sc = g_layout.scale;
-    int64_t ph = mint_panel_height();
-    int64_t py = mint_panel_y();
-    int64_t w = (int64_t)g_fb_w;
-
-    /* 1px top separator (#363636) + #222222 panel body */
-    fb_fill_rect(0, py, w, sc, MINT_PANEL_BORDER);
-    fb_fill_rect(0, py + sc, w, ph - sc, MINT_PANEL_BG);
-
-    /* 1. Bottom-Left Cinnamon Menu Button (g_hid button 0) */
-    int menu_hl = (g_start_menu_open || g_hid.hovered_btn == 0);
-    if (menu_hl) {
-        fb_fill_rounded_rect(4 * sc, py + 4 * sc, 88 * sc, 32 * sc, 4 * sc, MINT_PANEL_HOVER);
-        fb_fill_rect(4 * sc, py + ph - 3 * sc, 88 * sc, 3 * sc, MINT_ACCENT_BRIGHT);
-    }
-    fb_fill_circle(22 * sc, py + ph / 2, 11 * sc, MINT_ACCENT_BADGE);
-    fb_draw_utf8(22 * sc - fb_measure_utf8("M", sc) / 2, py + 11 * sc, "M", 0xFFFFFFU, sc);
-    fb_draw_utf8(40 * sc, py + 11 * sc, "\xe8\x8f\x9c\xe5\x8d\x95", MINT_TEXT_PRIMARY, sc); /* 菜单 */
-
-    /* Vertical divider */
-    int64_t div1_x = 96 * sc;
-    fb_fill_rect(div1_x, py + 9 * sc, sc, ph - 18 * sc, 0x3A3A3AU);
-
-    /* 2. Pinned Quick Launchers (g_hid buttons 1, 2, 3) */
-    int64_t ql_x = 102 * sc;
-    for (int i = 0; i < 3; i++) {
-        int64_t bx = ql_x + (int64_t)i * 40 * sc;
-        int64_t by = py + 4 * sc;
-        if (g_hid.hovered_btn == i + 1) {
-            fb_fill_rounded_rect(bx, by, 36 * sc, 32 * sc, 4 * sc, MINT_PANEL_HOVER);
-        }
-        int64_t ix = bx + 9 * sc;
-        int64_t iy = by + 7 * sc;
-        int64_t isz = 18 * sc;
-        if (i == 0) draw_icon_terminal(ix, iy, isz);
-        else if (i == 1) draw_icon_files(ix, iy, isz);
-        else draw_icon_monitor(ix, iy, isz);
-    }
-
-    int64_t div2_x = ql_x + 3 * 40 * sc + 4 * sc;
-    fb_fill_rect(div2_x, py + 9 * sc, sc, ph - 18 * sc, 0x3A3A3AU);
-
-    /* 3. Window List (Taskbar) with Mint-Y green (#92B372) 3px bottom indicator */
-    int64_t tx = taskbar_start_x();
-    int64_t tw = taskbar_item_w();
+    DesktopPanelSnap ps;
+    uefi_memzero(&ps, sizeof(ps));
     int64_t slots[3] = {g_win_term_slot, g_win_files_slot, g_win_mon_slot};
-    const char *labels[3] = {
-        "\xe7\xbb\x88\xe7\xab\xaf",                   /* 终端 */
-        "\xe6\x96\x87\xe4\xbb\xb6\xe7\xae\xa1\xe7\x90\x86\xe5\x99\xa8", /* 文件管理器 */
-        "\xe7\xb3\xbb\xe7\xbb\x9f\xe7\x9b\x91\xe8\xa7\x86\xe5\x99\xa8", /* 系统监视器 */
-    };
     for (int i = 0; i < 3; i++) {
         int64_t sl = slots[i];
-        if (sl < 0 || sl >= 8 || !g_panel.tab_used[sl]) continue;
-        int focused = (g_panel.tab_focused[sl] != 0 && g_wm.win_visible[sl]);
-        int minimized = (g_panel.tab_minimized[sl] != 0);
-        int hovered = (g_panel_hover_task == i);
-        uint32_t bg = focused ? 0x333333U : (hovered ? 0x2E2E2EU : (minimized ? MINT_PANEL_BG : 0x282828U));
-        uint32_t fg = focused ? MINT_TEXT_PRIMARY : (minimized ? MINT_TEXT_MUTED : MINT_TEXT_SECONDARY);
-
-        fb_fill_rect(tx, py + 3 * sc, tw, ph - 6 * sc, bg);
-        if (focused) {
-            fb_fill_rect(tx, py + ph - 3 * sc, tw, 3 * sc, MINT_ACCENT_BRIGHT);
-        } else if (!minimized) {
-            fb_fill_rect(tx, py + ph - 2 * sc, tw, 2 * sc, 0x555555U);
+        if (sl >= 0 && g_wm.win_used[sl]) {
+            ps.tab_used[i] = 1;
+            ps.tab_focused[i] = (g_wm.focused_slot == sl && g_wm.win_visible[sl]) ? 1 : 0;
+            ps.tab_visible[i] = g_wm.win_visible[sl] ? 1 : 0;
+            ps.tab_minimized[i] = g_wm.win_minimized[sl] ? 1 : 0;
         }
-
-        int64_t ix = tx + 8 * sc;
-        int64_t iy = py + 12 * sc;
-        if (i == 0) draw_icon_terminal(ix, iy, 16 * sc);
-        else if (i == 1) draw_icon_files(ix, iy, 16 * sc);
-        else draw_icon_monitor(ix, iy, 16 * sc);
-
-        fb_draw_utf8(tx + 30 * sc, py + 11 * sc, labels[i], fg, sc);
-        tx += tw + 4 * sc;
     }
+    ps.p_cores = g_hybrid.p_core_count;
+    ps.lpe_cores = g_hybrid.lpe_core_count;
+    ps.online_cpus = g_hybrid.online_cpus;
+    ps.ram_total_mb = (int64_t)g_ram_total_mb;
+    ps.usb_mouse_bound = g_xhci_info.mouse_bound ? 1 : 0;
+    ps.usb_kbd_bound = g_xhci_info.kbd_bound ? 1 : 0;
 
-    /* 4. System Tray (Bottom-Right): USB status | CPU/RAM | HH:MM Clock | Power */
-    int64_t rx = w - 6 * sc;
-
-    /* Power/Reboot button (g_hid button 4) */
-    int64_t pwr_w = 32 * sc;
-    rx -= pwr_w;
-    if (g_hid.hovered_btn == 4) {
-        fb_fill_rounded_rect(rx, py + 4 * sc, pwr_w, 32 * sc, 4 * sc, 0x3C2527U);
+    uint64_t elapsed_sec = 0;
+    if (g_tsc_per_us > 0) {
+        elapsed_sec = (rdtsc_now() - g_boot_tsc) / (g_tsc_per_us * 1000000ULL);
     }
-    draw_icon_power(rx + 6 * sc, py + 10 * sc, 20 * sc,
-                    (g_hid.hovered_btn == 4) ? MINT_ERR_CORAL : MINT_TEXT_SECONDARY);
+    uint64_t sec = (g_rtc_valid ? ((uint64_t)g_rtc_base_sec + elapsed_sec) : elapsed_sec) % 86400ULL;
+    ps.clock_hh = (sec / 3600ULL) % 24ULL;
+    ps.clock_mm = (sec / 60ULL) % 60ULL;
 
-    /* Live HH:MM Clock */
-    char clk[12];
-    format_clock_hm(clk);
-    rx -= 12 * sc;
-    int64_t w_clk = fb_measure_utf8(clk, sc);
-    rx -= w_clk;
-    fb_draw_utf8(rx, py + 11 * sc, clk, MINT_TEXT_PRIMARY, sc);
-
-    /* Compact CPU/RAM status */
-    char stat_buf[48];
-    StrBuf ssb;
-    sb_init(&ssb, stat_buf, sizeof(stat_buf));
-    if (g_panel.p_cores > 0 || g_panel.lpe_cores > 0) {
-        sb_put_u64(&ssb, (uint64_t)g_panel.p_cores);
-        sb_puts(&ssb, "P+");
-        sb_put_u64(&ssb, (uint64_t)g_panel.lpe_cores);
-        sb_puts(&ssb, "LPE");
-    } else {
-        sb_put_u64(&ssb, (uint64_t)g_hybrid.online_cpus);
-        sb_puts(&ssb, "\xe6\xa0\xb8"); /* 核 */
-    }
-    sb_puts(&ssb, " \xc2\xb7 "); /* · */
-    if (g_panel.ram_total_mb > 0) {
-        sb_put_u64(&ssb, (uint64_t)g_panel.ram_total_mb);
-        sb_puts(&ssb, "MB");
-    } else {
-        sb_puts(&ssb, "RAM");
-    }
-    rx -= 16 * sc;
-    int64_t w_stat = fb_measure_utf8(stat_buf, sc);
-    rx -= w_stat;
-    fb_draw_utf8(rx, py + 11 * sc, stat_buf, MINT_TEXT_SECONDARY, sc);
-
-    /* xHCI Mouse/Kbd Status Indicator */
-    const char *usb_txt = (g_xhci_info.mouse_bound && g_xhci_info.kbd_bound)
-                              ? "USB \xe5\xb0\xb1\xe7\xbb\xaa"  /* USB 就绪 */
-                              : (g_xhci_info.mouse_bound ? "USB \xe9\xbc\xa0\xe6\xa0\x87"
-                                                         : "USB \xe7\xad\x89\xe5\xbe\x85");
-    uint32_t usb_col = g_xhci_info.mouse_bound ? MINT_ACCENT_BADGE : MINT_WARN_AMBER;
-    rx -= 16 * sc;
-    int64_t w_usb = fb_measure_utf8(usb_txt, sc);
-    rx -= w_usb;
-    fb_draw_utf8(rx, py + 11 * sc, usb_txt, MINT_TEXT_SECONDARY, sc);
-    rx -= 10 * sc;
-    fb_fill_circle(rx, py + ph / 2, 4 * sc, usb_col);
-
-    if (restore_cur) cursor_draw(g_hid.cursor_x, g_hid.cursor_y);
-    if (present_now) fb_present();
-}
-
-/* =========================================================================
- * Interactive Cinnamon Start Menu Popup (opens above bottom-left Menu button)
- * ========================================================================= */
-static void start_menu_rect(int64_t *mx, int64_t *my, int64_t *mw, int64_t *mh) {
-    int64_t sc = g_layout.scale;
-    *mw = 336 * sc;
-    *mh = 296 * sc;
-    *mx = 4 * sc;
-    *my = mint_panel_y() - *mh - 4 * sc;
-}
-
-static void render_start_menu(void) {
-    if (!g_start_menu_open || !g_render_buf) return;
-    int64_t sc = g_layout.scale;
-    int64_t mx, my, mw, mh;
-    start_menu_rect(&mx, &my, &mw, &mh);
-
-    fb_reset_clip();
-    /* Soft multi-layer drop shadow */
-    fb_fill_rect_alpha(mx - 4 * sc, my - 2 * sc, mw + 10 * sc, mh + 10 * sc, 0x000000U, 45U);
-    fb_fill_rect_alpha(mx - 2 * sc, my - 1 * sc, mw + 6 * sc, mh + 6 * sc, 0x000000U, 75U);
-
-    /* Outer border & main panel */
-    fb_fill_rect(mx, my, mw, mh, 0x424242U);
-    fb_fill_rect(mx + sc, my + sc, mw - 2 * sc, mh - 2 * sc, MINT_CARD_BG);
-
-    /* Left Favorites Rail (56px wide, #232323) */
-    int64_t rail_w = 56 * sc;
-    fb_fill_rect(mx + sc, my + sc, rail_w - sc, mh - 2 * sc, 0x232323U);
-    fb_fill_rect(mx + rail_w, my + sc, sc, mh - 2 * sc, MINT_PANEL_BORDER);
-
-    for (int i = 0; i < 4; i++) {
-        int64_t fy = (i < 3) ? (my + 14 * sc + (int64_t)i * 48 * sc) : (my + mh - 50 * sc);
-        int64_t fx = mx + 8 * sc;
-        if (g_start_menu_hover == 10 + i) {
-            fb_fill_rounded_rect(fx, fy, 40 * sc, 40 * sc, 4 * sc,
-                                 (i == 3) ? 0x4A2326U : 0x353E36U);
-        }
-        if (i == 0) draw_icon_terminal(fx + 9 * sc, fy + 9 * sc, 22 * sc);
-        else if (i == 1) draw_icon_files(fx + 9 * sc, fy + 9 * sc, 22 * sc);
-        else if (i == 2) draw_icon_monitor(fx + 9 * sc, fy + 9 * sc, 22 * sc);
-        else draw_icon_power(fx + 9 * sc, fy + 9 * sc, 22 * sc, MINT_ERR_CORAL);
-    }
-
-    /* Right Applications List */
-    int64_t rx = mx + rail_w + 12 * sc;
-    int64_t rw = mw - rail_w - 20 * sc;
-    fb_draw_utf8(rx, my + 14 * sc,
-                 "\xe5\xba\x94\xe7\x94\xa8\xe7\xa8\x8b\xe5\xba\x8f \xc2\xb7 Fermix Mint",
-                 MINT_ACCENT_BRIGHT, sc);
-    fb_fill_rect(rx, my + 38 * sc, rw, sc, MINT_CARD_BORDER);
-
-    static const char *APP_LABELS[5] = {
-        "\xe7\xbb\x88\xe7\xab\xaf Terminal",
-        "\xe6\x96\x87\xe4\xbb\xb6\xe7\xae\xa1\xe7\x90\x86\xe5\x99\xa8 Files (@docs)",
-        "\xe7\xb3\xbb\xe7\xbb\x9f\xe7\x9b\x91\xe8\xa7\x86\xe5\x99\xa8 System Monitor",
-        "\xe7\xa1\xac\xe4\xbb\xb6\xe4\xb8\x8e USB \xe8\xaf\x8a\xe6\x96\xad",
-        "\xe9\x87\x8d\xe5\x90\xaf\xe7\xb3\xbb\xe7\xbb\x9f Reboot",
-    };
-
-    int64_t ry = my + 48 * sc;
-    int64_t row_h = 44 * sc;
-    for (int i = 0; i < 5; i++) {
-        int hov = (g_start_menu_hover == i);
-        if (hov) {
-            fb_fill_rounded_rect(rx - 4 * sc, ry, rw + 8 * sc, row_h - 4 * sc, 4 * sc,
-                                 (i == 4) ? 0x452629U : 0x354036U);
-            fb_fill_rect(rx - 4 * sc, ry + 4 * sc, 3 * sc, row_h - 12 * sc,
-                         (i == 4) ? MINT_ERR_CORAL : MINT_ACCENT_BRIGHT);
-        }
-        int64_t iy = ry + 10 * sc;
-        if (i == 0) draw_icon_terminal(rx + 4 * sc, iy, 18 * sc);
-        else if (i == 1) draw_icon_files(rx + 4 * sc, iy, 18 * sc);
-        else if (i == 2) draw_icon_monitor(rx + 4 * sc, iy, 18 * sc);
-        else if (i == 3) fb_fill_circle(rx + 13 * sc, iy + 9 * sc, 8 * sc, MINT_ACCENT_BADGE);
-        else draw_icon_power(rx + 4 * sc, iy, 18 * sc, MINT_ERR_CORAL);
-
-        fb_draw_utf8(rx + 30 * sc, ry + 11 * sc, APP_LABELS[i],
-                     (i == 4 && hov) ? 0xFFFFFFU : MINT_TEXT_PRIMARY, sc);
-        ry += row_h;
+    uint32_t *vp = g_backbuf ? g_fb_vram : g_dummy_vram;
+    size_t vlen = g_backbuf ? g_fb_pixels : 0U;
+    int64_t do_present = (present_now && g_backbuf) ? 1 : 0;
+    fermix_desktop_render_panel(&g_desk, g_render_buf, g_fb_pixels, vp, vlen, aa_blob_ptr(),
+                                aa_blob_len(), &ps, do_present);
+    if (do_present) {
+        __asm__ volatile("sfence" ::: "memory");
     }
 }
 
-/* =========================================================================
- * Mint-Y-Dark Window Decorations + 3 Built-In Desktop Applications
- * ========================================================================= */
-static uint32_t term_kind_color(uint8_t kind) {
-    if (kind == 1U) return MINT_ACCENT_BRIGHT; /* Prompt / command echo */
-    if (kind == 2U) return 0x8CC2FFU;          /* Accent / banner header */
-    if (kind == 3U) return 0x73C991U;          /* Success / OK */
-    if (kind == 4U) return MINT_WARN_AMBER;    /* Warning / status */
-    if (kind == 5U) return MINT_ERR_CORAL;     /* Error / denied */
-    return MINT_TEXT_PRIMARY;
-}
-
-static void render_window_shadow(int64_t slot, const WmRect *dclip) {
-    if (g_wm.win_maximized[slot]) return;
-    int64_t sc = g_layout.scale;
-    int64_t wx = g_wm.win_x[slot];
-    int64_t wy = g_wm.win_y[slot];
-    int64_t ww = g_wm.win_w[slot];
-    int64_t wh = g_wm.win_h[slot];
-
-    fb_set_clip(dclip->x0, dclip->y0, dclip->x1, dclip->y1);
-    /* Subtle 3-layer Mint-Y drop shadow */
-    fb_fill_rect_alpha(wx - 4 * sc, wy - 1 * sc, ww + 8 * sc, wh + 9 * sc, 0x000000U, 26U);
-    fb_fill_rect_alpha(wx - 2 * sc, wy, ww + 4 * sc, wh + 6 * sc, 0x000000U, 46U);
-    fb_fill_rect_alpha(wx - 1 * sc, wy + sc, ww + 2 * sc, wh + 3 * sc, 0x000000U, 64U);
-}
-
-static void render_window_chrome(int64_t slot, const char *title) {
-    int64_t sc = g_layout.scale;
-    int64_t wx = g_wm.win_x[slot];
-    int64_t wy = g_wm.win_y[slot];
-    int64_t ww = g_wm.win_w[slot];
-    int64_t wh = g_wm.win_h[slot];
-    int64_t tbh = g_wm.win_titlebar_h[slot];
-    int focused = (g_wm.win_focused[slot] != 0);
-
-    uint32_t border_col = focused ? MINT_WIN_BORDER : MINT_WIN_BORDER_UF;
-    uint32_t tb_bg = focused ? MINT_HDR_FOCUSED : MINT_HDR_UNFOCUSED;
-    uint32_t title_fg = focused ? MINT_TEXT_PRIMARY : MINT_TEXT_MUTED;
-
-    /* 1px crisp outer window border */
-    fb_fill_rect(wx, wy, ww, sc, border_col);
-    fb_fill_rect(wx, wy + wh - sc, ww, sc, border_col);
-    fb_fill_rect(wx, wy, sc, wh, border_col);
-    fb_fill_rect(wx + ww - sc, wy, sc, wh, border_col);
-
-    /* Mint-Y-Dark Headerbar + hairline divider */
-    fb_fill_rect(wx + sc, wy + sc, ww - 2 * sc, tbh - 2 * sc, tb_bg);
-    fb_fill_rect(wx + sc, wy + tbh - sc, ww - 2 * sc, sc, 0x1B1B1BU);
-
-    /* Right-aligned Mint-Y circular Minimize (-), Maximize ([]), Close (x) buttons */
-    int64_t pad = 6 * sc;
-    int64_t btn_sz = 18 * sc;
-    if (btn_sz > tbh - 6 * sc) btn_sz = tbh - 6 * sc;
-    if (btn_sz < 12 * sc) btn_sz = 12 * sc;
-    int64_t btn_y = wy + (tbh - btn_sz) / 2;
-    int64_t close_x = wx + ww - pad - btn_sz;
-    int64_t max_x = close_x - pad - btn_sz;
-    int64_t min_x = max_x - pad - btn_sz;
-    int64_t r = btn_sz / 2;
-
-    /* Minimize circle + crisp dash */
-    int64_t min_cx = min_x + r;
-    int64_t min_cy = btn_y + r;
-    fb_fill_circle(min_cx, min_cy, r, MINT_BTN_CIRCLE);
-    fb_fill_rect(min_cx - 4 * sc, min_cy + sc, 8 * sc, 2 * sc,
-                 focused ? MINT_TEXT_PRIMARY : MINT_TEXT_MUTED);
-
-    /* Maximize circle + crisp hollow square */
-    int64_t max_cx = max_x + r;
-    int64_t max_cy = btn_y + r;
-    fb_fill_circle(max_cx, max_cy, r, MINT_BTN_CIRCLE);
-    uint32_t mfg = focused ? MINT_TEXT_PRIMARY : MINT_TEXT_MUTED;
-    fb_fill_rect(max_cx - 4 * sc, max_cy - 4 * sc, 8 * sc, sc, mfg);
-    fb_fill_rect(max_cx - 4 * sc, max_cy + 3 * sc, 8 * sc, sc, mfg);
-    fb_fill_rect(max_cx - 4 * sc, max_cy - 4 * sc, sc, 8 * sc, mfg);
-    fb_fill_rect(max_cx + 3 * sc, max_cy - 4 * sc, sc, 8 * sc, mfg);
-
-    /* Close circle (Mint-Y signature green when focused) + crisp white X */
-    int64_t cls_cx = close_x + r;
-    int64_t cls_cy = btn_y + r;
-    fb_fill_circle(cls_cx, cls_cy, r, focused ? MINT_ACCENT_GREEN : MINT_BTN_CIRCLE);
-    uint32_t xfg = focused ? 0x1E1E1EU : MINT_TEXT_MUTED;
-    for (int64_t d = -3 * sc; d <= 3 * sc; d++) {
-        fb_fill_rect(cls_cx + d, cls_cy + d, 2 * sc, 2 * sc, xfg);
-        fb_fill_rect(cls_cx + d, cls_cy - d, 2 * sc, 2 * sc, xfg);
-    }
-
-    /* Crisp centered title, safely clipped left of the minimize button */
-    int64_t saved_x1 = g_clip_x1;
-    if (min_x - 8 * sc < g_clip_x1) g_clip_x1 = min_x - 8 * sc;
-    int64_t tw = fb_measure_utf8(title, sc);
-    int64_t tx = wx + (ww - tw) / 2;
-    if (tx < wx + 12 * sc) tx = wx + 12 * sc;
-    fb_draw_utf8(tx, wy + (tbh - FERMIX_AA_FONT_HEIGHT * sc) / 2, title, title_fg, sc);
-    g_clip_x1 = saved_x1;
-}
-
-static void render_terminal_window_client(int64_t slot, const WmRect *wclip) {
-    int64_t sc = g_layout.scale;
-    int64_t cx0 = g_wm.win_x[slot] + sc;
-    int64_t cy0 = g_wm.win_y[slot] + g_wm.win_titlebar_h[slot];
-    int64_t cx1 = g_wm.win_x[slot] + g_wm.win_w[slot] - sc;
-    int64_t cy1 = g_wm.win_y[slot] + g_wm.win_h[slot] - sc;
-    WmRect cclip;
-    if (!fermix_wm_rect_intersect(cx0, cy0, cx1, cy1, wclip->x0, wclip->y0, wclip->x1, wclip->y1,
-                                  &cclip)) {
-        return;
-    }
-    FbTermViewport vp;
-    uefi_memzero(&vp, sizeof(vp));
-    if (fermix_term_viewport_floating(&vp, g_wm.win_x[slot], g_wm.win_y[slot],
-                                      g_wm.win_w[slot], g_wm.win_h[slot],
-                                      g_wm.win_titlebar_h[slot], sc) == 0) {
-        (void)fermix_term_set_viewport(&g_term, &vp);
-    }
-
-    fb_set_clip(cclip.x0, cclip.y0, cclip.x1, cclip.y1);
-    fb_fill_rect(cx0, cy0, cx1 - cx0, cy1 - cy0, MINT_WIN_BG_TERM);
-
-    int64_t pad_x = 12 * sc;
-    int64_t pad_y = 8 * sc;
-    int64_t line_h = 20 * sc;
-    int64_t client_h = cy1 - cy0;
-    int64_t avail_h = client_h - pad_y * 2 - line_h - 6 * sc;
-    int64_t max_lines = (avail_h > 0) ? (avail_h / line_h) : 1;
-    if (max_lines > 32) max_lines = 32;
-    if (max_lines < 1) max_lines = 1;
-
-    int64_t total_lines = g_term.ring_count;
-    int64_t end_line = total_lines - g_term.scroll_offset;
-    if (end_line < 0) end_line = 0;
-    int64_t start_line = (end_line > max_lines) ? (end_line - max_lines) : 0;
-    int64_t ty = cy0 + pad_y;
-    for (int64_t li = start_line; li < end_line; li++) {
-        int64_t rslot = fermix_term_ring_slot_at(&g_term, li);
-        if (rslot < 0 || rslot >= 64) continue;
-        char lbuf[129];
-        int64_t llen = g_term.line_len[rslot];
-        if (llen > 128) llen = 128;
-        for (int64_t c = 0; c < llen; c++) {
-            lbuf[c] = (char)g_term.chars[rslot * 128 + c];
-        }
-        lbuf[llen] = '\0';
-        fb_draw_utf8(cx0 + pad_x, ty, lbuf, term_kind_color(g_term.line_kind[rslot]), sc);
-        ty += line_h;
-    }
-
-    int64_t py = cy1 - line_h - 6 * sc;
-    int64_t px = fb_draw_utf8(cx0 + pad_x, py, "fermix@cap:~$ ", MINT_ACCENT_BRIGHT, sc);
-    char in_line[129];
-    int64_t ilen = g_term.input_len;
-    if (ilen < 0) ilen = 0;
-    if (ilen > 128) ilen = 128;
-    for (int64_t c = 0; c < ilen; c++) in_line[c] = (char)g_term.input_buf[c];
-    in_line[ilen] = '\0';
-    px = fb_draw_utf8(px, py, in_line, 0xFFFFFFU, sc);
-    fb_fill_rect(px + 2 * sc, py + 2 * sc, 7 * sc, 15 * sc, MINT_ACCENT_GREEN);
-}
-
-static void render_monitor_window_client(int64_t slot, const WmRect *wclip) {
-    int64_t sc = g_layout.scale;
-    int64_t cx0 = g_wm.win_x[slot] + sc;
-    int64_t cy0 = g_wm.win_y[slot] + g_wm.win_titlebar_h[slot];
-    int64_t cx1 = g_wm.win_x[slot] + g_wm.win_w[slot] - sc;
-    int64_t cy1 = g_wm.win_y[slot] + g_wm.win_h[slot] - sc;
-    WmRect cclip;
-    if (!fermix_wm_rect_intersect(cx0, cy0, cx1, cy1, wclip->x0, wclip->y0, wclip->x1, wclip->y1,
-                                  &cclip)) {
-        return;
-    }
-    fb_set_clip(cclip.x0, cclip.y0, cclip.x1, cclip.y1);
-    fb_fill_rect(cx0, cy0, cx1 - cx0, cy1 - cy0, MINT_WIN_BG_APP);
-
-    int64_t pad = 12 * sc;
-    int64_t tx = cx0 + pad;
-    int64_t ty = cy0 + 10 * sc;
-    int64_t inner_w = (cx1 - cx0) - 2 * pad;
-    char buf[96];
-    StrBuf sb;
-
-    /* Hybrid CPU Topology Header */
-    fb_draw_utf8(tx, ty, g_cpu_brand, MINT_TEXT_PRIMARY, sc);
-    ty += 20 * sc;
-
-    sb_init(&sb, buf, sizeof(buf));
-    sb_puts(&sb, "\xe6\xa0\xb8\xe5\xbf\x83\xe6\x8b\x93\xe6\x89\x91: "); /* 核心拓扑: */
-    sb_put_u64(&sb, (uint64_t)g_hybrid.online_cpus);
-    sb_putc(&sb, '/');
-    sb_put_u64(&sb, (uint64_t)g_hybrid.discovered_cpus);
-    sb_puts(&sb, " (P=");
-    sb_put_u64(&sb, (uint64_t)g_hybrid.p_core_count);
-    sb_puts(&sb, " LPE=");
-    sb_put_u64(&sb, (uint64_t)g_hybrid.lpe_core_count);
-    sb_puts(&sb, " SYM=");
-    sb_put_u64(&sb, (uint64_t)g_hybrid.sym_core_count);
-    sb_puts(&sb, ") ");
-    sb_puts(&sb, g_is_x2apic ? "x2APIC" : "xAPIC");
-    fb_draw_utf8(tx, ty, buf, MINT_ACCENT_BRIGHT, sc);
-    ty += 24 * sc;
-
-    /* Per-Core Visual Load Bars (2-column grid for clean display of 4-8 cores) */
-    int64_t ncpus = g_hybrid.online_cpus;
-    if (ncpus < 1) ncpus = 1;
-    if (ncpus > 8) ncpus = 8;
-    int64_t col_gap = 12 * sc;
-    int64_t col_w = (inner_w - col_gap) / 2;
-    int64_t row_step = 26 * sc;
-
-    for (int64_t c = 0; c < ncpus; c++) {
-        int64_t bx = tx + (c % 2) * (col_w + col_gap);
-        int64_t by = ty + (c / 2) * row_step;
-        uint32_t ctype = (c == 0) ? read_local_core_type() : g_ap_core_types[c];
-        const char *tag = (ctype == 0x40U) ? "P" : ((ctype == 0x20U) ? "LPE" : "SYM");
-        uint32_t bar_col = (ctype == 0x20U) ? 0x6AA6D8U : MINT_ACCENT_GREEN;
-
-        uint64_t ticks = (c == 0) ? (g_present_count + g_hybrid.p_tasks_completed + 12ULL)
-                                  : (g_ap_live_ticks[c] + 8ULL);
-        uint64_t pct = 18ULL + ((ticks * 7ULL + (uint64_t)c * 13ULL) % 58ULL);
-
-        sb_init(&sb, buf, sizeof(buf));
-        sb_puts(&sb, "CPU");
-        sb_put_u64(&sb, (uint64_t)c);
-        sb_putc(&sb, ' ');
-        sb_puts(&sb, tag);
-        fb_draw_utf8(bx, by, buf, MINT_TEXT_SECONDARY, sc);
-
-        sb_init(&sb, buf, sizeof(buf));
-        sb_put_u64(&sb, pct);
-        sb_putc(&sb, '%');
-        int64_t pw = fb_measure_utf8(buf, sc);
-        fb_draw_utf8(bx + col_w - pw, by, buf, MINT_TEXT_PRIMARY, sc);
-
-        int64_t bar_y = by + 17 * sc;
-        fb_fill_rounded_rect(bx, bar_y, col_w, 6 * sc, 2 * sc, 0x181818U);
-        int64_t fw = (col_w * (int64_t)pct) / 100;
-        if (fw > 0) fb_fill_rounded_rect(bx, bar_y, fw, 6 * sc, 2 * sc, bar_col);
-    }
-
-    int64_t rows = (ncpus + 1) / 2;
-    ty += rows * row_step + 8 * sc;
-
-    /* Memory Bar (RAM-Only Live Footprint) */
-    uint64_t used_mb = 42ULL;
-    uint64_t total_mb = (g_ram_total_mb > 64ULL) ? g_ram_total_mb : 256ULL;
-    uint64_t mem_pct = (used_mb * 100ULL) / total_mb;
-    if (mem_pct < 6ULL) mem_pct = 6ULL;
-    if (mem_pct > 95ULL) mem_pct = 95ULL;
-
-    sb_init(&sb, buf, sizeof(buf));
-    sb_puts(&sb, "\xe5\x86\x85\xe5\xad\x98 (RAM-Only): "); /* 内存 (RAM-Only): */
-    sb_put_u64(&sb, used_mb);
-    sb_puts(&sb, " / ");
-    sb_put_u64(&sb, total_mb);
-    sb_puts(&sb, " MB");
-    fb_draw_utf8(tx, ty, buf, MINT_TEXT_PRIMARY, sc);
-
-    fb_fill_rounded_rect(tx, ty + 19 * sc, inner_w, 8 * sc, 3 * sc, 0x181818U);
-    fb_fill_rounded_rect(tx, ty + 19 * sc, (inner_w * (int64_t)mem_pct) / 100, 8 * sc, 3 * sc,
-                         MINT_ACCENT_BADGE);
-    ty += 36 * sc;
-
-    /* Telemetry Cards: xHCI USB + GOP PAT-WC */
-    fb_fill_rounded_rect(tx, ty, inner_w, 56 * sc, 4 * sc, MINT_CARD_BG);
-    sb_init(&sb, buf, sizeof(buf));
-    sb_puts(&sb, "xHCI USB: ");
-    sb_puts(&sb, g_xhci_info.mouse_bound ? "\xe9\xbc\xa0\xe6\xa0\x87\xe5\xb0\xb1\xe7\xbb\xaa"
-                                         : "\xe9\xbc\xa0\xe6\xa0\x87\xe7\xad\x89\xe5\xbe\x85");
-    sb_puts(&sb, " | ");
-    sb_puts(&sb, g_xhci_info.kbd_bound ? "\xe9\x94\xae\xe7\x9b\x98\xe5\xb0\xb1\xe7\xbb\xaa"
-                                       : "\xe9\x94\xae\xe7\x9b\x98\xe7\xad\x89\xe5\xbe\x85");
-    sb_puts(&sb, " | \xe6\x94\xb6\xe5\x8c\x85=");
-    sb_put_u64(&sb, g_hid.mouse_packets);
-    fb_draw_utf8(tx + 10 * sc, ty + 8 * sc, buf,
-                 g_xhci_info.mouse_bound ? MINT_ACCENT_BRIGHT : MINT_WARN_AMBER, sc);
-
-    sb_init(&sb, buf, sizeof(buf));
-    sb_puts(&sb, "GOP ");
-    sb_put_u64(&sb, g_fb_w);
-    sb_putc(&sb, 'x');
-    sb_put_u64(&sb, g_fb_h);
-    sb_puts(&sb, " | PAT-WC=");
-    sb_puts(&sb, g_pat_wc_active ? "ON" : "OFF");
-    sb_puts(&sb, " | Dirty=");
-    sb_put_u64(&sb, (uint64_t)g_wm.total_dirty_rects);
-    fb_draw_utf8(tx + 10 * sc, ty + 30 * sc, buf, MINT_TEXT_SECONDARY, sc);
-}
-
-/* Capability File Manager backed live by pure-Fermix D3 `filer.fmx` + `@assets` FMXPKG */
 static void filer_refresh_preview(void) {
     FilerTextBuf out;
     uefi_memzero(&out, sizeof(out));
     int64_t n = fermix_filer_open_selected(&g_filer, &out);
     if (n > 0) {
         size_t copy_n = (n > 158) ? 158U : (size_t)n;
-        uefi_memcpy(g_fm_preview, out.bytes, copy_n);
-        g_fm_preview[copy_n] = '\0';
+        fermix_desktop_set_fm_preview(&g_desk, out.bytes, copy_n);
     } else {
-        uefi_memcpy(g_fm_preview, "(empty capability directory)", 29);
+        static const uint8_t k_empty[] = "(empty capability directory)";
+        fermix_desktop_set_fm_preview(&g_desk, k_empty, sizeof(k_empty) - 1U);
     }
 }
 
@@ -2479,119 +1228,114 @@ static void init_live_filer(int64_t wx, int64_t wy, int64_t ww, int64_t wh, int6
     filer_refresh_preview();
 }
 
-static void render_files_window_client(int64_t slot, const WmRect *wclip) {
-    int64_t sc = g_layout.scale;
-    int64_t cx0 = g_wm.win_x[slot] + sc;
-    int64_t cy0 = g_wm.win_y[slot] + g_wm.win_titlebar_h[slot];
-    int64_t cx1 = g_wm.win_x[slot] + g_wm.win_w[slot] - sc;
-    int64_t cy1 = g_wm.win_y[slot] + g_wm.win_h[slot] - sc;
-    WmRect cclip;
-    if (!fermix_wm_rect_intersect(cx0, cy0, cx1, cy1, wclip->x0, wclip->y0, wclip->x1, wclip->y1,
-                                  &cclip)) {
-        return;
-    }
-    fb_set_clip(cclip.x0, cclip.y0, cclip.x1, cclip.y1);
-    fb_fill_rect(cx0, cy0, cx1 - cx0, cy1 - cy0, MINT_WIN_BG_APP);
-
-    /* Top Capability Pathbar + Dual-Layer RO/RW Badge (from filer.fmx) */
-    int64_t bar_h = 30 * sc;
-    fb_fill_rect(cx0, cy0, cx1 - cx0, bar_h, 0x2B2B2BU);
-    fb_fill_rect(cx0, cy0 + bar_h - sc, cx1 - cx0, sc, MINT_PANEL_BORDER);
-
-    char active_cap[20];
-    filer_copy_cap_label(g_filer.active_cap_slot, active_cap);
-    int64_t can_w = filer_can_write(&g_filer);
-    char path_lbl[64];
-    StrBuf psb;
-    sb_init(&psb, path_lbl, sizeof(path_lbl));
-    sb_puts(&psb, active_cap[0] ? active_cap : "@assets");
-    sb_puts(&psb, can_w ? "  [RW · CapVFS]" : "  [RO · Immutable]");
-    fb_fill_rounded_rect(cx0 + 8 * sc, cy0 + 4 * sc, 250 * sc, 22 * sc, 3 * sc, 0x1E1E1EU);
-    fb_draw_utf8(cx0 + 16 * sc, cy0 + 6 * sc, path_lbl,
-                 can_w ? MINT_ACCENT_BRIGHT : MINT_WARN_AMBER, sc);
-
-    /* Left Capability Sidebar (zero ambient `/`) */
-    int64_t side_w = 114 * sc;
-    int64_t body_y = cy0 + bar_h;
-    int64_t body_h = cy1 - body_y;
-    fb_fill_rect(cx0, body_y, side_w, body_h, MINT_SIDEBAR_BG);
-    fb_fill_rect(cx0 + side_w, body_y, sc, body_h, MINT_PANEL_BORDER);
-
-    fb_draw_utf8(cx0 + 10 * sc, body_y + 8 * sc, "\xe8\x83\xbd\xe5\x8a\x9b\xe5\x8f\xa5\xe6\x9f\x84", MINT_TEXT_MUTED, sc); /* 能力句柄 */
-    int64_t srow = 0;
-    for (int64_t c = 0; c < 8; c++) {
-        if (!g_filer.cap_in_use[c]) continue;
+static void render_window_client_dispatch(int64_t slot, const WmRect *wclip) {
+    if (slot == g_win_term_slot) {
+        static const uint8_t k_t[] = "Fermix \xe7\xbb\x88\xe7\xab\xaf \xc2\xb7 Mint-Y-Dark";
+        fermix_desktop_render_window_chrome(
+            &g_desk, g_render_buf, g_fb_pixels, aa_blob_ptr(), aa_blob_len(),
+            g_wm.win_x[slot], g_wm.win_y[slot], g_wm.win_w[slot], g_wm.win_h[slot],
+            g_wm.win_titlebar_h[slot], (g_wm.focused_slot == slot) ? 1 : 0,
+            k_t, sizeof(k_t) - 1U, wclip->x0, wclip->y0, wclip->x1, wclip->y1);
+        DesktopTermSnap ts;
+        uefi_memzero(&ts, sizeof(ts));
+        ts.win_x = g_wm.win_x[slot];
+        ts.win_y = g_wm.win_y[slot];
+        ts.win_w = g_wm.win_w[slot];
+        ts.win_h = g_wm.win_h[slot];
+        ts.titlebar_h = g_wm.win_titlebar_h[slot];
+        ts.clip_x0 = wclip->x0;
+        ts.clip_y0 = wclip->y0;
+        ts.clip_x1 = wclip->x1;
+        ts.clip_y1 = wclip->y1;
+        ts.ring_count = g_term.ring_count;
+        ts.ring_head = g_term.ring_head;
+        ts.scroll_offset = g_term.scroll_offset;
+        ts.input_len = g_term.input_len;
+        fermix_desktop_render_term_client(
+            &g_desk, g_render_buf, g_fb_pixels, aa_blob_ptr(), aa_blob_len(), &ts,
+            g_term.chars, sizeof(g_term.chars),
+            g_term.line_len, 64U, g_term.line_kind, 64U,
+            g_term.input_buf, sizeof(g_term.input_buf));
+    } else if (slot == g_win_mon_slot) {
+        static const uint8_t k_m[] = "\xe7\xb3\xbb\xe7\xbb\x9f\xe7\x9b\x91\xe8\xa7\x86\xe5\x99\xa8 \xc2\xb7 4P+4LPE";
+        fermix_desktop_render_window_chrome(
+            &g_desk, g_render_buf, g_fb_pixels, aa_blob_ptr(), aa_blob_len(),
+            g_wm.win_x[slot], g_wm.win_y[slot], g_wm.win_w[slot], g_wm.win_h[slot],
+            g_wm.win_titlebar_h[slot], (g_wm.focused_slot == slot) ? 1 : 0,
+            k_m, sizeof(k_m) - 1U, wclip->x0, wclip->y0, wclip->x1, wclip->y1);
+        DesktopMonitorSnap ms;
+        uefi_memzero(&ms, sizeof(ms));
+        ms.win_x = g_wm.win_x[slot];
+        ms.win_y = g_wm.win_y[slot];
+        ms.win_w = g_wm.win_w[slot];
+        ms.win_h = g_wm.win_h[slot];
+        ms.titlebar_h = g_wm.win_titlebar_h[slot];
+        ms.clip_x0 = wclip->x0;
+        ms.clip_y0 = wclip->y0;
+        ms.clip_x1 = wclip->x1;
+        ms.clip_y1 = wclip->y1;
+        size_t blen = cstr_len(g_cpu_brand);
+        if (blen > 52U) blen = 52U;
+        uefi_memcpy(ms.cpu_brand, g_cpu_brand, blen);
+        ms.cpu_brand_len = (int64_t)blen;
+        ms.online_cpus = g_hybrid.online_cpus;
+        ms.discovered_cpus = g_hybrid.discovered_cpus;
+        ms.p_core_count = g_hybrid.p_core_count;
+        ms.lpe_core_count = g_hybrid.lpe_core_count;
+        ms.sym_core_count = g_hybrid.sym_core_count;
+        ms.is_x2apic = g_is_x2apic;
+        for (int c = 0; c < 8; c++) {
+            ms.core_types[c] = g_hybrid.cpu_core_type[c];
+            ms.core_ticks[c] = g_hybrid.cpu_ticks[c];
+        }
+        ms.ram_total_mb = g_ram_total_mb;
+        ms.usb_mouse_bound = g_xhci_info.mouse_bound ? 1 : 0;
+        ms.usb_kbd_bound = g_xhci_info.kbd_bound ? 1 : 0;
+        ms.mouse_packets = g_hid.mouse_packets;
+        ms.pat_wc_active = g_pat_wc_active;
+        ms.total_dirty_rects = g_wm.total_dirty_rects;
+        fermix_desktop_render_mon_client(
+            &g_desk, g_render_buf, g_fb_pixels, aa_blob_ptr(), aa_blob_len(), &ms);
+    } else if (slot == g_win_files_slot) {
+        char ftitle[64];
         char clbl[20];
-        filer_copy_cap_label(c, clbl);
-        int64_t sy = body_y + 30 * sc + srow * 28 * sc;
-        if (g_filer.active_cap_slot == c) {
-            fb_fill_rect(cx0 + 4 * sc, sy, side_w - 8 * sc, 24 * sc, 0x324034U);
-            fb_fill_rect(cx0 + 4 * sc, sy, 3 * sc, 24 * sc, MINT_ACCENT_BRIGHT);
-        }
-        fb_draw_utf8(cx0 + 14 * sc, sy + 3 * sc, clbl,
-                     (g_filer.active_cap_slot == c) ? MINT_TEXT_PRIMARY : MINT_TEXT_SECONDARY, sc);
-        srow++;
-    }
-
-    /* Right Confined File List + Bottom File Preview Pane */
-    int64_t rx = cx0 + side_w + 10 * sc;
-    int64_t rw = (cx1 - rx) - 10 * sc;
-    int64_t ry = body_y + 8 * sc;
-
-    for (int64_t i = 0; i < g_filer.visible_count && i < 6; i++) {
-        int64_t fslot = g_filer.visible_file_slots[i];
-        if (fslot < 0 || fslot >= 16 || !g_filer.file_in_use[fslot]) continue;
-        char fname[33];
-        int64_t nlen = g_filer.file_name_len[fslot];
-        if (nlen > 32) nlen = 32;
-        for (int64_t k = 0; k < nlen; k++) {
-            fname[k] = (char)g_filer.file_names[fslot * 32 + k];
-        }
-        fname[nlen] = '\0';
-
-        int64_t iy = ry + i * 28 * sc;
-        if (g_filer.selected_idx == i) {
-            fb_fill_rounded_rect(rx, iy, rw, 25 * sc, 3 * sc, 0x324034U);
-        }
-        fb_fill_rect(rx + 8 * sc, iy + 5 * sc, 13 * sc, 15 * sc, 0x3B4248U);
-        fb_fill_rect(rx + 11 * sc, iy + 9 * sc, 7 * sc, 2 * sc,
-                     can_w ? MINT_ACCENT_GREEN : MINT_WARN_AMBER);
-        fb_fill_rect(rx + 11 * sc, iy + 13 * sc, 5 * sc, 2 * sc, MINT_TEXT_SECONDARY);
-        fb_draw_utf8(rx + 28 * sc, iy + 4 * sc, fname, MINT_TEXT_PRIMARY, sc);
-    }
-
-    /* Bottom File Preview Pane */
-    int64_t prev_h = 74 * sc;
-    int64_t prev_y = cy1 - prev_h - 8 * sc;
-    if (prev_y > ry + 78 * sc) {
-        fb_fill_rounded_rect(rx, prev_y, rw, prev_h, 4 * sc, 0x1B1F1DU);
-        fb_draw_utf8(rx + 10 * sc, prev_y + 6 * sc,
-                     "D3 Filer \xe9\xa2\x84\xe8\xa7\x88 (CapTable):",
-                     MINT_ACCENT_GREEN, sc);
-        char line1[65];
-        size_t plen = cstr_len(g_fm_preview);
-        size_t split = plen;
-        if (split > 48) {
-            split = 48;
-            while (split > 0 && (((uint8_t)g_fm_preview[split]) & 0xC0U) == 0x80U) split--;
-            size_t sp = split;
-            while (sp > 24 && g_fm_preview[sp] != ' ') sp--;
-            if (g_fm_preview[sp] == ' ') split = sp;
-        }
-        uefi_memcpy(line1, g_fm_preview, split);
-        line1[split] = '\0';
-        fb_draw_utf8(rx + 10 * sc, prev_y + 26 * sc, line1, MINT_TEXT_PRIMARY, sc);
-        if (split < plen) {
-            const char *l2 = g_fm_preview + split;
-            while (*l2 == ' ') l2++;
-            fb_draw_utf8(rx + 10 * sc, prev_y + 46 * sc, l2, MINT_TEXT_SECONDARY, sc);
-        }
+        filer_copy_cap_label(g_filer.active_cap_slot, clbl);
+        StrBuf tsb;
+        sb_init(&tsb, ftitle, sizeof(ftitle));
+        sb_puts(&tsb, "\xe6\x96\x87\xe4\xbb\xb6\xe7\xae\xa1\xe7\x90\x86\xe5\x99\xa8 \xc2\xb7 ");
+        sb_puts(&tsb, clbl[0] ? clbl : "@assets");
+        fermix_desktop_render_window_chrome(
+            &g_desk, g_render_buf, g_fb_pixels, aa_blob_ptr(), aa_blob_len(),
+            g_wm.win_x[slot], g_wm.win_y[slot], g_wm.win_w[slot], g_wm.win_h[slot],
+            g_wm.win_titlebar_h[slot], (g_wm.focused_slot == slot) ? 1 : 0,
+            (const uint8_t *)ftitle, cstr_len(ftitle), wclip->x0, wclip->y0, wclip->x1, wclip->y1);
+        DesktopFilesSnap fs;
+        uefi_memzero(&fs, sizeof(fs));
+        fs.win_x = g_wm.win_x[slot];
+        fs.win_y = g_wm.win_y[slot];
+        fs.win_w = g_wm.win_w[slot];
+        fs.win_h = g_wm.win_h[slot];
+        fs.titlebar_h = g_wm.win_titlebar_h[slot];
+        fs.clip_x0 = wclip->x0;
+        fs.clip_y0 = wclip->y0;
+        fs.clip_x1 = wclip->x1;
+        fs.clip_y1 = wclip->y1;
+        fs.active_cap_slot = g_filer.active_cap_slot;
+        fs.can_write = filer_can_write(&g_filer);
+        fs.visible_count = g_filer.visible_count;
+        fs.selected_idx = g_filer.selected_idx;
+        fermix_desktop_render_files_client(
+            &g_desk, g_render_buf, g_fb_pixels, aa_blob_ptr(), aa_blob_len(), &fs,
+            g_filer.cap_in_use, 8U, g_filer.cap_name_len, 8U,
+            g_filer.cap_names, sizeof(g_filer.cap_names),
+            g_filer.visible_file_slots, 16U, g_filer.file_in_use, 16U,
+            g_filer.file_name_len, 16U, g_filer.file_names, sizeof(g_filer.file_names));
     }
 }
 
 static void wm_composite_dirty(int present_now) {
     if (!g_render_buf) return;
-    int restore_cur = g_cursor_drawn;
+    int64_t restore_cur = g_desk.cursor_drawn;
     if (restore_cur) cursor_restore();
 
     int64_t work_h = mint_panel_y();
@@ -2602,7 +1346,6 @@ static void wm_composite_dirty(int present_now) {
         WmRect dr;
         if (!fermix_wm_dirty_get(&g_wm, i, &dr)) continue;
 
-        /* Expand dirty rect slightly to clean multi-layer drop shadows cleanly */
         int64_t dx0 = (dr.x0 - sh_pad > 0) ? (dr.x0 - sh_pad) : 0;
         int64_t dy0 = (dr.y0 - sh_pad > 0) ? (dr.y0 - sh_pad) : 0;
         int64_t dx1 = (dr.x1 + sh_pad < (int64_t)g_fb_w) ? (dr.x1 + sh_pad) : (int64_t)g_fb_w;
@@ -2611,44 +1354,26 @@ static void wm_composite_dirty(int present_now) {
         if ((dx1 % 2) != 0 && dx1 < (int64_t)g_fb_w) dx1++;
 
         if (dy1 > dy0 && dx1 > dx0) {
-            WmRect dclip = {dx0, dy0, dx1, dy1, 1};
-            fb_set_clip(dx0, dy0, dx1, dy1);
-            render_wallpaper_rect(dx0, dy0, dx1, dy1);
+            fermix_desktop_render_wallpaper(&g_desk, g_render_buf, g_fb_pixels, dx0, dy0, dx1, dy1);
 
             /* Back-to-front Z-order compositing over overlapping surfaces */
             for (int64_t rank = 0; rank < 8; rank++) {
                 int64_t slot = fermix_wm_get_z_sorted_slot(&g_wm, rank);
                 if (slot < 0) break;
-                render_window_shadow(slot, &dclip);
+                fermix_desktop_render_window_shadow(
+                    &g_desk, g_render_buf, g_fb_pixels,
+                    g_wm.win_x[slot], g_wm.win_y[slot], g_wm.win_w[slot], g_wm.win_h[slot],
+                    g_wm.win_maximized[slot], dx0, dy0, dx1, dy1);
                 WmRect wclip;
                 if (!fermix_wm_window_clip_to_rect(&g_wm, slot, dx0, dy0, dx1, dy1, &wclip)) {
                     continue;
                 }
-                fb_set_clip(wclip.x0, wclip.y0, wclip.x1, wclip.y1);
-                if (slot == g_win_term_slot) {
-                    render_window_chrome(
-                        slot, "Fermix \xe7\xbb\x88\xe7\xab\xaf \xc2\xb7 Mint-Y-Dark");
-                    render_terminal_window_client(slot, &wclip);
-                } else if (slot == g_win_mon_slot) {
-                    render_window_chrome(
-                        slot, "\xe7\xb3\xbb\xe7\xbb\x9f\xe7\x9b\x91\xe8\xa7\x86\xe5\x99\xa8 \xc2\xb7 4P+4LPE");
-                    render_monitor_window_client(slot, &wclip);
-                } else if (slot == g_win_files_slot) {
-                    char ftitle[64];
-                    char clbl[20];
-                    filer_copy_cap_label(g_filer.active_cap_slot, clbl);
-                    StrBuf tsb;
-                    sb_init(&tsb, ftitle, sizeof(ftitle));
-                    sb_puts(&tsb, "\xe6\x96\x87\xe4\xbb\xb6\xe7\xae\xa1\xe7\x90\x86\xe5\x99\xa8 \xc2\xb7 ");
-                    sb_puts(&tsb, clbl[0] ? clbl : "@assets");
-                    render_window_chrome(slot, ftitle);
-                    render_files_window_client(slot, &wclip);
-                }
+                render_window_client_dispatch(slot, &wclip);
             }
         }
-        fb_reset_clip();
-        if (g_start_menu_open) {
-            render_start_menu();
+        if (g_desk.start_menu_open) {
+            fermix_desktop_render_start_menu(&g_desk, g_render_buf, g_fb_pixels, aa_blob_ptr(),
+                                             aa_blob_len());
         }
         if (present_now) {
             fb_present_rect(dx0, dy0, dx1, dy1);
@@ -2687,7 +1412,6 @@ static void render_all_windows(int present_now) {
 
 static void render_full_screen(void) {
     if (!g_render_buf) return;
-    fb_reset_clip();
     cursor_restore();
     (void)fermix_wm_dirty_add(&g_wm, 0, 0, (int64_t)g_fb_w, mint_panel_y());
     wm_composite_dirty(0);
@@ -2697,12 +1421,13 @@ static void render_full_screen(void) {
 }
 
 static void toggle_start_menu(int open_state) {
-    int64_t mx, my, mw, mh;
-    start_menu_rect(&mx, &my, &mw, &mh);
-    g_start_menu_open = open_state;
-    g_start_menu_hover = -1;
-    (void)fermix_wm_dirty_add(&g_wm, mx - 8 * g_layout.scale, my - 8 * g_layout.scale,
-                              mw + 16 * g_layout.scale, mh + 16 * g_layout.scale);
+    DesktopRect mr;
+    fermix_desktop_start_menu_rect(&g_desk, &mr);
+    g_desk.start_menu_open = open_state ? 1 : 0;
+    g_desk.start_menu_hover = -1;
+    (void)fermix_wm_dirty_add(&g_wm, mr.x0 - 8 * g_layout.scale, mr.y0 - 8 * g_layout.scale,
+                              (mr.x1 - mr.x0) + 16 * g_layout.scale,
+                              (mr.y1 - mr.y0) + 16 * g_layout.scale);
     wm_composite_dirty(0);
     render_bottom_panel(1);
 }
@@ -3216,41 +1941,17 @@ static void exec_shell_command(const char *cmd) {
  * ========================================================================= */
 static void handle_panel_button_click(int64_t btn) {
     if (btn == 0) {
-        toggle_start_menu(!g_start_menu_open);
+        toggle_start_menu(!g_desk.start_menu_open);
         return;
     }
-    if (g_start_menu_open) toggle_start_menu(0);
+    if (g_desk.start_menu_open) toggle_start_menu(0);
     if (btn == 1) ensure_app_open_and_focus(MINT_WIN_ID_TERM);
     else if (btn == 2) ensure_app_open_and_focus(MINT_WIN_ID_FILES);
     else if (btn == 3) ensure_app_open_and_focus(MINT_WIN_ID_MON);
     else if (btn == 4) trigger_reboot();
 }
 
-static int hit_test_start_menu(int64_t px, int64_t py) {
-    if (!g_start_menu_open) return -2;
-    int64_t sc = g_layout.scale;
-    int64_t mx, my, mw, mh;
-    start_menu_rect(&mx, &my, &mw, &mh);
-    if (px < mx || px >= mx + mw || py < my || py >= my + mh) return -2;
-
-    int64_t rail_w = 56 * sc;
-    if (px < mx + rail_w) {
-        for (int i = 0; i < 4; i++) {
-            int64_t fy = (i < 3) ? (my + 14 * sc + (int64_t)i * 48 * sc) : (my + mh - 50 * sc);
-            if (py >= fy && py < fy + 40 * sc) return 10 + i;
-        }
-        return -1;
-    }
-    int64_t ry = my + 48 * sc;
-    int64_t row_h = 44 * sc;
-    for (int i = 0; i < 5; i++) {
-        if (py >= ry && py < ry + row_h - 4 * sc) return i;
-        ry += row_h;
-    }
-    return -1;
-}
-
-static void handle_start_menu_action(int item) {
+static void handle_start_menu_action(int64_t item) {
     toggle_start_menu(0);
     if (item == 0 || item == 10) {
         ensure_app_open_and_focus(MINT_WIN_ID_TERM);
@@ -3271,37 +1972,23 @@ static int handle_files_client_click(int64_t px, int64_t py) {
         !g_wm.win_visible[g_win_files_slot]) {
         return 0;
     }
-    int64_t sc = g_layout.scale;
-    int64_t cx0 = g_wm.win_x[g_win_files_slot] + sc;
-    int64_t cy0 = g_wm.win_y[g_win_files_slot] + g_wm.win_titlebar_h[g_win_files_slot];
-    int64_t body_y = cy0 + 30 * sc;
-    int64_t side_w = 114 * sc;
-
-    if (px >= cx0 && px < cx0 + side_w && py >= body_y) {
-        int64_t srow = 0;
-        for (int64_t c = 0; c < 8; c++) {
-            if (!g_filer.cap_in_use[c]) continue;
-            int64_t sy = body_y + 30 * sc + srow * 28 * sc;
-            if (py >= sy && py < sy + 24 * sc) {
-                (void)fermix_filer_select_cap(&g_filer, c);
-                if (g_filer.visible_count > 0) (void)fermix_filer_select_item(&g_filer, 0);
-                filer_refresh_preview();
-                render_all_windows(1);
-                return 1;
-            }
-            srow++;
-        }
-    } else if (px >= cx0 + side_w + 10 * sc && py >= body_y + 8 * sc) {
-        int64_t ry = body_y + 8 * sc;
-        for (int64_t i = 0; i < g_filer.visible_count && i < 6; i++) {
-            int64_t iy = ry + i * 28 * sc;
-            if (py >= iy && py < iy + 25 * sc) {
-                (void)fermix_filer_select_item(&g_filer, i);
-                filer_refresh_preview();
-                render_all_windows(1);
-                return 1;
-            }
-        }
+    int64_t hit_kind = 0;
+    int64_t idx = fermix_desktop_hit_test_files_client(
+        &g_desk, g_wm.win_x[g_win_files_slot], g_wm.win_y[g_win_files_slot],
+        g_wm.win_titlebar_h[g_win_files_slot], px, py, g_filer.cap_in_use, 8U,
+        g_filer.visible_count, &hit_kind);
+    if (hit_kind == 1 && idx >= 0) {
+        (void)fermix_filer_select_cap(&g_filer, idx);
+        if (g_filer.visible_count > 0) (void)fermix_filer_select_item(&g_filer, 0);
+        filer_refresh_preview();
+        render_all_windows(1);
+        return 1;
+    }
+    if (hit_kind == 2 && idx >= 0) {
+        (void)fermix_filer_select_item(&g_filer, idx);
+        filer_refresh_preview();
+        render_all_windows(1);
+        return 1;
     }
     return 0;
 }
@@ -3326,28 +2013,13 @@ static void handle_ascii_key(uint8_t ch) {
     }
 }
 
-static int hit_test_taskbar(int64_t px, int64_t py) {
-    int64_t pan_y = mint_panel_y();
-    if (py < pan_y) return -1;
-    int64_t tx = taskbar_start_x();
-    int64_t tw = taskbar_item_w();
-    int64_t sc = g_layout.scale;
-    int64_t slots[3] = {g_win_term_slot, g_win_files_slot, g_win_mon_slot};
-    for (int i = 0; i < 3; i++) {
-        if (slots[i] < 0 || !g_wm.win_used[slots[i]]) continue;
-        if (px >= tx && px < tx + tw) return i;
-        tx += tw + 4 * sc;
-    }
-    return -1;
-}
-
 static void on_xhci_mouse_report(const uint8_t *rep, uint32_t len) {
     uint8_t b0 = len > 0 ? rep[0] : 0;
     uint8_t b1 = len > 1 ? rep[1] : 0;
     uint8_t b2 = len > 2 ? rep[2] : 0;
     uint8_t b3 = len > 3 ? rep[3] : 0;
     int64_t prev_hover = g_hid.hovered_btn;
-    int prev_task_hover = g_panel_hover_task;
+    int64_t prev_task_hover = g_desk.panel_hover_task;
     int64_t clicked = fermix_hid_decode_mouse(&g_hid, b0, b1, b2, b3, (int64_t)len);
     uint32_t left_now = g_hid.buttons & 1U;
     uint32_t left_prev = g_hid.prev_buttons & 1U;
@@ -3357,8 +2029,8 @@ static void on_xhci_mouse_report(const uint8_t *rep, uint32_t len) {
         return;
     }
 
-    if (g_start_menu_open) {
-        int sm_hit = hit_test_start_menu(g_hid.cursor_x, g_hid.cursor_y);
+    if (g_desk.start_menu_open) {
+        int64_t sm_hit = fermix_desktop_hit_test_start_menu(&g_desk, g_hid.cursor_x, g_hid.cursor_y);
         if (left_now && !left_prev) {
             if (sm_hit >= 0) {
                 handle_start_menu_action(sm_hit);
@@ -3367,22 +2039,26 @@ static void on_xhci_mouse_report(const uint8_t *rep, uint32_t len) {
             if (sm_hit == -2) {
                 toggle_start_menu(0);
             }
-        } else if (sm_hit != g_start_menu_hover && sm_hit >= -1) {
-            g_start_menu_hover = sm_hit;
-            int64_t mx, my, mw, mh;
-            start_menu_rect(&mx, &my, &mw, &mh);
-            (void)fermix_wm_dirty_add(&g_wm, mx, my, mw, mh);
+        } else if (sm_hit != g_desk.start_menu_hover && sm_hit >= -1) {
+            g_desk.start_menu_hover = sm_hit;
+            DesktopRect mr;
+            fermix_desktop_start_menu_rect(&g_desk, &mr);
+            (void)fermix_wm_dirty_add(&g_wm, mr.x0, mr.y0, mr.x1 - mr.x0, mr.y1 - mr.y0);
             wm_composite_dirty(1);
             return;
         }
     }
 
-    g_panel_hover_task = hit_test_taskbar(g_hid.cursor_x, g_hid.cursor_y);
+    int64_t u0 = (g_win_term_slot >= 0 && g_wm.win_used[g_win_term_slot]) ? 1 : 0;
+    int64_t u1 = (g_win_files_slot >= 0 && g_wm.win_used[g_win_files_slot]) ? 1 : 0;
+    int64_t u2 = (g_win_mon_slot >= 0 && g_wm.win_used[g_win_mon_slot]) ? 1 : 0;
+    g_desk.panel_hover_task =
+        fermix_desktop_hit_test_taskbar(&g_desk, g_hid.cursor_x, g_hid.cursor_y, u0, u1, u2);
 
     if (left_now && !left_prev) {
-        if (g_panel_hover_task >= 0) {
+        if (g_desk.panel_hover_task >= 0) {
             int64_t slots[3] = {g_win_term_slot, g_win_files_slot, g_win_mon_slot};
-            int64_t sl = slots[g_panel_hover_task];
+            int64_t sl = slots[g_desk.panel_hover_task];
             if (sl >= 0 && g_wm.win_used[sl]) {
                 if (g_wm.focused_slot == sl && g_wm.win_visible[sl] && !g_wm.win_minimized[sl]) {
                     (void)fermix_wm_minimize_window(&g_wm, sl);
@@ -3413,7 +2089,7 @@ static void on_xhci_mouse_report(const uint8_t *rep, uint32_t len) {
         (void)fermix_wm_pointer_up(&g_wm);
     }
 
-    if (g_hid.hovered_btn != prev_hover || g_panel_hover_task != prev_task_hover) {
+    if (g_hid.hovered_btn != prev_hover || g_desk.panel_hover_task != prev_task_hover) {
         render_bottom_panel(1);
     } else {
         cursor_restore();
@@ -3429,58 +2105,13 @@ static void on_xhci_kbd_report(const uint8_t *rep, uint32_t len) {
     if (ch != 0) handle_ascii_key(ch);
 }
 
-static uint8_t g_ps2_lshift = 0;
-static uint8_t g_ps2_rshift = 0;
-static uint8_t g_ps2_caps = 0;
-static uint8_t g_ps2_e0 = 0;
-
 static void poll_ps2_fallback(void) {
     for (int n = 0; n < 8; n++) {
         uint8_t st = uefi_inb(0x64);
         if (st == 0xFF || (st & 0x21U) != 0x01U) return;
         uint8_t sc = uefi_inb(0x60);
-
-        if (sc == 0xE0U) {
-            g_ps2_e0 = 1U;
-            continue;
-        }
-        if (g_ps2_e0) {
-            g_ps2_e0 = 0U;
-            if (sc == 0x53U) handle_ascii_key(8U);
-            continue;
-        }
-
-        if (sc == 0x2AU) { g_ps2_lshift = 1U; continue; }
-        if (sc == 0xAAU) { g_ps2_lshift = 0U; continue; }
-        if (sc == 0x36U) { g_ps2_rshift = 1U; continue; }
-        if (sc == 0xB6U) { g_ps2_rshift = 0U; continue; }
-        if (sc == 0x3AU) { g_ps2_caps ^= 1U; continue; }
-        if (sc & 0x80U) continue;
-
-        static const char MAP_NORM[58] = {
-            0, 27, '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 8, '\t',
-            'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\n', 0,
-            'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`', 0, '\\',
-            'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 0, '*', 0, ' '
-        };
-        static const char MAP_SHIFT[58] = {
-            0, 27, '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+', 8, '\t',
-            'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}', '\n', 0,
-            'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', 0x22, '~', 0, '|',
-            'Z', 'X', 'C', 'V', 'B', 'N', 'M', '<', '>', '?', 0, '*', 0, ' '
-        };
-
-        if (sc < 58U) {
-            uint8_t shift = (uint8_t)(g_ps2_lshift | g_ps2_rshift);
-            char base = MAP_NORM[sc];
-            char ch = shift ? MAP_SHIFT[sc] : base;
-            if (base >= 'a' && base <= 'z') {
-                ch = (shift ^ g_ps2_caps) ? MAP_SHIFT[sc] : base;
-            }
-            if (ch != 0) {
-                handle_ascii_key((uint8_t)ch);
-            }
-        }
+        uint8_t ch = fermix_desktop_ps2_decode(&g_desk, sc);
+        if (ch != 0) handle_ascii_key(ch);
     }
 }
 
@@ -3497,85 +2128,17 @@ static int guid_eq(const EFI_GUID *a, const EFI_GUID *b) {
     return 1;
 }
 
-static int g_splash_drawn = 0;
-static uint32_t g_splash_tick = 0;
-
 static void draw_boot_splash(int pct, const char *stage_msg) {
     if (!g_render_buf || g_fb_w == 0 || g_fb_h == 0) return;
-    if (pct < 0) pct = 0;
-    if (pct > 100) pct = 100;
-    g_splash_tick++;
-
-    int64_t sc = g_layout.scale > 0 ? g_layout.scale : 1;
-    int64_t card_w = 500 * sc;
-    if (card_w > (int64_t)g_fb_w - 40 * sc) card_w = (int64_t)g_fb_w - 40 * sc;
-    int64_t card_h = 196 * sc;
-    int64_t card_x = ((int64_t)g_fb_w - card_w) / 2;
-    int64_t card_y = ((int64_t)g_fb_h - card_h) / 2;
-
-    fb_reset_clip();
-    if (!g_splash_drawn) {
-        fb_fill_rect(0, 0, (int64_t)g_fb_w, (int64_t)g_fb_h, 0x141A1CU);
-        fb_fill_rounded_rect(card_x - 2 * sc, card_y - 2 * sc, card_w + 4 * sc, card_h + 4 * sc,
-                             6 * sc, 0x343F3AU);
-        fb_fill_rounded_rect(card_x, card_y, card_w, card_h, 5 * sc, 0x1E2523U);
-        fb_fill_rect(card_x, card_y, card_w, 4 * sc, MINT_ACCENT_GREEN);
-
-        const char *title = "FERMIX OS";
-        int64_t title_sc = sc * 2;
-        int64_t tw = fb_measure_utf8(title, title_sc);
-        fb_draw_utf8(card_x + (card_w - tw) / 2, card_y + 24 * sc, title, MINT_TEXT_PRIMARY,
-                     title_sc);
-
-        const char *sub = "Linux Mint Cinnamon (Mint-Y-Dark)  |  UEFI Live";
-        int64_t sw = fb_measure_utf8(sub, sc);
-        fb_draw_utf8(card_x + (card_w - sw) / 2, card_y + 68 * sc, sub, MINT_ACCENT_BRIGHT, sc);
-
-        g_splash_drawn = 1;
-        fb_mark_dirty(0, 0, (int64_t)g_fb_w, (int64_t)g_fb_h);
+    const uint8_t *mp = stage_msg ? (const uint8_t *)stage_msg : k_empty_u8;
+    size_t mlen = stage_msg ? cstr_len(stage_msg) : 0U;
+    uint32_t *vp = g_backbuf ? g_fb_vram : g_dummy_vram;
+    size_t vlen = g_backbuf ? g_fb_pixels : 0U;
+    fermix_desktop_draw_boot_splash(&g_desk, g_render_buf, g_fb_pixels, vp, vlen, aa_blob_ptr(),
+                                    aa_blob_len(), (int64_t)pct, mp, mlen);
+    if (g_backbuf) {
+        __asm__ volatile("sfence" ::: "memory");
     }
-
-    int64_t bar_margin = 36 * sc;
-    int64_t bar_x = card_x + bar_margin;
-    int64_t bar_y = card_y + 108 * sc;
-    int64_t bar_w = card_w - 2 * bar_margin;
-    int64_t bar_h = 14 * sc;
-
-    fb_fill_rect(card_x + 12 * sc, bar_y - 4 * sc, card_w - 24 * sc, 72 * sc, 0x1E2523U);
-    fb_fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, 4 * sc, 0x141817U);
-
-    int64_t fill_w = (bar_w * (int64_t)pct) / 100;
-    if (fill_w > 0) {
-        fb_fill_rounded_rect(bar_x, bar_y, fill_w, bar_h, 4 * sc, MINT_ACCENT_BADGE);
-        int64_t pulse_w = 40 * sc;
-        if (pulse_w > fill_w) pulse_w = fill_w;
-        int64_t span = fill_w - pulse_w;
-        int64_t pulse_off =
-            (span > 0) ? (int64_t)((g_splash_tick * 29U) % (uint32_t)(span + 1)) : 0;
-        fb_fill_rect(bar_x + pulse_off, bar_y + 2 * sc, pulse_w, bar_h - 4 * sc, 0xA8CE95U);
-    }
-
-    char pct_buf[8];
-    int pi = 0;
-    if (pct >= 100) {
-        pct_buf[pi++] = '1'; pct_buf[pi++] = '0'; pct_buf[pi++] = '0';
-    } else if (pct >= 10) {
-        pct_buf[pi++] = (char)('0' + (pct / 10));
-        pct_buf[pi++] = (char)('0' + (pct % 10));
-    } else {
-        pct_buf[pi++] = (char)('0' + pct);
-    }
-    pct_buf[pi++] = '%';
-    pct_buf[pi] = '\0';
-
-    if (stage_msg) {
-        fb_draw_utf8(bar_x, bar_y + bar_h + 14 * sc, stage_msg, MINT_TEXT_SECONDARY, sc);
-    }
-    int64_t pw = fb_measure_utf8(pct_buf, sc);
-    fb_draw_utf8(bar_x + bar_w - pw, bar_y + bar_h + 14 * sc, pct_buf, MINT_ACCENT_BRIGHT, sc);
-
-    fb_mark_dirty(card_x + 8 * sc, bar_y - 6 * sc, card_w - 16 * sc, 78 * sc);
-    fb_present();
 }
 
 static void on_xhci_boot_progress(uint32_t step, uint32_t total) {
@@ -3689,6 +2252,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         }
     }
     g_render_buf = g_backbuf ? g_backbuf : g_fb_vram;
+    g_fb_pixels = (size_t)g_fb_stride * (size_t)g_fb_h;
 
     /* 3.5 Load external `\fermix\assets\core.fmxpkg` into EfiLoaderData BEFORE ExitBootServices */
     uefi_load_fmxpkg_before_ebs(ImageHandle, bs, &g_boot_info);
@@ -3731,7 +2295,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     enable_gop_pat_wc(gop_phys, gop_bytes);
 
     (void)fermix_fb_compute_layout(&g_layout, g_fb_w, g_fb_h, g_fb_fmt);
-    fb_reset_clip();
+    fermix_desktop_init(&g_desk, (int64_t)g_fb_w, (int64_t)g_fb_h, (int64_t)g_fb_stride,
+                        g_fb_fmt, g_layout.scale);
     fermix_fb_dirty_reset(&g_dirty);
     init_uefi_fmxpkg_assets();
     draw_boot_splash(15, "Initializing UEFI GOP & PAT-WC...");
@@ -3770,7 +2335,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     uefi_serial_put_dec(g_backbuf ? 1ULL : 0ULL);
     uefi_serial_puts("\n");
 
-    if (g_boot_info.assets_valid && g_aa_glyphs != NULL) {
+    if (g_boot_info.assets_valid && g_desk.aa_valid != 0) {
         uefi_serial_puts("[fermix-uefi] FMXPKG @assets ok | phys=");
         uefi_serial_put_hex(g_boot_info.assets_phys_addr);
         uefi_serial_puts(" size=");
@@ -3828,7 +2393,6 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     uefi_serial_puts("\n");
 
     /* Initialize Cinnamon Mint-Y-Dark Compositor (Bottom Panel + 3 Windows) */
-    fb_reset_clip();
     fermix_fb_dirty_reset(&g_dirty);
     int64_t sc_wm = g_layout.scale;
     int64_t pan_h = mint_panel_height();
@@ -3920,6 +2484,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         int64_t st_hybrid = fermix_hybrid_self_test();
         int64_t st_hid = fermix_hid_self_test();
         int64_t st_fb = fermix_fb_self_test();
+        int64_t st_desk = fermix_desktop_self_test();
         int64_t st_wm = fermix_wm_comp_self_test();
         uint64_t stress_csum = fermix_hybrid_sched_stress(&g_hybrid);
 
@@ -3989,8 +2554,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         g_hid.cursor_x = (int64_t)g_fb_w / 2;
         g_hid.cursor_y = work_h / 2;
         g_hid.hovered_btn = -1;
-        g_panel_hover_task = -1;
-        g_start_menu_open = 0;
+        g_desk.panel_hover_task = -1;
+        g_desk.start_menu_open = 0;
         render_full_screen();
 
         uefi_serial_puts("[fermix-uefi] HYBRID_SCHED ok | self_test=");
@@ -4006,7 +2571,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         uefi_serial_puts("[fermix-uefi] HID+FB ok | hid_st=");
         uefi_serial_put_dec((uint64_t)(st_hid == 0 ? 1 : 0));
         uefi_serial_puts(" fb_st=");
-        uefi_serial_put_dec((uint64_t)(st_fb == 0 ? 1 : 0));
+        uefi_serial_put_dec((uint64_t)((st_fb == 0 && st_desk == 0) ? 1 : 0));
         uefi_serial_puts(" vclicks=");
         uefi_serial_put_dec((uint64_t)vclicks);
         uefi_serial_puts("\n");

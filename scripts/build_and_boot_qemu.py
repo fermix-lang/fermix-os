@@ -36,6 +36,7 @@ KERNEL_MODULES: tuple[str, ...] = (
     "hid",
     "fb",
     "wm_comp",
+    "uefi_desktop",
     "panel",
     "terminal",
     "host_bridge",

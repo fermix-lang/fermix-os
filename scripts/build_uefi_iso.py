@@ -33,6 +33,10 @@ UEFI_KERNEL_MODULES: tuple[str, ...] = (
     "shell",
 )
 
+UEFI_HAL_MODULES: tuple[str, ...] = (
+    "xhci",
+)
+
 EXPECTED_UEFI_SERIAL_MARKERS: tuple[str, ...] = (
     "[fermix-uefi] x86_64 UEFI live mode active",
     "[fermix-uefi] GOP ok | res=",
@@ -238,9 +242,45 @@ def build_uefi_iso(fermix_dir: Path | None = None, requested_cc: str | None = No
         )
         objs.append(out_o)
 
+    for mod in UEFI_HAL_MODULES:
+        fmx_path = ROOT / "hal" / f"{mod}.fmx"
+        diag_file = gen_dir / f"hal_{mod}.diag"
+        out_prefix = gen_dir / f"hal_{mod}"
+        out_c = gen_dir / f"hal_{mod}.c"
+        out_o = gen_dir / f"hal_{mod}.o"
+        print(f"[fermix-uefi] checking & emitting hal/{mod}.fmx via {tc.source_label}...")
+        run_cmd([str(tc.fermix1), "check", str(fmx_path), str(diag_file)], cwd=ROOT)
+        diag_text = diag_file.read_text(encoding="utf-8").strip()
+        if diag_text:
+            raise RuntimeError(f"Fermix diagnostics for hal/{mod}.fmx:\n{diag_text}")
+        run_cmd(
+            [
+                str(tc.fermix1),
+                "emit",
+                "--lib",
+                "--profile=freestanding",
+                str(fmx_path),
+                str(out_prefix),
+            ],
+            cwd=ROOT,
+        )
+        run_cmd(
+            [
+                *uefi_cflags,
+                "-include",
+                str(trap_hdr),
+                f"-I{gen_dir}",
+                "-c",
+                str(out_c),
+                "-o",
+                str(out_o),
+            ],
+            cwd=ROOT,
+        )
+        objs.append(out_o)
+
     boot_dir = ROOT / "boot" / "uefi_x86_64"
     tramp_o = uefi_build / "uefi_ap_tramp.o"
-    xhci_o = uefi_build / "xhci.o"
     efi_boot_o = uefi_build / "efi_boot.o"
 
     print("[fermix-uefi] assembling relocatable UEFI AP trampoline...")
@@ -256,11 +296,7 @@ def build_uefi_iso(fermix_dir: Path | None = None, requested_cc: str | None = No
         ],
         cwd=ROOT,
     )
-    print("[fermix-uefi] compiling xHCI HID driver & UEFI bootloader...")
-    run_cmd(
-        [*uefi_cflags, f"-I{boot_dir}", "-c", str(boot_dir / "xhci.c"), "-o", str(xhci_o)],
-        cwd=ROOT,
-    )
+    print("[fermix-uefi] compiling UEFI bootloader...")
     run_cmd(
         [
             *uefi_cflags,
@@ -273,7 +309,7 @@ def build_uefi_iso(fermix_dir: Path | None = None, requested_cc: str | None = No
         ],
         cwd=ROOT,
     )
-    objs.extend([tramp_o, xhci_o, efi_boot_o])
+    objs.extend([tramp_o, efi_boot_o])
 
     bootx64_efi = efi_boot_dir / "BOOTX64.EFI"
     print("[fermix-uefi] linking PE32+ EFI/BOOT/BOOTX64.EFI via lld...")

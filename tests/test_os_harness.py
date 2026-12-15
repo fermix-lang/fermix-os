@@ -29,6 +29,7 @@ class FermixOsHarnessTests(unittest.TestCase):
         self.assertEqual(gov.check_required_and_forbidden_files(ROOT), [])
         self.assertEqual(gov.check_toolchain_contract(ROOT), [])
         self.assertEqual(gov.check_kernel_fmx_hygiene(ROOT), [])
+        self.assertEqual(gov.check_hal_fmx_governance(ROOT), [])
         self.assertEqual(gov.check_actions_sha_pinning(ROOT), [])
         self.assertEqual(gov.check_doc_ssot_invariants(ROOT), [])
 
@@ -191,12 +192,14 @@ class FermixOsHarnessTests(unittest.TestCase):
             "assets/fonts/zh16.bin",
             "boot/uefi_x86_64/uefi_ap_tramp.S",
             "boot/uefi_x86_64/xhci.h",
-            "boot/uefi_x86_64/xhci.c",
+            "hal/xhci.fmx",
             "boot/uefi_x86_64/efi_boot.c",
             "scripts/build_uefi_iso.py",
             "scripts/gen_aa_font.py",
         ):
             self.assertTrue((ROOT / rel).is_file(), f"Missing UEFI file: {rel}")
+        self.assertFalse((ROOT / "boot" / "uefi_x86_64" / "xhci.c").exists())
+        self.assertIn("xhci", uefi_build.UEFI_HAL_MODULES)
         for mod in ("hybrid_sched", "hid", "fb", "wm_comp", "cap", "vfs", "shell"):
             self.assertIn(mod, uefi_build.UEFI_KERNEL_MODULES)
         self.assertTrue(
@@ -335,6 +338,32 @@ class FermixOsHarnessTests(unittest.TestCase):
                 encoding="utf-8",
             )
             self.assertEqual(gov.check_actions_sha_pinning(root), [])
+
+    def test_hal_fmx_governance_tier_boundaries(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            (root / "hal").mkdir(parents=True)
+            (root / "kernel" / "src").mkdir(parents=True)
+            (root / "hal" / "xhci.fmx").write_text(
+                'module xhci;\nextern "C" fn uefi_delay_us(us: u64);\n'
+                'fn bar() using (Asm) { raw(Asm) { @asm("mfence"); } }\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(gov.check_hal_fmx_governance(root), [])
+
+            # C files under hal/ must be rejected
+            (root / "hal" / "bad.c").write_text("int x;\n", encoding="utf-8")
+            errs = gov.check_hal_fmx_governance(root)
+            self.assertTrue(any("hal/bad.c" in e for e in errs), errs)
+
+            # raw(Asm) under kernel/src/ must still be rejected
+            (root / "kernel" / "src" / "bad.fmx").write_text(
+                'module bad;\nfn f() using (Asm) { raw(Asm) { @asm("nop"); } }\n',
+                encoding="utf-8",
+            )
+            k_errs = gov.check_kernel_fmx_hygiene(root)
+            self.assertTrue(any("raw(Asm)" in e for e in k_errs), k_errs)
+
 
 if __name__ == "__main__":
     unittest.main()

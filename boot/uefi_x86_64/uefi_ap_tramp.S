@@ -77,9 +77,12 @@ uefi_ap_patch_mb_cr3:
     orl $((1 << 8) | (1 << 11)), %eax
     wrmsr
 
-    /* Enable Paging (CR0.PG = bit 31) */
+    /* Enable Paging (CR0.PG = bit 31), Write Protect (CR0.WP = bit 16),
+     * Monitor Coprocessor (CR0.MP = bit 1), and clear Emulation (CR0.EM = bit 2)
+     * so SSE instructions never #UD on strict firmware. */
     movl %cr0, %eax
-    orl $(1 << 31), %eax
+    andl $~(1 << 2), %eax
+    orl $((1 << 31) | (1 << 16) | (1 << 1)), %eax
     movl %eax, %cr0
 
     /* Far jump into 64-bit Long Mode (CS = 0x18) */

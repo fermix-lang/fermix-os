@@ -63,6 +63,7 @@ _start32:
     movl %ebx, %ebp
 
     /* Zero PML4, PDPT, and PD tables (3 * 4096 bytes) */
+    cld
     movl $pml4_table, %edi
     xorl %eax, %eax
     movl $(4096 * 3 / 4), %ecx
@@ -105,9 +106,9 @@ _start32:
     orl $((1 << 8) | (1 << 11)), %eax
     wrmsr
 
-    /* Enable Paging in CR0 */
+    /* Enable Paging (CR0.PG = bit 31) and Write Protect (CR0.WP = bit 16) */
     movl %cr0, %eax
-    orl $(1 << 31), %eax
+    orl $((1 << 31) | (1 << 16)), %eax
     movl %eax, %cr0
 
     /* Load 64-bit GDT and far-jump into 64-bit long mode */

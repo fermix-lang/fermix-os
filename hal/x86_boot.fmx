@@ -435,6 +435,7 @@ extern "C" fn fermix_panel_self_test() -> i64;
 extern "C" fn fermix_terminal_self_test() -> i64;
 extern "C" fn fermix_host_bridge_self_test() -> i64;
 extern "C" fn fermix_filer_self_test() -> i64;
+extern "C" fn fermix_desktop_iso_self_test() -> i64;
 extern "C" fn fermix_os_total_frames() -> i64;
 extern "C" fn fermix_kmain() -> i64;
 
@@ -3897,6 +3898,17 @@ export "C" fn kentry_x86_64(mb_magic: u32, mb_info_addr: u32) using (Mem, Asm, F
         }
     }
     raw(FFI) { hal_serial_puts("[fermix-os] D3 FILER ok | caps=4 ro_dual=1 no_root=1 traversal_deny=1 tmp_rw=1 PASS\n"); }
+
+    let d4_rc: i64 = raw(FFI) { fermix_desktop_iso_self_test() };
+    if d4_rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] D4 RING3_HOTUPG self_test FAILED rc=");
+            hal_serial_write_i64(d4_rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("D4 RING3_HOTUPG self-test failed");
+        }
+    }
+    raw(FFI) { hal_serial_puts("[fermix-os] D4 RING3_HOTUPG ok | windows=4 cr3_isolated=4 fmx1_upg=v1.0.0->v1.1.0 PASS\n"); }
 
     init_and_verify_p2_fmxpkg_assets();
     init_and_verify_l1_elf64_exec();

@@ -150,6 +150,10 @@ pub resilient struct DesktopMonitorSnap {
     mouse_packets: u64,
     pat_wc_active: i64,
     total_dirty_rects: i64,
+    d4_cr3_isolated: i64,
+    d4_window_count: i64,
+    d4_fmx1_gen: i64,
+    d4_fmx1_minor: i64,
 }
 
 pub resilient struct DesktopFilesSnap {
@@ -2146,8 +2150,8 @@ export "C" fn fermix_desktop_render_mon_client(
     fill_rounded_rect(inout ctx, inout fb, tx, ty + 19 * sc, (inner_w * (mem_pct as i64)) / 100, 8 * sc, 3 * sc, MINT_ACCENT_BADGE);
     ty = ty + 36 * sc;
 
-    // Telemetry Card: xHCI USB + GOP PAT-WC
-    fill_rounded_rect(inout ctx, inout fb, tx, ty, inner_w, 56 * sc, 4 * sc, MINT_CARD_BG);
+    // Telemetry Card: xHCI USB + GOP PAT-WC + D4 Ring-3 CR3 & FMX1 Hot-Upgrade
+    fill_rounded_rect(inout ctx, inout fb, tx, ty, inner_w, 76 * sc, 4 * sc, MINT_CARD_BG);
     var u1: FmtBuf = @zeroed();
     let xhci_s: [u8; 10] = [120, 72, 67, 73, 32, 85, 83, 66, 58, 32];
     fmt_puts(inout u1, xhci_s);
@@ -2193,6 +2197,23 @@ export "C" fn fermix_desktop_render_mon_client(
     fmt_puts(inout u2, drt_s);
     fmt_put_u64(inout u2, snap.total_dirty_rects as u64);
     let _xu2: i64 = draw_fmt(inout ctx, inout fb, aa_blob, tx + 10 * sc, ty + 30 * sc, u2, MINT_TEXT_SECONDARY, sc);
+
+    var u3: FmtBuf = @zeroed();
+    // "D4 R3 CR3="
+    let d4_s: [u8; 10] = [68, 52, 32, 82, 51, 32, 67, 82, 51, 61];
+    fmt_puts(inout u3, d4_s);
+    fmt_put_u64(inout u3, snap.d4_cr3_isolated as u64);
+    fmt_putc(inout u3, 47);
+    fmt_put_u64(inout u3, snap.d4_window_count as u64);
+    // " | FMX1 panel v1.0->v1."
+    let fmx1_s: [u8; 23] = [32, 124, 32, 70, 77, 88, 49, 32, 112, 97, 110, 101, 108, 32, 118, 49, 46, 48, 45, 62, 118, 49, 46];
+    fmt_puts(inout u3, fmx1_s);
+    fmt_put_u64(inout u3, snap.d4_fmx1_minor as u64);
+    // " gen="
+    let gen_s: [u8; 5] = [32, 103, 101, 110, 61];
+    fmt_puts(inout u3, gen_s);
+    fmt_put_u64(inout u3, snap.d4_fmx1_gen as u64);
+    let _xu3: i64 = draw_fmt(inout ctx, inout fb, aa_blob, tx + 10 * sc, ty + 52 * sc, u3, MINT_ACCENT_BRIGHT, sc);
 }
 
 @no_recursion

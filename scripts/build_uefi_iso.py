@@ -26,6 +26,7 @@ UEFI_KERNEL_MODULES: tuple[str, ...] = (
     "panel",
     "terminal",
     "filer",
+    "desktop_iso",
     "elf64",
     "domain_drv",
     "cap",
@@ -54,6 +55,7 @@ EXPECTED_UEFI_SERIAL_MARKERS: tuple[str, ...] = (
     "[fermix-uefi] WM_COMP ok | windows=3 z_focus=1 drag=1 dirty_rects=",
     "[fermix-uefi] VFS+SHELL ok | ram_only=1",
     "[fermix-uefi] DESKTOP LIVE ok | panel=1 terminal=1 filer=1 l1_elf=1 fmx1_hot_upgrade=1 PASS",
+    "[fermix-uefi] D4 RING3_HOTUPG ok | windows=3 cr3_isolated=3 fmx1_upg=v1.0.0->v1.1.0 PASS",
     "[fermix-uefi] UI_READY",
     "[fermix-uefi] BOOT PASS",
 )

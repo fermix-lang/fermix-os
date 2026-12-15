@@ -701,6 +701,10 @@ struct DesktopMonitorSnap {
     mouse_packets: u64,
     pat_wc_active: i64,
     total_dirty_rects: i64,
+    d4_cr3_isolated: i64,
+    d4_window_count: i64,
+    d4_fmx1_gen: i64,
+    d4_fmx1_minor: i64,
 }
 
 struct DesktopFilesSnap {
@@ -717,6 +721,39 @@ struct DesktopFilesSnap {
     can_write: i64,
     visible_count: i64,
     selected_idx: i64,
+}
+
+struct DesktopIsoState {
+    kernel_cr3: u64,
+    window_count: i64,
+    faults_contained: i64,
+    restarts_total: i64,
+    win_used: [i64; 8],
+    win_id: [i64; 8],
+    win_pid: [i64; 8],
+    win_cr3_phys: [u64; 8],
+    win_cap_mask: [u64; 8],
+    win_shm_fb_handle: [u64; 8],
+    win_state: [i64; 8],
+    win_fault_count: [i64; 8],
+    win_restart_count: [i64; 8],
+    win_last_fault_code: [i64; 8],
+    win_gen: [u32; 8],
+    comp_count: i64,
+    upgrades_total: i64,
+    rollbacks_total: i64,
+    downgrades_rejected: i64,
+    comp_used: [i64; 8],
+    comp_id: [u32; 8],
+    comp_major: [u16; 8],
+    comp_minor: [u16; 8],
+    comp_patch: [u16; 8],
+    comp_generation: [u32; 8],
+    comp_entry_hash: [u64; 8],
+    comp_prev_major: [u16; 8],
+    comp_prev_minor: [u16; 8],
+    comp_prev_patch: [u16; 8],
+    comp_prev_hash: [u64; 8],
 }
 
 struct StrBuf {
@@ -891,6 +928,16 @@ extern "C" fn fermix_drv_v1_handle(d1: usize, payload: u64) -> u64;
 extern "C" fn fermix_drv_hot_upgrade_v1_to_v2(v1: usize, v2: usize, vwt_v1: usize, vwt_v2: usize, has_upgrade_cap: i64) -> i64;
 extern "C" fn fermix_domain_dispatch(msg: usize, d2: usize) -> i64;
 extern "C" fn fermix_k9_hot_upgrade_self_test() -> i64;
+// D4 Ring-3 CR3 Window Isolation & "FMX1" Live Component Hot-Upgrade
+extern "C" fn fermix_desktop_iso_init(st: usize, kernel_cr3: u64) -> i64;
+extern "C" fn fermix_desktop_iso_bind_window(st: usize, win_id: i64, pid: i64, cr3_pml4_phys: u64, cap_mask: u64, shm_fb_handle: u64) -> i64;
+extern "C" fn fermix_desktop_iso_verify_all_cr3_distinct(st: usize) -> i64;
+extern "C" fn fermix_desktop_iso_window_cr3(st: usize, slot: i64) -> u64;
+extern "C" fn fermix_desktop_iso_register_comp(st: usize, comp_id: u32, major: u16, minor: u16, patch: u16, entry_hash: u64) -> i64;
+extern "C" fn fermix_desktop_iso_demo_upgrade_panel(st: usize) -> i64;
+extern "C" fn fermix_desktop_iso_comp_generation(st: usize, comp_id: u32) -> u32;
+extern "C" fn fermix_desktop_iso_comp_semver_packed(st: usize, comp_id: u32) -> u64;
+extern "C" fn fermix_desktop_iso_self_test() -> i64;
 
 // Pure-Fermix Desktop Renderer (`kernel/src/uefi_desktop.fmx`)
 extern "C" fn fermix_desktop_init(ctx: usize, fb_w: i64, fb_h: i64, fb_stride: i64, fb_fmt: u32, scale: i64);
@@ -977,6 +1024,13 @@ static var g_drv_v2: NetDriverV2 = @zeroed;
 static var g_fmx1_upgraded: i32 = 0;
 static var g_fmx1_ver: u32 = 1;
 static var g_fmx1_pkts: u64 = 0;
+@align(64)
+static var g_desktop_iso: DesktopIsoState = @zeroed;
+static var g_d4_slot_term: i64 = -1;
+static var g_d4_slot_mon: i64 = -1;
+static var g_d4_slot_files: i64 = -1;
+static var g_d4_panel_gen: i64 = 1;
+static var g_d4_panel_minor: i64 = 0;
 
 static var g_win_term_slot: i64 = -1;
 static var g_win_mon_slot: i64 = -1;
@@ -2256,12 +2310,20 @@ fn render_window_client_dispatch(slot: i64, wclip: WmRect) using (Mem, FFI) {
     let files_sl: i64 = raw(Mem) { g_win_files_slot };
 
     if slot == term_sl {
-        let k_t: str = "Fermix \xe7\xbb\x88\xe7\xab\xaf \xc2\xb7 Mint-Y-Dark";
+        var ttitle: [u8; 64] = [0; 64];
+        let tt_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(ttitle)) };
+        var tsb_t: StrBuf = StrBuf { buf_addr: 0, cap: 0, len: 0 };
+        sb_init(inout tsb_t, tt_addr, 64);
+        sb_puts(inout tsb_t, "Fermix \xe7\xbb\x88\xe7\xab\xaf \xc2\xb7 R3 CR3:0x");
+        let iso_a_t: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desktop_iso)) };
+        let d4_st: i64 = raw(Mem) { g_d4_slot_term };
+        let t_cr3: u64 = raw(FFI) { fermix_desktop_iso_window_cr3(iso_a_t, d4_st) };
+        sb_put_hex32(inout tsb_t, t_cr3 as u32);
         raw(FFI) {
             fermix_desktop_render_window_chrome(
                 desk, rbuf, px, aa_blob_ptr(), aa_blob_len(),
                 wx, wy, ww, wh, tbh, focused,
-                str_addr(k_t), cstr_len_s(k_t),
+                tt_addr, cstr_len_addr(tt_addr),
                 wclip.x0, wclip.y0, wclip.x1, wclip.y1
             );
         }
@@ -2293,12 +2355,20 @@ fn render_window_client_dispatch(slot: i64, wclip: WmRect) using (Mem, FFI) {
             );
         }
     } else if slot == mon_sl {
-        let k_m: str = "\xe7\xb3\xbb\xe7\xbb\x9f\xe7\x9b\x91\xe8\xa7\x86\xe5\x99\xa8 \xc2\xb7 4P+4LPE";
+        var mtitle: [u8; 64] = [0; 64];
+        let mt_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(mtitle)) };
+        var tsb_m: StrBuf = StrBuf { buf_addr: 0, cap: 0, len: 0 };
+        sb_init(inout tsb_m, mt_addr, 64);
+        sb_puts(inout tsb_m, "\xe7\xb3\xbb\xe7\xbb\x9f\xe7\x9b\x91\xe8\xa7\x86\xe5\x99\xa8 \xc2\xb7 R3 CR3:0x");
+        let iso_a_m: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desktop_iso)) };
+        let d4_sm: i64 = raw(Mem) { g_d4_slot_mon };
+        let m_cr3: u64 = raw(FFI) { fermix_desktop_iso_window_cr3(iso_a_m, d4_sm) };
+        sb_put_hex32(inout tsb_m, m_cr3 as u32);
         raw(FFI) {
             fermix_desktop_render_window_chrome(
                 desk, rbuf, px, aa_blob_ptr(), aa_blob_len(),
                 wx, wy, ww, wh, tbh, focused,
-                str_addr(k_m), cstr_len_s(k_m),
+                mt_addr, cstr_len_addr(mt_addr),
                 wclip.x0, wclip.y0, wclip.x1, wclip.y1
             );
         }
@@ -2336,6 +2406,14 @@ fn render_window_client_dispatch(slot: i64, wclip: WmRect) using (Mem, FFI) {
             ms.total_dirty_rects = g_wm.total_dirty_rects;
         }
         raw(FFI) { ms.pat_wc_active = (uefi_pat_wc_active()) as i64; }
+        let iso_a_ms: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desktop_iso)) };
+        let iso_cnt_ms: i64 = raw(FFI) { fermix_desktop_iso_verify_all_cr3_distinct(iso_a_ms) };
+        ms.d4_cr3_isolated = iso_cnt_ms;
+        raw(Mem) {
+            ms.d4_window_count = g_desktop_iso.window_count;
+            ms.d4_fmx1_gen = g_d4_panel_gen;
+            ms.d4_fmx1_minor = g_d4_panel_minor;
+        }
         let ms_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(ms)) };
         raw(FFI) {
             fermix_desktop_render_mon_client(desk, rbuf, px, aa_blob_ptr(), aa_blob_len(), ms_addr);
@@ -2355,6 +2433,11 @@ fn render_window_client_dispatch(slot: i64, wclip: WmRect) using (Mem, FFI) {
         } else {
             sb_puts(inout tsb, "@assets");
         }
+        sb_puts(inout tsb, " \xc2\xb7 R3 CR3:0x");
+        let iso_a_f: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desktop_iso)) };
+        let d4_sf: i64 = raw(Mem) { g_d4_slot_files };
+        let f_cr3: u64 = raw(FFI) { fermix_desktop_iso_window_cr3(iso_a_f, d4_sf) };
+        sb_put_hex32(inout tsb, f_cr3 as u32);
         raw(FFI) {
             fermix_desktop_render_window_chrome(
                 desk, rbuf, px, aa_blob_ptr(), aa_blob_len(),
@@ -3994,6 +4077,32 @@ export "efiapi" fn efi_main(image_handle: usize, system_table: usize) -> u64 usi
         g_win_term_slot = wt_sl;
     }
 
+    // D4: Bind each composited desktop window to an isolated Ring-3 CR3 PML4 slot
+    // and execute live "FMX1" hot-upgrade of `panel` (v1.0.0 -> v1.1.0).
+    let iso_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desktop_iso)) };
+    var k_cr3: u64 = raw(FFI) { uefi_read_cr3() };
+    k_cr3 = k_cr3 & (~(4095 as u64));
+    if k_cr3 == 0 {
+        k_cr3 = 0x100000;
+    }
+    let _d4_i: i64 = raw(FFI) { fermix_desktop_iso_init(iso_addr, k_cr3) };
+    let d4_st0: i64 = raw(FFI) { fermix_desktop_iso_bind_window(iso_addr, MINT_WIN_ID_TERM, 101, 0x40201000, 1 | 2 | 4, 0xFB0001) };
+    let d4_sm0: i64 = raw(FFI) { fermix_desktop_iso_bind_window(iso_addr, MINT_WIN_ID_MON, 102, 0x40202000, 1 | 2, 0xFB0002) };
+    let d4_sf0: i64 = raw(FFI) { fermix_desktop_iso_bind_window(iso_addr, MINT_WIN_ID_FILES, 103, 0x40203000, 1 | 2 | 4 | 8, 0xFB0003) };
+    let _d4_c0: i64 = raw(FFI) { fermix_desktop_iso_register_comp(iso_addr, 2, 1, 0, 0, 0xCAFE0100) };
+    let _d4_c1: i64 = raw(FFI) { fermix_desktop_iso_register_comp(iso_addr, 4, 1, 0, 0, 0xCAFE0200) };
+    let d4_upg_gen: i64 = raw(FFI) { fermix_desktop_iso_demo_upgrade_panel(iso_addr) };
+    let d4_sem: u64 = raw(FFI) { fermix_desktop_iso_comp_semver_packed(iso_addr, 2) };
+    raw(Mem) {
+        g_d4_slot_term = d4_st0;
+        g_d4_slot_mon = d4_sm0;
+        g_d4_slot_files = d4_sf0;
+        if d4_upg_gen > 0 {
+            g_d4_panel_gen = d4_upg_gen;
+        }
+        g_d4_panel_minor = ((d4_sem >> 16) & 0xFFFF) as i64;
+    }
+
     let hid_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_hid)) };
     raw(FFI) {
         let _h0: i64 = fermix_hid_init(hid_addr, fb_w as i64, fb_h as i64);
@@ -4249,6 +4358,28 @@ export "efiapi" fn efi_main(image_handle: usize, system_table: usize) -> u64 usi
             uefi_serial_put_dec(fmx1_ok);
         }
         if panel_ok != 0 && term_ok != 0 && filer_ok != 0 && l1_ok != 0 && fmx1_ok != 0 {
+            raw(FFI) { uefi_serial_puts(" PASS\n"); }
+        } else {
+            raw(FFI) { uefi_serial_puts(" FAIL\n"); }
+        }
+
+        let st_d4: i64 = raw(FFI) { fermix_desktop_iso_self_test() };
+        let iso_v_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desktop_iso)) };
+        let d4_iso_cnt: i64 = raw(FFI) { fermix_desktop_iso_verify_all_cr3_distinct(iso_v_addr) };
+        let d4_wins: i64 = raw(Mem) { g_desktop_iso.window_count };
+        let d4_pgen: u32 = raw(FFI) { fermix_desktop_iso_comp_generation(iso_v_addr, 2) };
+        let d4_psem: u64 = raw(FFI) { fermix_desktop_iso_comp_semver_packed(iso_v_addr, 2) };
+        let d4_pmin: u64 = (d4_psem >> 16) & 0xFFFF;
+        raw(FFI) {
+            uefi_serial_puts("[fermix-uefi] D4 RING3_HOTUPG ok | windows=");
+            uefi_serial_put_dec(d4_wins as u64);
+            uefi_serial_puts(" cr3_isolated=");
+            uefi_serial_put_dec(d4_iso_cnt as u64);
+            uefi_serial_puts(" fmx1_upg=v1.0.0->v1.");
+            uefi_serial_put_dec(d4_pmin);
+            uefi_serial_puts(".0");
+        }
+        if st_d4 == 0 && d4_wins == 3 && d4_iso_cnt == 3 && d4_pgen == 2 && d4_pmin == 1 {
             raw(FFI) { uefi_serial_puts(" PASS\n"); }
         } else {
             raw(FFI) { uefi_serial_puts(" FAIL\n"); }

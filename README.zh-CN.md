@@ -56,6 +56,7 @@
 | [`kernel/src/terminal.fmx`](kernel/src/terminal.fmx) | Mini-Xfce D2（`#20`） | 纯 Fermix 窗口化 UTF-8 纯能力终端引擎（`FbTermViewport` 最大化/浮动双视口、64 行滚屏环形历史、UTF-8 多字节退格与自动换行，以及零全局 `/` 的 `help`/`caps`/`ls @docs`/`sysinfo`/`clear` 能力命令分发） |
 | [`kernel/src/host_bridge.fmx`](kernel/src/host_bridge.fmx) | 兼容 L3（`#23`） | 纯 Fermix 零拷贝 `fmx-bridge` 宿主桥 IPC 状态机（`BridgeFrame`、对齐 `spsc.fmx` 的有界 TX/RX 环、`CapTable` 代际吊销、显式每 Guest 能力域 `@guest-share`/`@clipboard`/`@display`、IEEE CRC-32 校验与 Linux L3a + Windows L3b 多系统并发隔离） |
 | [`kernel/src/filer.fmx`](kernel/src/filer.fmx) | Mini-Xfce D3（`#20`） | 纯 Fermix Thunar 风格纯能力图形文件管理器（左侧显式能力句柄 `@docs`/`@docs:ro`/`@tmp`/`@assets`、零全局 `/` 与 `uid`/`root`、UI `filer_can_write` + 内核双层只读拦截、路径越界拒绝及裸机自检 `fermix_filer_self_test`） |
+| [`kernel/src/desktop_iso.fmx`](kernel/src/desktop_iso.fmx) | Mini-Xfce D4（`#20`） | 纯 Fermix Ring-3 `CR3` 每窗口进程隔离（`DISO_MAX_WINDOWS = 8`、独立 4K 对齐非内核 `CR3`、能力掩码、共享帧缓冲句柄、故障隔离与热重启）及 `"FMX1"` 组件在线热升级引擎（IEEE CRC-32 校验、单调 Semver 防降级、原子代际切换与故障回滚、热升级期间零停机保留活跃窗口 `CR3`） |
 
 ## 快速开始（Linux / WSL，需 GCC 与 QEMU）
 

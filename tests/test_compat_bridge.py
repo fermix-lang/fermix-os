@@ -93,9 +93,9 @@ class CompatBridgeTests(unittest.TestCase):
         self.assertIsNone(re.search(r"^\s*while\b", src, flags=re.MULTILINE))
 
     def test_hal_wires_l1_elf64_and_l3_host_bridge_self_tests(self) -> None:
-        hal_src = (ROOT / "boot" / "x86_64" / "hal.c").read_text(encoding="utf-8")
-        self.assertIn('#include "elf64.h"', hal_src)
-        self.assertIn('#include "host_bridge.h"', hal_src)
+        hal_src = (ROOT / "hal" / "x86_boot.fmx").read_text(encoding="utf-8")
+        self.assertIn('extern "C" fn fermix_elf64_self_test()', hal_src)
+        self.assertIn('extern "C" fn fermix_host_bridge_self_test()', hal_src)
         self.assertIn("fermix_elf64_self_test()", hal_src)
         self.assertIn("fermix_host_bridge_self_test()", hal_src)
         self.assertIn("[fermix-os] L1 ELF64 ok |", hal_src)

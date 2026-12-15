@@ -1,0 +1,3928 @@
+module x86_boot;
+
+// Fermix OS — Pure-Fermix Bare-Metal x86_64 Kernel Boot & Verification Orchestrator (`hal/x86_boot.fmx`).
+// Replaces 100% of `boot/x86_64/hal.c` (zero handwritten C in the entire repository).
+// Orchestrates K1–K13, P1–P2, D2–D3, L1/L3, M1–M4 bare-metal hardware tests & `kentry_x86_64`.
+
+const K5_MAX_THREADS: usize = 8;
+const K5_NUM_WORKERS: i64 = 3;
+const K5_STEPS_PER_WORKER: i64 = 4;
+const K5_STACK_SIZE: usize = 8192;
+const K5_PIT_HZ: u32 = 200;
+const K6_TOTAL_MSGS: u64 = 96;
+const K6_OVERFLOW_PROBES: u64 = 2;
+const K6_SLICES_PER_THREAD: i64 = 3;
+
+const K12_LAPIC_VA: u64 = 0x00450000;
+const K12_IOAPIC_VA: u64 = 0x00451000;
+const K12_TRAMP_PHYS: u64 = 0x00008000;
+const K12_MAILBOX_CR3: usize = 0x00008F00;
+const K12_MAILBOX_STACK: usize = 0x00008F08;
+const K12_MAILBOX_ENTRY: usize = 0x00008F10;
+const K12_APIC_TIMER_VEC: u32 = 0x30;
+const K12_APIC_SPURIOUS_VEC: u32 = 0xFF;
+const K12_TASKS_PER_CPU: u32 = 4;
+
+// ============================================================================
+// ABI-Matching Struct Definitions for Pure-Fermix Kernel Modules
+// ============================================================================
+
+struct FmxPkgHeader {
+    version: u16,
+    flags: u16,
+    entry_count: u32,
+    toc_offset: u32,
+    data_offset: u32,
+    total_size: u32,
+    crc32: u32,
+    err: u32,
+}
+
+struct FmxPkgSliceBounds {
+    offset: u32,
+    len: u32,
+    entry_crc32: u32,
+    valid: u8,
+    err: u32,
+}
+
+struct Elf64Image {
+    bytes: [u8; 1024],
+    len: i64,
+}
+
+struct Elf64LoadPlan {
+    valid: i64,
+    entry_va: u64,
+    seg_vaddr: u64,
+    seg_offset: u64,
+    seg_filesz: u64,
+    seg_memsz: u64,
+    vmm_perm: i64,
+}
+
+struct Elf64MultiPlan {
+    valid: i64,
+    is_pie: i64,
+    entry_va: u64,
+    seg_count: i64,
+    min_vaddr: u64,
+    max_vaddr: u64,
+    seg_vaddr: [u64; 4],
+    seg_offset: [u64; 4],
+    seg_filesz: [u64; 4],
+    seg_memsz: [u64; 4],
+    seg_vmm_perm: [i64; 4],
+}
+
+struct Fmx1Vwt {
+    magic: u32,
+    abi_version: u32,
+    struct_size: u32,
+    struct_align: u32,
+    field_count: u32,
+    base_field_count: u32,
+}
+
+struct NetDriverV2 {
+    magic: u64,
+    version: u32,
+    rx_packets: u64,
+    tx_packets: u64,
+    checksum_acc: u64,
+    dropped_packets: u64,
+    crc_mode: u32,
+}
+
+struct DomainMessage {
+    domain_kind: i64,
+    op: u64,
+    cap_authorized: i64,
+    payload: u64,
+    result: u64,
+    ring_switches: u64,
+}
+
+struct ShellNameBuf {
+    bytes: [u8; 16],
+    len: i64,
+}
+
+struct ShellLineBuf {
+    bytes: [u8; 128],
+    len: i64,
+}
+
+struct ShellOutBuf {
+    bytes: [u8; 256],
+    len: i64,
+}
+
+struct ShellParsedCmd {
+    cmd_kind: i64,
+    binding_idx: i64,
+    arg2_binding_idx: i64,
+    effective_rights: u32,
+    rel_path: [u8; 32],
+    rel_path_len: i64,
+    payload: [u8; 128],
+    payload_len: i64,
+}
+
+struct ShellState {
+    in_use: [u32; 8],
+    cap_slot: [i64; 8],
+    cap_gen: [u32; 8],
+    kind: [u32; 8],
+    obj_id: [u64; 8],
+    rights: [u32; 8],
+    one_shot: [u32; 8],
+    name_len: [u32; 8],
+    names: [u8; 128],
+    cmd_executed: i64,
+}
+
+struct VfsSectorBuf {
+    bytes: [u8; 512],
+}
+
+struct VfsPathBuf {
+    bytes: [u8; 32],
+    len: i64,
+}
+
+struct VfsTextBuf {
+    bytes: [u8; 512],
+    len: i64,
+}
+
+struct DirPathBuf {
+    bytes: [u8; 32],
+    len: i64,
+}
+
+struct NetFrameBuf {
+    data: [u8; 512],
+    len: u32,
+}
+
+struct VirtioNetState {
+    common_va: usize,
+    notify_va: usize,
+    notify_off_mul: u32,
+    rx_notify_off: u16,
+    tx_notify_off: u16,
+    rx_vq_base: usize,
+    tx_vq_base: usize,
+    rx_dma_base: usize,
+    tx_dma_base: usize,
+    rx_avail_idx: u16,
+    rx_used_idx: u16,
+    tx_avail_idx: u16,
+    tx_used_idx: u16,
+    mac: [u8; 6],
+    gw_mac: [u8; 6],
+    local_ip: u32,
+    gw_ip: u32,
+    arp_resolved: u8,
+    tx_packets: u32,
+    rx_packets: u32,
+}
+
+struct AcpiMadtInfo {
+    lapic_phys: u64,
+    ioapic_phys: u64,
+    ioapic_id: u8,
+    cpu_count: u32,
+    cpu_lapic_ids: [u8; 8],
+}
+
+// ============================================================================
+// External Linker, Assembly, Core HAL & Kernel Module Declarations
+// ============================================================================
+
+extern "C" static __kernel_start: [u8; 0];
+extern "C" static __text_start: [u8; 0];
+extern "C" static __text_end: [u8; 0];
+extern "C" static __rodata_start: [u8; 0];
+extern "C" static __rodata_end: [u8; 0];
+extern "C" static __data_start: [u8; 0];
+extern "C" static __kernel_end: [u8; 0];
+
+extern "C" static ap_trampoline_start: [u8; 0];
+extern "C" static ap_trampoline_end: [u8; 0];
+extern "C" static hal_test_pf_fault_rip: [u8; 0];
+extern "C" static hal_test_pf_resume_rip: [u8; 0];
+extern "C" fn fmx_context_switch(old_rsp: usize, new_rsp: u64);
+extern "C" fn fmx_kthread_entry();
+extern "C" fn hal_test_trigger_pf(unmapped_addr: u64);
+extern "C" fn hal_enter_ring3(user_rip: u64, user_rsp: u64) -> i64;
+extern "C" fn syscall_entry();
+
+// From hal/x86_core.fmx
+extern "C" fn hal_memzero(dst: usize, n: usize);
+extern "C" fn hal_memcpy(dst: usize, src: usize, n: usize);
+extern "C" fn hal_mmio_r8(addr: usize) -> u8;
+extern "C" fn hal_mmio_r16(addr: usize) -> u16;
+extern "C" fn hal_mmio_r32(addr: usize) -> u32;
+extern "C" fn hal_mmio_r64(addr: usize) -> u64;
+extern "C" fn hal_mmio_w8(addr: usize, val: u8);
+extern "C" fn hal_mmio_w32(addr: usize, val: u32);
+extern "C" fn hal_mmio_w64(addr: usize, val: u64);
+extern "C" fn hal_outb(port: u16, val: u8);
+extern "C" fn hal_inb(port: u16) -> u8;
+extern "C" fn hal_pci_read32(bus: u8, dev: u8, func: u8, off: u8) -> u32;
+extern "C" fn hal_pci_read16(bus: u8, dev: u8, func: u8, off: u8) -> u16;
+extern "C" fn hal_pci_read8(bus: u8, dev: u8, func: u8, off: u8) -> u8;
+extern "C" fn hal_pci_write16(bus: u8, dev: u8, func: u8, off: u8, val: u16);
+extern "C" fn hal_pci_read_bar_phys(bus: u8, dev: u8, func: u8, bar_idx: u8) -> u64;
+extern "C" fn hal_write_cr3(pml4_phys: u64);
+extern "C" fn hal_enable_cr0_wp();
+extern "C" fn hal_invlpg(va: u64);
+extern "C" fn hal_rdmsr(msr: u32) -> u64;
+extern "C" fn hal_wrmsr(msr: u32, val: u64);
+extern "C" fn hal_cli();
+extern "C" fn hal_sti();
+extern "C" fn hal_hlt();
+extern "C" fn hal_sti_hlt();
+extern "C" fn hal_pause();
+extern "C" fn hal_cli_hlt();
+extern "C" fn hal_mfence();
+extern "C" fn hal_spin_lock(lock_addr: usize);
+extern "C" fn hal_spin_unlock(lock_addr: usize);
+extern "C" fn hal_atomic_load32(addr: usize) -> u32;
+extern "C" fn hal_atomic_store32(addr: usize, val: u32);
+extern "C" fn hal_atomic_load64(addr: usize) -> u64;
+extern "C" fn hal_atomic_store64(addr: usize, val: u64);
+extern "C" fn hal_atomic_add64(addr: usize, delta: u64);
+extern "C" fn hal_atomic_load_i64(addr: usize) -> i64;
+extern "C" fn hal_atomic_store_i64(addr: usize, val: i64);
+extern "C" fn hal_percpu_set_syscall_stack(stack_top_val: u64);
+extern "C" fn hal_percpu_get_ursp() -> u64;
+extern "C" fn hal_percpu_set_ursp(v: u64);
+extern "C" fn hal_percpu_get_krsp() -> u64;
+extern "C" fn hal_percpu_set_krsp(v: u64);
+extern "C" fn hal_percpu_get_exit() -> i64;
+extern "C" fn hal_percpu_set_exit(v: i64);
+extern "C" fn hal_serial_init();
+extern "C" fn hal_serial_putc(ch: u8);
+extern "C" fn hal_serial_puts(s: str);
+extern "C" fn hal_serial_write_hex64(val: u64);
+extern "C" fn hal_serial_write_hex8(val: u8);
+extern "C" fn hal_serial_write_i64(val: i64);
+extern "C" fn hal_serial_write_bytes(buf: usize, len: usize);
+extern "C" fn hal_qemu_debug_exit(code: u8);
+extern "C" fn fermix_os_panic(msg: str);
+extern "C" fn hal_gdt_tss_init();
+extern "C" fn hal_idt_init();
+extern "C" fn hal_ap_gdt_tss_and_idt_init(ap_stack_top: u64, ap_ist1_top: u64, ap_syscall_stack_top: u64);
+extern "C" fn hal_exc_arm(expected_vec: u64, expected_rip: u64, resume_rip: u64);
+extern "C" fn hal_exc_disarm();
+extern "C" fn hal_exc_caught() -> i32;
+extern "C" fn hal_exc_observed_vec() -> u64;
+extern "C" fn hal_exc_observed_cr2() -> u64;
+extern "C" fn hal_run_k1_exception_tests() -> i32;
+extern "C" fn hal_pic_remap_and_unmask_irq0();
+extern "C" fn hal_pic_mask_all();
+extern "C" fn hal_pit_init_hz(hz: u32);
+
+// Pure-Fermix kernel module functions
+extern "C" fn fermix_pmm_init(pmm: usize);
+extern "C" fn fermix_pmm_add_usable_region(pmm: usize, base: i64, len: i64) -> i64;
+extern "C" fn fermix_pmm_reserve_region(pmm: usize, base: i64, len: i64) -> i64;
+extern "C" fn fermix_pmm_alloc(pmm: usize) -> i64;
+extern "C" fn fermix_pmm_free(pmm: usize, addr: i64) -> i64;
+extern "C" fn fermix_pmm_free_count(pmm: usize) -> i64;
+extern "C" fn fermix_pmm_usable_count(pmm: usize) -> i64;
+extern "C" fn fermix_pmm_self_test(pmm: usize, kernel_end: i64) -> i64;
+
+extern "C" fn fermix_vmm_init(vmm: usize, phys_base: i64) -> i64;
+extern "C" fn fermix_vmm_cr3(vmm: usize) -> i64;
+extern "C" fn fermix_vmm_clone_kernel(dst: usize, kernel_vmm: usize, dst_phys_base: i64) -> i64;
+extern "C" fn fermix_vmm_map_4k(vmm: usize, virt: i64, phys: i64, perm_mode: i64) -> i64;
+extern "C" fn fermix_vmm_map_2m(vmm: usize, virt: i64, phys: i64, perm_mode: i64) -> i64;
+extern "C" fn fermix_vmm_unmap_4k(vmm: usize, virt: i64) -> i64;
+extern "C" fn fermix_vmm_translate(vmm: usize, virt: i64) -> i64;
+extern "C" fn fermix_vmm_get_pte(vmm: usize, virt: i64) -> u64;
+extern "C" fn fermix_vmm_verify_isolated(proc_a: usize, proc_b: usize, kernel_vmm: usize, user_va: i64) -> i64;
+extern "C" fn fermix_vmm_verify_wx(vmm: usize, text_va: i64, rodata_va: i64, data_va: i64, test_va: i64, test_pa: i64) -> i64;
+
+extern "C" fn fermix_heap_alloc(h: usize, size: i64) -> i64;
+extern "C" fn fermix_heap_free(h: usize, addr: i64) -> i64;
+extern "C" fn fermix_heap_self_test(h: usize, base_addr: i64) -> i64;
+
+extern "C" fn fermix_sched_init(s: usize, quantum: i64) -> i64;
+extern "C" fn fermix_sched_spawn(s: usize, worker_flag: i64) -> i64;
+extern "C" fn fermix_sched_set_cr3(s: usize, tid: i64, cr3_phys: i64) -> i64;
+extern "C" fn fermix_sched_get_cr3(s: usize, tid: i64) -> i64;
+extern "C" fn fermix_sched_cr3_switches(s: usize) -> i64;
+extern "C" fn fermix_sched_on_tick(s: usize) -> i64;
+extern "C" fn fermix_sched_yield(s: usize) -> i64;
+extern "C" fn fermix_sched_exit_current(s: usize) -> i64;
+extern "C" fn fermix_sched_reap(s: usize) -> i64;
+extern "C" fn fermix_sched_record_work(s: usize, tid: i64) -> i64;
+extern "C" fn fermix_sched_current(s: usize) -> i64;
+extern "C" fn fermix_sched_pending_workers(s: usize) -> i64;
+extern "C" fn fermix_sched_ticks(s: usize) -> i64;
+extern "C" fn fermix_sched_switches(s: usize) -> i64;
+extern "C" fn fermix_sched_work_done(s: usize, tid: i64) -> i64;
+extern "C" fn fermix_sched_verify_interleaving(s: usize, num_workers: i64, steps_per_worker: i64) -> i64;
+extern "C" fn fermix_sched_self_test() -> i64;
+
+extern "C" fn spsc_capacity() -> u64;
+extern "C" fn spsc_init(q: usize);
+extern "C" fn spsc_free(q: usize) -> u64;
+extern "C" fn spsc_is_empty(q: usize) -> i64;
+extern "C" fn spsc_is_full(q: usize) -> i64;
+extern "C" fn spsc_dropped(q: usize) -> u64;
+extern "C" fn spsc_push(q: usize, val: u64) -> i64;
+extern "C" fn spsc_try_pop(q: usize, out_val: usize) -> i64;
+extern "C" fn spsc_self_test() -> i64;
+
+extern "C" fn fermix_virtio_blk_read_sector(common_va: usize, notify_va: usize, notify_off_mul: u32, vq_base: usize, dma_base: usize, sector: u64) -> i64;
+extern "C" fn fermix_virtio_blk_write_sector(common_va: usize, notify_va: usize, notify_off_mul: u32, vq_base: usize, dma_base: usize, sector: u64) -> i64;
+extern "C" fn fermix_virtio_bitfield_self_test() -> i64;
+extern "C" fn fermix_virtio_blk_probe_and_read_sector0(common_va: usize, notify_va: usize, notify_off_mul: u32, device_va: usize, vq_base: usize, dma_base: usize) -> i64;
+
+extern "C" fn fermix_cap_table_init(tbl: usize, task_id: i64, domain_kind: i64);
+extern "C" fn fermix_cap_slot_gen(tbl: usize, slot: i64) -> u32;
+extern "C" fn fermix_cap_mint(tbl: usize, kind: u32, obj_id: u64, rights: u32) -> i64;
+extern "C" fn fermix_cap_check(tbl: usize, slot: i64, handle_gen: u32, expected_kind: u32, req_rights: u32) -> i64;
+extern "C" fn fermix_cap_attenuate(tbl: usize, parent_slot: i64, parent_gen: u32, new_rights: u32) -> i64;
+extern "C" fn fermix_cap_revoke(tbl: usize, slot: i64) -> i64;
+extern "C" fn fermix_cap_dir_path_safe(p: usize) -> i64;
+extern "C" fn fermix_cap_ephemeral_use_and_burn(tbl: usize, slot: i64, handle_gen: u32, req_rights: u32) -> i64;
+extern "C" fn fermix_cap_self_test() -> i64;
+
+extern "C" fn fermix_elf64_plan_static(img: usize, multi: usize) -> i64;
+extern "C" fn fermix_elf64_parse(img: usize, plan: usize) -> i64;
+extern "C" fn fermix_elf64_self_test() -> i64;
+
+extern "C" fn fermix_drv_v1_init(d1: usize);
+extern "C" fn fermix_drv_v1_handle(d1: usize, payload: u64) -> u64;
+extern "C" fn fermix_drv_hot_upgrade_v1_to_v2(v1: usize, v2: usize, vwt_v1: usize, vwt_v2: usize, has_upgrade_cap: i64) -> i64;
+extern "C" fn fermix_domain_dispatch(msg: usize, d2: usize) -> i64;
+extern "C" fn fermix_k9_hot_upgrade_self_test() -> i64;
+
+extern "C" fn fermix_proc_init(pm: usize, kernel_cr3: i64) -> i64;
+extern "C" fn fermix_proc_spawn(pm: usize, parent_pid: i64, tid: i64, cr3_phys: i64, entry_va: u64, user_rsp: u64, domain_kind: i64) -> i64;
+extern "C" fn fermix_proc_cap_mint(pm: usize, pid: i64, kind: u32, obj_id: u64, rights: u32) -> i64;
+extern "C" fn fermix_proc_cap_grant(pm: usize, parent_pid: i64, parent_slot: i64, parent_gen: u32, child_pid: i64, attenuated_rights: u32) -> i64;
+extern "C" fn fermix_proc_cap_gen(pm: usize, pid: i64, slot: i64) -> u32;
+extern "C" fn fermix_proc_ipc_send(pm: usize, sender_pid: i64, cap_slot: i64, cap_gen: u32, payload: u64) -> i64;
+extern "C" fn fermix_proc_ipc_recv(pm: usize, receiver_pid: i64, cap_slot: i64, cap_gen: u32, out_payload: usize) -> i64;
+extern "C" fn fermix_proc_switch(pm: usize, next_pid: i64) -> i64;
+extern "C" fn fermix_proc_exit(pm: usize, pid: i64, code: i64) -> i64;
+extern "C" fn fermix_proc_wait(pm: usize, parent_pid: i64, child_pid: i64, out_exit_code: usize) -> i64;
+extern "C" fn fermix_proc_find_by_tid(pm: usize, tid: i64) -> i64;
+extern "C" fn fermix_proc_current(pm: usize) -> i64;
+extern "C" fn fermix_proc_cap_count(pm: usize, pid: i64) -> i64;
+extern "C" fn fermix_proc_reaped(pm: usize) -> i64;
+extern "C" fn fermix_proc_self_test() -> i64;
+
+extern "C" fn fermix_vfs_init(vfs: usize);
+extern "C" fn fermix_vfs_load_superblock(vfs: usize, sb: usize) -> i64;
+extern "C" fn fermix_vfs_load_dir_table(vfs: usize, sec: usize) -> i64;
+extern "C" fn fermix_vfs_load_file_table_half(vfs: usize, half_idx: i64, sec: usize) -> i64;
+extern "C" fn fermix_vfs_open_at(vfs: usize, dir_cap_obj_id: u64, dir_cap_rights: u32, req_rights: u32, create_if_missing: i64, rel_path: usize) -> i64;
+extern "C" fn fermix_vfs_list_dir(vfs: usize, dir_cap_obj_id: u64, dir_cap_rights: u32, out: usize) -> i64;
+extern "C" fn fermix_vfs_file_sector(vfs: usize, file_slot: i64) -> i64;
+extern "C" fn fermix_vfs_read_file_extract(vfs: usize, file_slot: i64, sec: usize, out: usize) -> i64;
+extern "C" fn fermix_vfs_write_file_stage(vfs: usize, dir_cap_obj_id: u64, dir_cap_rights: u32, rel_path: usize, payload: usize, data_sec: usize, ftab_sec: usize, sb_sec: usize) -> i64;
+extern "C" fn fermix_vfs_self_test() -> i64;
+extern "C" fn fermix_vfs_assets_init(mnt: usize);
+extern "C" fn fermix_vfs_assets_mount(mnt: usize, dir_cap_id: u32, pkg_phys_addr: u64, total_size: u32, entry_count: u32, crc32: u32, pkg_ptr: usize, pkg_len: usize) -> i64;
+extern "C" fn fermix_vfs_assets_authorize(mnt: usize, dir_cap_obj_id: u64, dir_cap_rights: u32, req_rights: u32, rel_path_ptr: usize, rel_path_len: usize) -> i64;
+extern "C" fn fermix_vfs_assets_list_dir(mnt: usize, dir_cap_obj_id: u64, dir_cap_rights: u32, pkg_ptr: usize, pkg_len: usize, out: usize) -> i64;
+
+extern "C" fn fmxpkg_validate_header(pkg_ptr: usize, pkg_len: usize) -> FmxPkgHeader;
+extern "C" fn fmxpkg_read_slice_bounds(pkg_ptr: usize, pkg_len: usize, path_ptr: usize, path_len: usize) -> FmxPkgSliceBounds;
+extern "C" fn fermix_fmxpkg_self_test() -> i64;
+
+extern "C" fn fermix_shell_init(sh: usize);
+extern "C" fn fermix_shell_bind_cap(sh: usize, name: usize, cap_slot: i64, cap_gen: u32, kind: u32, obj_id: u64, rights: u32, one_shot: u32) -> i64;
+extern "C" fn fermix_shell_mark_revoked(sh: usize, binding_idx: i64) -> i64;
+extern "C" fn fermix_shell_parse_cmd(sh: usize, line: usize, out: usize) -> i64;
+extern "C" fn fermix_shell_format_caps(sh: usize, out: usize) -> i64;
+extern "C" fn fermix_shell_self_test() -> i64;
+
+extern "C" fn fermix_smp_init(s: usize, bsp_lapic_id: i64) -> i64;
+extern "C" fn fermix_smp_record_acpi(s: usize, madt_ok: i64, pic_disabled: i64, ioapic_ver: i64, ioapic_max_redir: i64, discovered_cpus: i64) -> i64;
+extern "C" fn fermix_smp_register_cpu(s: usize, cpu_idx: i64, lapic_id: i64) -> i64;
+extern "C" fn fermix_smp_record_ticks(s: usize, cpu_idx: i64, ticks: i64) -> i64;
+extern "C" fn fermix_smp_dispatch_task(s: usize, target_cpu: i64, task_id: u64) -> i64;
+extern "C" fn fermix_smp_complete_task(s: usize, cpu_idx: i64, task_id: u64, payload: u64) -> i64;
+extern "C" fn fermix_smp_record_cap_grant(s: usize, slot: i64, gen: u32) -> i64;
+extern "C" fn fermix_smp_record_cap_revoke_check(s: usize, pre_rc: i64, revoke_rc: i64, post_rc: i64) -> i64;
+extern "C" fn fermix_smp_online_cpus(s: usize) -> i64;
+extern "C" fn fermix_smp_total_apic_ticks(s: usize) -> i64;
+extern "C" fn fermix_smp_total_sched_tasks(s: usize) -> i64;
+extern "C" fn fermix_smp_verify(s: usize, expected_cpus: i64, expected_tasks: i64) -> i64;
+extern "C" fn fermix_smp_self_test() -> i64;
+
+extern "C" fn fermix_dns_resolve_a_record(pkt_ptr: usize, pkt_len: usize, expected_id: u16, out_ip: usize) -> i64;
+
+extern "C" fn fermix_virtio_net_init(st: usize, common_va: usize, notify_va: usize, notify_off_mul: u32, device_va: usize, rx_vq_base: usize, tx_vq_base: usize, rx_dma_base: usize, tx_dma_base: usize, local_ip: u32, gw_ip: u32) -> i64;
+extern "C" fn fermix_virtio_net_tx(st: usize, frame: usize) -> i64;
+extern "C" fn fermix_virtio_net_rx_poll(st: usize, out_frame: usize) -> i64;
+extern "C" fn fermix_net_build_arp_request(st: usize, frame: usize, target_ip: u32) -> i64;
+extern "C" fn fermix_net_handle_arp_reply(st: usize, frame: usize) -> i64;
+extern "C" fn fermix_net_build_udp_dns_query(st: usize, frame: usize, txid: u16, src_port: u16, dst_port: u16) -> i64;
+extern "C" fn fermix_net_extract_udp_payload(frame: usize, expected_dst_port: u16, out_payload_off: usize, out_payload_len: usize) -> i64;
+extern "C" fn fermix_virtio_net_self_test() -> i64;
+
+extern "C" fn fermix_panel_self_test() -> i64;
+extern "C" fn fermix_terminal_self_test() -> i64;
+extern "C" fn fermix_host_bridge_self_test() -> i64;
+extern "C" fn fermix_filer_self_test() -> i64;
+extern "C" fn fermix_os_total_frames() -> i64;
+extern "C" fn fermix_kmain() -> i64;
+
+// ============================================================================
+// Global Kernel Subsystem State in .bss
+// ============================================================================
+
+static var g_mb_assets_phys: u64 = 0;
+static var g_mb_assets_size: u64 = 0;
+
+@align(64)
+static var g_assets_mnt: [u8; 32] = @zeroed;
+@align(64)
+static var g_pmm: [u8; 8224] = @zeroed;
+@align(4096)
+static var g_vmm: [u8; 32784] = @zeroed;
+@align(64)
+static var g_heap: [u8; 432] = @zeroed;
+@align(64)
+static var g_sched: [u8; 928] = @zeroed;
+@align(64)
+static var g_k6_ring: [u8; 536] = @zeroed;
+
+@align(4096)
+static var g_virtio_vq_page: [u8; 4096] = @zeroed;
+@align(4096)
+static var g_virtio_dma_page: [u8; 4096] = @zeroed;
+static var g_virtio_common_va: usize = 0;
+static var g_virtio_notify_va: usize = 0;
+static var g_virtio_notify_off_mul: u32 = 0;
+static var g_virtio_ready: i32 = 0;
+
+@align(4096)
+static var g_virtio_net_rx_vq: [u8; 4096] = @zeroed;
+@align(4096)
+static var g_virtio_net_tx_vq: [u8; 4096] = @zeroed;
+@align(4096)
+static var g_virtio_net_rx_dma: [u8; 4096] = @zeroed;
+@align(4096)
+static var g_virtio_net_tx_dma: [u8; 4096] = @zeroed;
+@align(64)
+static var g_virtio_net: VirtioNetState = @zeroed;
+@align(64)
+static var g_k13_tx_frame: NetFrameBuf = @zeroed;
+@align(64)
+static var g_k13_rx_frame: NetFrameBuf = @zeroed;
+
+@align(64)
+static var g_vfs: [u8; 1144] = @zeroed;
+@align(64)
+static var g_shell: ShellState = @zeroed;
+@align(64)
+static var g_shell_caps: [u8; 408] = @zeroed;
+@align(64)
+static var g_k11_drv_v1: [u8; 40] = @zeroed;
+@align(64)
+static var g_k11_drv_v2: NetDriverV2 = @zeroed;
+@align(64)
+static var g_k11_sec_a: VfsSectorBuf = @zeroed;
+@align(64)
+static var g_k11_sec_b: VfsSectorBuf = @zeroed;
+@align(64)
+static var g_k11_sec_c: VfsSectorBuf = @zeroed;
+@align(64)
+static var g_k11_txt_in: VfsTextBuf = @zeroed;
+@align(64)
+static var g_k11_txt_out: VfsTextBuf = @zeroed;
+@align(64)
+static var g_k11_sh_out: ShellOutBuf = @zeroed;
+@align(64)
+static var g_k11_sh_line: ShellLineBuf = @zeroed;
+@align(64)
+static var g_k11_sh_cmd: ShellParsedCmd = @zeroed;
+
+@align(16)
+static var g_syscall_stack: [u8; 8192] = @zeroed;
+@align(16)
+static var g_ap_syscall_stack: [u8; 8192] = @zeroed;
+static var g_syscall_count: u64 = 0;
+static var g_l1_exec_active: i32 = 0;
+static var g_l1_stdout_buf: [u8; 256] = @zeroed;
+static var g_l1_stdout_len: usize = 0;
+@align(64)
+static var g_ring3_caps: [u8; 408] = @zeroed;
+@align(64)
+static var g_ring3_drv: NetDriverV2 = @zeroed;
+@align(64)
+static var g_ring3_elf_img: Elf64Image = @zeroed;
+
+@align(64)
+static var g_proc_mgr: [u8; 1472] = @zeroed;
+@align(4096)
+static var g_proc_vmm_a: [u8; 32784] = @zeroed;
+@align(4096)
+static var g_proc_vmm_b: [u8; 32784] = @zeroed;
+@align(16)
+static var g_kthread_syscall_stacks: [u8; 65536] = @zeroed; // 8 * 8192
+static var g_kthread_r3_krsp: [u64; 8] = @zeroed;
+static var g_kthread_r3_ursp: [u64; 8] = @zeroed;
+static var g_kthread_r3_exit: [i64; 8] = @zeroed;
+static var g_k10_ring3_sched_active: i32 = 0;
+static var g_k10_proc_entry_va: [u64; 8] = @zeroed;
+static var g_k10_proc_user_rsp: [u64; 8] = @zeroed;
+
+static var g_k6_prod_csum: u64 = 0;
+static var g_k6_cons_csum: u64 = 0;
+static var g_k6_produced: u64 = 0;
+static var g_k6_consumed: u64 = 0;
+static var g_k6_overflow_rejected: u64 = 0;
+static var g_k6_empty_rejected: u64 = 0;
+
+@align(16)
+static var g_kthread_stacks: [u8; 65536] = @zeroed; // 8 * 8192
+static var g_kthread_rsp: [u64; 8] = @zeroed;
+static var g_pit_ticks: u64 = 0;
+static var g_sched_active: i32 = 0;
+
+// K12 SMP state
+@align(4)
+static var g_smp_lock: u32 = 0;
+@align(64)
+static var g_smp: [u8; 392] = @zeroed;
+@align(8)
+static var g_madt: AcpiMadtInfo = @zeroed;
+@align(64)
+static var g_smp_caps: [u8; 408] = @zeroed;
+@align(16)
+static var g_ap_stack: [u8; 16384] = @zeroed;
+@align(16)
+static var g_ap_ist1_stack: [u8; 8192] = @zeroed;
+
+@align(8)
+static var g_ap_online: u32 = 0;
+@align(8)
+static var g_ap_done: u32 = 0;
+@align(8)
+static var g_bsp_lapic_id: u32 = 0;
+@align(8)
+static var g_ap_observed_lapic_id: u32 = 0xFFFFFFFF;
+@align(8)
+static var g_bsp_apic_ticks: u64 = 0;
+@align(8)
+static var g_ap_apic_ticks: u64 = 0;
+
+@align(8)
+static var g_xcore_work_seq: u32 = 0;
+@align(8)
+static var g_xcore_done_seq: u32 = 0;
+static var g_xcore_task_id: [u64; 4] = @zeroed;
+static var g_xcore_task_payload: [u64; 4] = @zeroed;
+
+@align(8)
+static var g_cap_stage: u32 = 0;
+static var g_cap_test_slot: i64 = -1;
+static var g_cap_test_gen: u32 = 0;
+@align(8)
+static var g_cap_ap_pre_rc: i64 = -99;
+@align(8)
+static var g_cap_ap_post_rc: i64 = -99;
+
+// ============================================================================
+// Byte / Little-Endian Helpers
+// ============================================================================
+
+fn write_le16(buf: usize, off: usize, v: u16) using (FFI) {
+    raw(FFI) {
+        hal_mmio_w8(buf + off, (v & 0xFF) as u8);
+        hal_mmio_w8(buf + off + 1, ((v >> 8) & 0xFF) as u8);
+    }
+}
+
+fn write_le32(buf: usize, off: usize, v: u32) using (FFI) {
+    write_le16(buf, off, (v & 0xFFFF) as u16);
+    write_le16(buf, off + 2, ((v >> 16) & 0xFFFF) as u16);
+}
+
+fn write_le64(buf: usize, off: usize, v: u64) using (FFI) {
+    write_le32(buf, off, (v & 0xFFFFFFFF) as u32);
+    write_le32(buf, off + 4, ((v >> 32) & 0xFFFFFFFF) as u32);
+}
+
+fn read_le32(addr: usize) -> u32 using (FFI) {
+    let b0: u32 = raw(FFI) { (hal_mmio_r8(addr)) as u32 };
+    let b1: u32 = raw(FFI) { (hal_mmio_r8(addr + 1)) as u32 };
+    let b2: u32 = raw(FFI) { (hal_mmio_r8(addr + 2)) as u32 };
+    let b3: u32 = raw(FFI) { (hal_mmio_r8(addr + 3)) as u32 };
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+fn read_le64(addr: usize) -> u64 using (FFI) {
+    let lo: u64 = read_le32(addr) as u64;
+    let hi: u64 = read_le32(addr + 4) as u64;
+    return lo | (hi << 32);
+}
+
+fn cstr_len(addr: usize) -> usize using (FFI) {
+    var n: usize = 0;
+    while true {
+        let _raw_v7: u8 = raw(FFI) { hal_mmio_r8(addr + n) };
+        if !(_raw_v7 != 0) {
+            break;
+        }
+        n = n + 1;
+    }
+    return n;
+}
+
+fn bytes_eq_str(buf: usize, len: usize, expected: str) -> i32 using (Mem, FFI) {
+    let exp_addr: usize = raw(Mem) { @ptr_to_int(expected) };
+    let elen: usize = cstr_len(exp_addr);
+    if len != elen {
+        return 0;
+    }
+    var i: usize = 0;
+    while i < len {
+        let a: u8 = raw(FFI) { hal_mmio_r8(buf + i) };
+        let b: u8 = raw(FFI) { hal_mmio_r8(exp_addr + i) };
+        if a != b {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+// ============================================================================
+// K2: Multiboot1 Memory Map + Pure-Fermix PMM
+// ============================================================================
+
+fn init_k2_pmm_from_multiboot(mb_magic: u32, mb_info_addr: u32) using (Mem, FFI) {
+    let pmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_pmm[0])) };
+    raw(FFI) { fermix_pmm_init(pmm_addr); }
+
+    if mb_magic != 0x2BADB002 || mb_info_addr == 0 {
+        raw(FFI) { fermix_os_panic("K2: invalid Multiboot1 magic/info pointer"); }
+    }
+
+    let mbi: usize = mb_info_addr as usize;
+    let flags: u32 = read_le32(mbi + 0);
+    let mods_count: u32 = read_le32(mbi + 20);
+    let mods_addr: u32 = read_le32(mbi + 24);
+    let mmap_length: u32 = read_le32(mbi + 44);
+    let mmap_addr: u32 = read_le32(mbi + 48);
+
+    if (flags & ((1 as u32) << 6)) == 0 || mmap_length == 0 {
+        raw(FFI) { fermix_os_panic("K2: Multiboot1 mmap missing"); }
+    }
+
+    var cursor: u64 = mmap_addr as u64;
+    let end: u64 = cursor + (mmap_length as u64);
+    while cursor < end {
+        let ent: usize = cursor as usize;
+        let ent_size: u32 = read_le32(ent + 0);
+        let ent_addr: u64 = read_le64(ent + 4);
+        let ent_len: u64 = read_le64(ent + 12);
+        let ent_type: u32 = read_le32(ent + 20);
+        if ent_type == 1 && ent_len > 0 && ent_addr < 0x10000000 {
+            let _r: i64 = raw(FFI) { fermix_pmm_add_usable_region(pmm_addr, ent_addr as i64, ent_len as i64) };
+        }
+        let step: u64 = (ent_size as u64) + 4;
+        if step < 24 {
+            break;
+        }
+        cursor = cursor + step;
+    }
+
+    let kstart: i64 = raw(Mem) { (@ptr_to_int(@ptr_of(__kernel_start[0]))) as i64 };
+    let kend: i64 = raw(Mem) { (@ptr_to_int(@ptr_of(__kernel_end[0]))) as i64 };
+    raw(FFI) {
+        let _r1: i64 = fermix_pmm_reserve_region(pmm_addr, 0, 0x00100000);
+        let _r2: i64 = fermix_pmm_reserve_region(pmm_addr, kstart, kend - kstart);
+        let _r3: i64 = fermix_pmm_reserve_region(pmm_addr, mb_info_addr as i64, 52);
+        let _r4: i64 = fermix_pmm_reserve_region(pmm_addr, mmap_addr as i64, mmap_length as i64);
+    }
+
+    raw(Mem) {
+        g_mb_assets_phys = 0;
+        g_mb_assets_size = 0;
+    }
+    if (flags & ((1 as u32) << 3)) != 0 && mods_count > 0 && mods_addr != 0 {
+        let mod_table_bytes: u64 = (mods_count as u64) * 16;
+        let _rm: i64 = raw(FFI) { fermix_pmm_reserve_region(pmm_addr, mods_addr as i64, mod_table_bytes as i64) };
+        var i: u32 = 0;
+        while i < mods_count {
+            let m_ent: usize = (mods_addr as usize) + (i as usize) * 16;
+            let mod_start: u32 = read_le32(m_ent + 0);
+            let mod_end: u32 = read_le32(m_ent + 4);
+            if mod_end > mod_start {
+                let msz: u64 = (mod_end - mod_start) as u64;
+                let _rs: i64 = raw(FFI) { fermix_pmm_reserve_region(pmm_addr, mod_start as i64, msz as i64) };
+                let cur_sz: u64 = raw(Mem) { g_mb_assets_size };
+                if cur_sz == 0 {
+                    raw(Mem) {
+                        g_mb_assets_phys = mod_start as u64;
+                        g_mb_assets_size = msz;
+                    }
+                }
+            }
+            i = i + 1;
+        }
+    }
+
+    let rc: i64 = raw(FFI) { fermix_pmm_self_test(pmm_addr, kend) };
+    if rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] K2 PMM self-test failed rc=");
+            hal_serial_write_i64(rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("K2 PMM self-test failed");
+        }
+    }
+
+    let usable: i64 = raw(FFI) { fermix_pmm_usable_count(pmm_addr) };
+    let free_c: i64 = raw(FFI) { fermix_pmm_free_count(pmm_addr) };
+    raw(FFI) {
+        hal_serial_puts("[fermix-os] K2 PMM ok | usable_frames=");
+        hal_serial_write_i64(usable);
+        hal_serial_puts(" free_frames=");
+        hal_serial_write_i64(free_c);
+        hal_serial_puts(" PASS\n");
+    }
+}
+
+// ============================================================================
+// K3: Pure-Fermix 4-Level VMM + W^X CR3 Switch + Controlled #PF
+// ============================================================================
+
+fn init_and_verify_k3_vmm() using (Mem, FFI) {
+    let vmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_vmm[0])) };
+    let pmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_pmm[0])) };
+    let pool_phys: i64 = vmm_addr as i64;
+    let _raw_v19: i64 = raw(FFI) { fermix_vmm_init(vmm_addr, pool_phys) };
+    if _raw_v19 != 0 {
+        raw(FFI) { fermix_os_panic("K3 VMM init failed"); }
+    }
+
+    let text_s: i64 = raw(Mem) { (@ptr_to_int(@ptr_of(__text_start[0]))) as i64 };
+    let text_e: i64 = raw(Mem) { (@ptr_to_int(@ptr_of(__text_end[0]))) as i64 };
+    let ro_s: i64 = raw(Mem) { (@ptr_to_int(@ptr_of(__rodata_start[0]))) as i64 };
+    let ro_e: i64 = raw(Mem) { (@ptr_to_int(@ptr_of(__rodata_end[0]))) as i64 };
+    let data_s: i64 = raw(Mem) { (@ptr_to_int(@ptr_of(__data_start[0]))) as i64 };
+
+    var addr: i64 = 0;
+    while addr < 0x00400000 {
+        var perm: i64 = 3; // PERM_RW_NX
+        if addr >= text_s && addr < text_e {
+            perm = 1; // PERM_RX
+        } else if addr >= ro_s && addr < ro_e {
+            perm = 2; // PERM_RO_NX
+        }
+        let _raw_v20: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, addr, addr, perm) };
+        if _raw_v20 != 0 {
+            raw(FFI) { fermix_os_panic("K3 VMM 4K map failed"); }
+        }
+        addr = addr + 4096;
+    }
+
+    addr = 0x00600000;
+    while addr < 0x40000000 {
+        let _raw_v21: i64 = raw(FFI) { fermix_vmm_map_2m(vmm_addr, addr, addr, 3) };
+        if _raw_v21 != 0 {
+            raw(FFI) { fermix_os_panic("K3 VMM 2M map failed"); }
+        }
+        addr = addr + 0x00200000;
+    }
+
+    raw(FFI) {
+        hal_enable_cr0_wp();
+        hal_write_cr3(pool_phys as u64);
+    }
+
+    let test_pa: i64 = raw(FFI) { fermix_pmm_alloc(pmm_addr) };
+    if test_pa < 0 {
+        raw(FFI) { fermix_os_panic("K3 VMM test frame alloc failed"); }
+    }
+
+    let wx_rc: i64 = raw(FFI) { fermix_vmm_verify_wx(vmm_addr, text_s, ro_s, data_s, 0x00401000, test_pa) };
+    if wx_rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] K3 VMM W^X verify failed rc=");
+            hal_serial_write_i64(wx_rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("K3 VMM W^X verification failed");
+        }
+    }
+
+    let live_va: i64 = 0x00402000;
+    let _raw_v22: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, live_va, test_pa, 3) };
+    if _raw_v22 != 0 {
+        raw(FFI) { fermix_os_panic("K3 VMM live map failed"); }
+    }
+    raw(FFI) {
+        hal_invlpg(live_va as u64);
+        hal_mmio_w64(live_va as usize, 0x5A5A464D5831);
+    }
+    let _raw_v23: u64 = raw(FFI) { hal_mmio_r64(live_va as usize) };
+    if _raw_v23 != 0x5A5A464D5831 {
+        raw(FFI) { fermix_os_panic("K3 VMM live memory readback mismatch"); }
+    }
+    let _raw_v24: i64 = raw(FFI) { fermix_vmm_unmap_4k(vmm_addr, live_va) };
+    if _raw_v24 != test_pa {
+        raw(FFI) { fermix_os_panic("K3 VMM live unmap failed"); }
+    }
+    raw(FFI) { hal_invlpg(live_va as u64); }
+
+    let pf_fault: usize = raw(Mem) { @ptr_to_int(@ptr_of(hal_test_pf_fault_rip[0])) };
+    let pf_resume: usize = raw(Mem) { @ptr_to_int(@ptr_of(hal_test_pf_resume_rip[0])) };
+    raw(FFI) {
+        hal_exc_arm(14, pf_fault as u64, pf_resume as u64);
+        hal_test_trigger_pf(live_va as u64);
+        hal_exc_disarm();
+    }
+    let caught: i32 = raw(FFI) { hal_exc_caught() };
+    let obs_vec: u64 = raw(FFI) { hal_exc_observed_vec() };
+    let obs_cr2: u64 = raw(FFI) { hal_exc_observed_cr2() };
+    if caught == 0 || obs_vec != 14 || obs_cr2 != (live_va as u64) {
+        raw(FFI) { fermix_os_panic("K3 VMM controlled #PF verification failed"); }
+    }
+    let _raw_v25: i64 = raw(FFI) { fermix_pmm_free(pmm_addr, test_pa) };
+    if _raw_v25 != 0 {
+        raw(FFI) { fermix_os_panic("K3 VMM test frame free failed"); }
+    }
+
+    raw(FFI) {
+        hal_serial_puts("[fermix-os] K3 VMM ok | cr3_wx=1 #PF=14 cr2=");
+        hal_serial_write_hex64(obs_cr2);
+        hal_serial_puts(" PASS\n");
+    }
+}
+
+// ============================================================================
+// K4: Pure-Fermix Kernel Heap
+// ============================================================================
+
+fn init_and_verify_k4_heap() using (Mem, FFI) {
+    let pmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_pmm[0])) };
+    let vmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_vmm[0])) };
+    let heap_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_heap[0])) };
+    let heap_va_base: i64 = 0x00410000;
+
+    var page: i64 = 0;
+    while page < 4 {
+        let pa: i64 = raw(FFI) { fermix_pmm_alloc(pmm_addr) };
+        if pa < 0 {
+            raw(FFI) { fermix_os_panic("K4 HEAP PMM frame alloc failed"); }
+        }
+        let va: i64 = heap_va_base + page * 4096;
+        let _raw_v26: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, va, pa, 3) };
+        if _raw_v26 != 0 {
+            raw(FFI) { fermix_os_panic("K4 HEAP VMM map failed"); }
+        }
+        raw(FFI) { hal_invlpg(va as u64); }
+        page = page + 1;
+    }
+
+    let rc: i64 = raw(FFI) { fermix_heap_self_test(heap_addr, heap_va_base) };
+    if rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] K4 HEAP self-test failed rc=");
+            hal_serial_write_i64(rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("K4 HEAP self-test failed");
+        }
+    }
+
+    let ptr_addr: i64 = raw(FFI) { fermix_heap_alloc(heap_addr, 128) };
+    if ptr_addr < heap_va_base {
+        raw(FFI) { fermix_os_panic("K4 HEAP live alloc failed"); }
+    }
+    raw(FFI) { hal_mmio_w64(ptr_addr as usize, 0x464D583448454150); }
+    let _raw_v27: u64 = raw(FFI) { hal_mmio_r64(ptr_addr as usize) };
+    if _raw_v27 != 0x464D583448454150 {
+        raw(FFI) { fermix_os_panic("K4 HEAP live memory readback mismatch"); }
+    }
+    let _raw_v28: i64 = raw(FFI) { fermix_heap_free(heap_addr, ptr_addr) };
+    if _raw_v28 != 0 {
+        raw(FFI) { fermix_os_panic("K4 HEAP live free failed"); }
+    }
+
+    raw(FFI) {
+        hal_serial_puts("[fermix-os] K4 HEAP ok | slab+coalesce+oob+double_free PASS\n");
+    }
+}
+
+// ============================================================================
+// K5 / K6 / K10: IRQ0 PIT Handler, Context Switch & Kernel Threads
+// ============================================================================
+
+export "C" fn x86_64_irq0_handler() using (Mem, FFI) {
+    let ticks: u64 = raw(Mem) { g_pit_ticks };
+    raw(Mem) { g_pit_ticks = ticks + 1; }
+    let active: i32 = raw(Mem) { g_sched_active };
+    if active != 0 {
+        let sched_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_sched[0])) };
+        let _r: i64 = raw(FFI) { fermix_sched_on_tick(sched_addr) };
+    }
+    raw(FFI) { hal_outb(0x20, 0x20); }
+}
+
+fn kthread_prepare_switch_state(prev: i64, next: i64) using (Mem, FFI) {
+    let r3_active: i32 = raw(Mem) { g_k10_ring3_sched_active };
+    if r3_active != 0 {
+        let p_idx: usize = prev as usize;
+        let n_idx: usize = next as usize;
+        let cur_krsp: u64 = raw(FFI) { hal_percpu_get_krsp() };
+        let cur_ursp: u64 = raw(FFI) { hal_percpu_get_ursp() };
+        let cur_exit: i64 = raw(FFI) { hal_percpu_get_exit() };
+        raw(Mem) {
+            g_kthread_r3_krsp[p_idx] = cur_krsp;
+            g_kthread_r3_ursp[p_idx] = cur_ursp;
+            g_kthread_r3_exit[p_idx] = cur_exit;
+        }
+        let nxt_krsp: u64 = raw(Mem) { g_kthread_r3_krsp[n_idx] };
+        let nxt_ursp: u64 = raw(Mem) { g_kthread_r3_ursp[n_idx] };
+        let nxt_exit: i64 = raw(Mem) { g_kthread_r3_exit[n_idx] };
+        let sys_stacks_base: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_kthread_syscall_stacks[0])) };
+        let nxt_sys_top: u64 = (sys_stacks_base + (n_idx + 1) * K5_STACK_SIZE) as u64;
+        raw(FFI) {
+            hal_percpu_set_krsp(nxt_krsp);
+            hal_percpu_set_ursp(nxt_ursp);
+            hal_percpu_set_exit(nxt_exit);
+            hal_percpu_set_syscall_stack(nxt_sys_top);
+        }
+        let pm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_proc_mgr[0])) };
+        var next_pid: i64 = 0;
+        if next != 0 {
+            let _raw_v1: i64 = raw(FFI) { fermix_proc_find_by_tid(pm_addr, next) };
+            next_pid = _raw_v1;
+        }
+        if next_pid >= 0 {
+            let _sw: i64 = raw(FFI) { fermix_proc_switch(pm_addr, next_pid) };
+        }
+    }
+    let sched_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_sched[0])) };
+    let next_cr3: i64 = raw(FFI) { fermix_sched_get_cr3(sched_addr, next) };
+    if next_cr3 > 0 {
+        raw(FFI) { hal_write_cr3(next_cr3 as u64); }
+    }
+}
+
+fn kthread_yield_locked() using (Mem, FFI) {
+    let sched_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_sched[0])) };
+    let prev: i64 = raw(FFI) { fermix_sched_current(sched_addr) };
+    let next: i64 = raw(FFI) { fermix_sched_yield(sched_addr) };
+    if next >= 0 && next < (K5_MAX_THREADS as i64) && prev >= 0 && prev < (K5_MAX_THREADS as i64) && next != prev {
+        kthread_prepare_switch_state(prev, next);
+        let old_rsp_ptr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_kthread_rsp[prev as usize])) };
+        let new_rsp_val: u64 = raw(Mem) { g_kthread_rsp[next as usize] };
+        raw(FFI) { fmx_context_switch(old_rsp_ptr, new_rsp_val); }
+    }
+}
+
+export "C" fn kthread_on_exit() using (Mem, FFI) {
+    raw(FFI) { hal_cli(); }
+    let sched_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_sched[0])) };
+    let prev: i64 = raw(FFI) { fermix_sched_current(sched_addr) };
+    let next: i64 = raw(FFI) { fermix_sched_exit_current(sched_addr) };
+    if next < 0 || next >= (K5_MAX_THREADS as i64) || prev < 0 || prev >= (K5_MAX_THREADS as i64) || next == prev {
+        raw(FFI) { fermix_os_panic("K5 SCHED exited with no runnable thread"); }
+    }
+    kthread_prepare_switch_state(prev, next);
+    let old_rsp_ptr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_kthread_rsp[prev as usize])) };
+    let new_rsp_val: u64 = raw(Mem) { g_kthread_rsp[next as usize] };
+    raw(FFI) {
+        fmx_context_switch(old_rsp_ptr, new_rsp_val);
+        fermix_os_panic("K5 SCHED resumed an exited thread");
+    }
+}
+
+fn wait_one_pit_tick() using (Mem, FFI) {
+    let ticks_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_pit_ticks)) };
+    let start: u64 = raw(FFI) { hal_atomic_load64(ticks_addr) };
+    while true {
+        let _raw_v8: u64 = raw(FFI) { hal_atomic_load64(ticks_addr) };
+        if !(_raw_v8 == start) {
+            break;
+        }
+        raw(FFI) { hal_sti_hlt(); }
+    }
+}
+
+export "C" fn kworker_entry(tid: i64) using (Mem, FFI) {
+    let sched_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_sched[0])) };
+    var step: i64 = 0;
+    while step < K5_STEPS_PER_WORKER {
+        wait_one_pit_tick();
+        raw(FFI) { hal_cli(); }
+        let done: i64 = raw(FFI) { fermix_sched_record_work(sched_addr, tid) };
+        if done != step + 1 {
+            raw(FFI) { fermix_os_panic("K5 SCHED worker step accounting mismatch"); }
+        }
+        kthread_yield_locked();
+        raw(FFI) { hal_sti(); }
+        step = step + 1;
+    }
+}
+
+fn kthread_prepare_stack(tid: i64, entry_addr: u64) using (Mem, Asm, FFI) {
+    var tramp_addr: u64 = 0;
+    raw(Asm) {
+        @asm("leaq fmx_kthread_entry(%%rip), %0", out("=r", tramp_addr));
+    }
+    let stacks_base: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_kthread_stacks[0])) };
+    var sp: usize = stacks_base + ((tid as usize) + 1) * K5_STACK_SIZE;
+    sp = sp - 8;
+    raw(FFI) { hal_mmio_w64(sp, tramp_addr); }
+    sp = sp - 8;
+    raw(FFI) { hal_mmio_w64(sp, 0); } // rbp
+    sp = sp - 8;
+    raw(FFI) { hal_mmio_w64(sp, 0); } // rbx
+    sp = sp - 8;
+    raw(FFI) { hal_mmio_w64(sp, entry_addr); } // r12
+    sp = sp - 8;
+    raw(FFI) { hal_mmio_w64(sp, tid as u64); } // r13
+    sp = sp - 8;
+    raw(FFI) { hal_mmio_w64(sp, 0); } // r14
+    sp = sp - 8;
+    raw(FFI) { hal_mmio_w64(sp, 0); } // r15
+    raw(Mem) { g_kthread_rsp[tid as usize] = sp as u64; }
+}
+
+fn init_and_verify_k5_sched() using (Mem, Asm, FFI) {
+    let unit_rc: i64 = raw(FFI) { fermix_sched_self_test() };
+    if unit_rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] K5 SCHED unit self-test failed rc=");
+            hal_serial_write_i64(unit_rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("K5 SCHED unit self-test failed");
+        }
+    }
+
+    let sched_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_sched[0])) };
+    let _raw_v29: i64 = raw(FFI) { fermix_sched_init(sched_addr, 1) };
+    if _raw_v29 != 0 {
+        raw(FFI) { fermix_os_panic("K5 SCHED init failed"); }
+    }
+
+    var worker_fn: u64 = 0;
+    raw(Asm) {
+        @asm("leaq kworker_entry(%%rip), %0", out("=r", worker_fn));
+    }
+
+    var w: i64 = 1;
+    while w <= K5_NUM_WORKERS {
+        let tid: i64 = raw(FFI) { fermix_sched_spawn(sched_addr, 1) };
+        if tid != w {
+            raw(FFI) { fermix_os_panic("K5 SCHED worker spawn failed"); }
+        }
+        kthread_prepare_stack(tid, worker_fn);
+        w = w + 1;
+    }
+
+    raw(Mem) {
+        g_pit_ticks = 0;
+        g_sched_active = 1;
+    }
+    raw(FFI) {
+        hal_pic_remap_and_unmask_irq0();
+        hal_pit_init_hz(K5_PIT_HZ);
+    }
+
+    while true {
+        raw(FFI) { hal_cli(); }
+        let _raw_v30: i64 = raw(FFI) { fermix_sched_pending_workers(sched_addr) };
+        if _raw_v30 == 0 {
+            break;
+        }
+        kthread_yield_locked();
+    }
+
+    raw(FFI) { hal_pic_mask_all(); }
+    raw(Mem) { g_sched_active = 0; }
+
+    let reaped: i64 = raw(FFI) { fermix_sched_reap(sched_addr) };
+    if reaped != K5_NUM_WORKERS {
+        raw(FFI) { fermix_os_panic("K5 SCHED reap count mismatch"); }
+    }
+
+    let verify_rc: i64 = raw(FFI) { fermix_sched_verify_interleaving(sched_addr, K5_NUM_WORKERS, K5_STEPS_PER_WORKER) };
+    if verify_rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] K5 SCHED interleaving verify failed rc=");
+            hal_serial_write_i64(verify_rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("K5 SCHED interleaving verification failed");
+        }
+    }
+
+    let ticks: i64 = raw(FFI) { fermix_sched_ticks(sched_addr) };
+    let w1: i64 = raw(FFI) { fermix_sched_work_done(sched_addr, 1) };
+    let w2: i64 = raw(FFI) { fermix_sched_work_done(sched_addr, 2) };
+    let w3: i64 = raw(FFI) { fermix_sched_work_done(sched_addr, 3) };
+    let sw: i64 = raw(FFI) { fermix_sched_switches(sched_addr) };
+    raw(FFI) {
+        hal_serial_puts("[fermix-os] K5 SCHED ok | pit_hz=");
+        hal_serial_write_i64(K5_PIT_HZ as i64);
+        hal_serial_puts(" ticks=");
+        hal_serial_write_i64(ticks);
+        hal_serial_puts(" threads=");
+        hal_serial_write_i64(K5_NUM_WORKERS);
+        hal_serial_puts(" work=");
+        hal_serial_write_i64(w1);
+        hal_serial_puts("/");
+        hal_serial_write_i64(w2);
+        hal_serial_puts("/");
+        hal_serial_write_i64(w3);
+        hal_serial_puts(" rr_interleave=");
+        hal_serial_write_i64(K5_NUM_WORKERS * K5_STEPS_PER_WORKER);
+        hal_serial_puts(" switches=");
+        hal_serial_write_i64(sw);
+        hal_serial_puts(" reaped=");
+        hal_serial_write_i64(reaped);
+        hal_serial_puts(" PASS\n");
+    }
+}
+
+// ============================================================================
+// K6: Pure-Fermix Lock-Free SPSC Ring + VirtIO 1.0 Modern Block Driver
+// ============================================================================
+
+fn k6_encode_frame(seq: u64) -> u64 {
+    let tag: u64 = (seq * 0x9E3779B1 + 0x464D5836) & 0xFFFFFFFF;
+    return (seq << 32) | tag;
+}
+
+fn k6_mix_checksum(acc: u64, frame: u64) -> u64 {
+    return (acc ^ frame) * 0x100000001B3;
+}
+
+export "C" fn k6_producer_entry(tid: i64) using (Mem, FFI) {
+    let ring_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k6_ring[0])) };
+    let sched_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_sched[0])) };
+    var seq: u64 = 0;
+    var csum: u64 = 0xCBF29CE484222325;
+
+    var slice: i64 = 0;
+    while slice < K6_SLICES_PER_THREAD {
+        wait_one_pit_tick();
+        var count: u64 = 16;
+        if slice == 0 {
+            count = 64;
+        }
+        var i: u64 = 0;
+        while i < count {
+            let frame: u64 = k6_encode_frame(seq);
+            let _raw_v31: i64 = raw(FFI) { spsc_push(ring_addr, frame) };
+            if _raw_v31 != 0 {
+                raw(FFI) { fermix_os_panic("K6 SPSC producer unexpected push failure"); }
+            }
+            csum = k6_mix_checksum(csum, frame);
+            seq = seq + 1;
+            i = i + 1;
+        }
+        if slice == 0 {
+            let _raw_v32: i64 = raw(FFI) { spsc_is_full(ring_addr) };
+            let _raw_v33: u64 = raw(FFI) { spsc_free(ring_addr) };
+            if _raw_v32 != 1 || _raw_v33 != 0 {
+                raw(FFI) { fermix_os_panic("K6 SPSC expected full ring after initial burst"); }
+            }
+            var p: u64 = 0;
+            while p < K6_OVERFLOW_PROBES {
+                let _raw_v34: i64 = raw(FFI) { spsc_push(ring_addr, 0xDEAD0000 + p) };
+                if _raw_v34 != -1 {
+                    raw(FFI) { fermix_os_panic("K6 SPSC expected ERR_FULL on overflow probe"); }
+                }
+                let ov: u64 = raw(Mem) { g_k6_overflow_rejected };
+                raw(Mem) { g_k6_overflow_rejected = ov + 1; }
+                p = p + 1;
+            }
+        }
+        raw(Mem) {
+            g_k6_produced = seq;
+            g_k6_prod_csum = csum;
+        }
+
+        raw(FFI) { hal_cli(); }
+        let done: i64 = raw(FFI) { fermix_sched_record_work(sched_addr, tid) };
+        if done != slice + 1 {
+            raw(FFI) { fermix_os_panic("K6 SPSC producer work accounting mismatch"); }
+        }
+        kthread_yield_locked();
+        raw(FFI) { hal_sti(); }
+        slice = slice + 1;
+    }
+}
+
+export "C" fn k6_consumer_entry(tid: i64) using (Mem, FFI) {
+    let ring_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k6_ring[0])) };
+    let sched_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_sched[0])) };
+    var expected_seq: u64 = 0;
+    var csum: u64 = 0xCBF29CE484222325;
+
+    var slice: i64 = 0;
+    while slice < K6_SLICES_PER_THREAD {
+        wait_one_pit_tick();
+        var i: u64 = 0;
+        while i < 32 {
+            var frame: u64 = 0;
+            let f_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(frame)) };
+            let _raw_v35: i64 = raw(FFI) { spsc_try_pop(ring_addr, f_addr) };
+            if _raw_v35 != 0 {
+                raw(FFI) { fermix_os_panic("K6 SPSC consumer unexpected pop failure"); }
+            }
+            if frame != k6_encode_frame(expected_seq) {
+                raw(FFI) { fermix_os_panic("K6 SPSC frame sequence/payload mismatch"); }
+            }
+            csum = k6_mix_checksum(csum, frame);
+            expected_seq = expected_seq + 1;
+            i = i + 1;
+        }
+        if slice == K6_SLICES_PER_THREAD - 1 {
+            var dummy: u64 = 0;
+            let d_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(dummy)) };
+            let _raw_v36: i64 = raw(FFI) { spsc_is_empty(ring_addr) };
+            let _raw_v37: i64 = raw(FFI) { spsc_try_pop(ring_addr, d_addr) };
+            if _raw_v36 != 1 || _raw_v37 != -2 {
+                raw(FFI) { fermix_os_panic("K6 SPSC expected ERR_EMPTY after final drain"); }
+            }
+            let er: u64 = raw(Mem) { g_k6_empty_rejected };
+            raw(Mem) { g_k6_empty_rejected = er + 1; }
+        }
+        raw(Mem) {
+            g_k6_consumed = expected_seq;
+            g_k6_cons_csum = csum;
+        }
+
+        raw(FFI) { hal_cli(); }
+        let done: i64 = raw(FFI) { fermix_sched_record_work(sched_addr, tid) };
+        if done != slice + 1 {
+            raw(FFI) { fermix_os_panic("K6 SPSC consumer work accounting mismatch"); }
+        }
+        kthread_yield_locked();
+        raw(FFI) { hal_sti(); }
+        slice = slice + 1;
+    }
+}
+
+fn init_and_verify_k6_spsc() using (Mem, Asm, FFI) {
+    let unit_rc: i64 = raw(FFI) { spsc_self_test() };
+    if unit_rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] K6 SPSC unit self-test failed rc=");
+            hal_serial_write_i64(unit_rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("K6 SPSC unit self-test failed");
+        }
+    }
+
+    let ring_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k6_ring[0])) };
+    let sched_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_sched[0])) };
+    raw(FFI) { spsc_init(ring_addr); }
+    raw(Mem) {
+        g_k6_prod_csum = 0;
+        g_k6_cons_csum = 0;
+        g_k6_produced = 0;
+        g_k6_consumed = 0;
+        g_k6_overflow_rejected = 0;
+        g_k6_empty_rejected = 0;
+    }
+
+    let _raw_v38: i64 = raw(FFI) { fermix_sched_init(sched_addr, 1) };
+    if _raw_v38 != 0 {
+        raw(FFI) { fermix_os_panic("K6 SPSC scheduler init failed"); }
+    }
+    let prod_tid: i64 = raw(FFI) { fermix_sched_spawn(sched_addr, 1) };
+    let cons_tid: i64 = raw(FFI) { fermix_sched_spawn(sched_addr, 1) };
+    if prod_tid != 1 || cons_tid != 2 {
+        raw(FFI) { fermix_os_panic("K6 SPSC worker spawn failed"); }
+    }
+
+    var prod_fn: u64 = 0;
+    var cons_fn: u64 = 0;
+    raw(Asm) {
+        @asm("leaq k6_producer_entry(%%rip), %0", out("=r", prod_fn));
+        @asm("leaq k6_consumer_entry(%%rip), %0", out("=r", cons_fn));
+    }
+    kthread_prepare_stack(prod_tid, prod_fn);
+    kthread_prepare_stack(cons_tid, cons_fn);
+
+    raw(Mem) {
+        g_pit_ticks = 0;
+        g_sched_active = 1;
+    }
+    raw(FFI) {
+        hal_pic_remap_and_unmask_irq0();
+        hal_pit_init_hz(K5_PIT_HZ);
+    }
+
+    while true {
+        raw(FFI) { hal_cli(); }
+        let _raw_v39: i64 = raw(FFI) { fermix_sched_pending_workers(sched_addr) };
+        if _raw_v39 == 0 {
+            break;
+        }
+        kthread_yield_locked();
+    }
+
+    raw(FFI) { hal_pic_mask_all(); }
+    raw(Mem) { g_sched_active = 0; }
+
+    let reaped: i64 = raw(FFI) { fermix_sched_reap(sched_addr) };
+    if reaped != 2 {
+        raw(FFI) { fermix_os_panic("K6 SPSC reap count mismatch"); }
+    }
+    let interleave_rc: i64 = raw(FFI) { fermix_sched_verify_interleaving(sched_addr, 2, K6_SLICES_PER_THREAD) };
+    if interleave_rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] K6 SPSC interleaving verify failed rc=");
+            hal_serial_write_i64(interleave_rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("K6 SPSC interleaving verification failed");
+        }
+    }
+
+    let dropped: u64 = raw(FFI) { spsc_dropped(ring_addr) };
+    let prod_n: u64 = raw(Mem) { g_k6_produced };
+    let cons_n: u64 = raw(Mem) { g_k6_consumed };
+    let prod_cs: u64 = raw(Mem) { g_k6_prod_csum };
+    let cons_cs: u64 = raw(Mem) { g_k6_cons_csum };
+    let ov_rej: u64 = raw(Mem) { g_k6_overflow_rejected };
+    let em_rej: u64 = raw(Mem) { g_k6_empty_rejected };
+    let ring_empty: i64 = raw(FFI) { spsc_is_empty(ring_addr) };
+    if prod_n != K6_TOTAL_MSGS || cons_n != K6_TOTAL_MSGS ||
+        prod_cs != cons_cs || dropped != K6_OVERFLOW_PROBES ||
+        ov_rej != K6_OVERFLOW_PROBES || em_rej != 1 ||
+        ring_empty != 1 {
+        raw(FFI) { fermix_os_panic("K6 SPSC producer/consumer verification failed"); }
+    }
+
+    let cap: u64 = raw(FFI) { spsc_capacity() };
+    let ticks: i64 = raw(FFI) { fermix_sched_ticks(sched_addr) };
+    raw(FFI) {
+        hal_serial_puts("[fermix-os] K6 SPSC ok | cap=");
+        hal_serial_write_i64(cap as i64);
+        hal_serial_puts(" msgs=");
+        hal_serial_write_i64(cons_n as i64);
+        hal_serial_puts(" wrap=1 dropped=");
+        hal_serial_write_i64(dropped as i64);
+        hal_serial_puts(" empty_ok=");
+        hal_serial_write_i64(em_rej as i64);
+        hal_serial_puts(" csum=");
+        hal_serial_write_hex64(cons_cs);
+        hal_serial_puts(" ticks=");
+        hal_serial_write_i64(ticks);
+        hal_serial_puts(" reaped=");
+        hal_serial_write_i64(reaped);
+        hal_serial_puts(" PASS\n");
+    }
+}
+
+fn init_and_verify_k6_virtio() using (Mem, FFI) {
+    let bf_rc: i64 = raw(FFI) { fermix_virtio_bitfield_self_test() };
+    if bf_rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] K6 VIRTIO bitfield self-test failed rc=");
+            hal_serial_write_i64(bf_rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("K6 VIRTIO bitfield self-test failed");
+        }
+    }
+
+    var found: i32 = 0;
+    var vdev: u8 = 0;
+    var dev: u8 = 0;
+    while dev < 32 {
+        let vendor: u16 = raw(FFI) { hal_pci_read16(0, dev, 0, 0x00) };
+        let device: u16 = raw(FFI) { hal_pci_read16(0, dev, 0, 0x02) };
+        if vendor == 0x1AF4 && device == 0x1042 {
+            found = 1;
+            vdev = dev;
+            break;
+        }
+        dev = dev + 1;
+    }
+    if found == 0 {
+        raw(FFI) { fermix_os_panic("K6 VIRTIO modern virtio-blk-pci (1af4:1042) not found on PCI bus 0"); }
+    }
+
+    let pci_cmd: u16 = raw(FFI) { hal_pci_read16(0, vdev, 0, 0x04) };
+    raw(FFI) { hal_pci_write16(0, vdev, 0, 0x04, pci_cmd | 0x0006); }
+
+    var common_bar: u8 = 0xFF;
+    var common_off: u32 = 0;
+    var notify_bar: u8 = 0xFF;
+    var notify_off: u32 = 0;
+    var notify_off_mul: u32 = 0;
+    var device_bar: u8 = 0xFF;
+    var device_off: u32 = 0;
+
+    var cap: u8 = raw(FFI) { hal_pci_read8(0, vdev, 0, 0x34) };
+    var step: u32 = 0;
+    while step < 64 && cap >= 0x40 {
+        let cap_vndr: u8 = raw(FFI) { hal_pci_read8(0, vdev, 0, cap) };
+        let cap_next: u8 = raw(FFI) { hal_pci_read8(0, vdev, 0, cap + 1) };
+        if cap_vndr == 0x09 {
+            let cfg_type: u8 = raw(FFI) { hal_pci_read8(0, vdev, 0, cap + 3) };
+            let bar: u8 = raw(FFI) { hal_pci_read8(0, vdev, 0, cap + 4) };
+            let off: u32 = raw(FFI) { hal_pci_read32(0, vdev, 0, cap + 8) };
+            if cfg_type == 1 && common_bar == 0xFF {
+                common_bar = bar;
+                common_off = off;
+            } else if cfg_type == 2 && notify_bar == 0xFF {
+                notify_bar = bar;
+                notify_off = off;
+                let _raw_v2: u32 = raw(FFI) { hal_pci_read32(0, vdev, 0, cap + 16) };
+                notify_off_mul = _raw_v2;
+            } else if cfg_type == 4 && device_bar == 0xFF {
+                device_bar = bar;
+                device_off = off;
+            }
+        }
+        cap = cap_next;
+        step = step + 1;
+    }
+
+    if common_bar == 0xFF || notify_bar == 0xFF || device_bar == 0xFF ||
+        common_bar != notify_bar || common_bar != device_bar {
+        raw(FFI) { fermix_os_panic("K6 VIRTIO PCI capabilities incomplete or split across BARs"); }
+    }
+
+    let bar_pa: u64 = raw(FFI) { hal_pci_read_bar_phys(0, vdev, 0, common_bar) };
+    if bar_pa == 0 || (bar_pa & 0xFFF) != 0 {
+        raw(FFI) { fermix_os_panic("K6 VIRTIO invalid MMIO BAR physical address"); }
+    }
+
+    var max_off: u32 = common_off;
+    if notify_off > max_off {
+        max_off = notify_off;
+    }
+    if device_off > max_off {
+        max_off = device_off;
+    }
+    let mmio_pages: u32 = (max_off / 4096) + 1;
+    if mmio_pages > 8 {
+        raw(FFI) { fermix_os_panic("K6 VIRTIO MMIO span exceeds 8-page mapping window"); }
+    }
+
+    let vmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_vmm[0])) };
+    let mmio_va_base: i64 = 0x00420000;
+    var p: u32 = 0;
+    while p < mmio_pages {
+        let va: i64 = mmio_va_base + (p as i64) * 4096;
+        let pa: i64 = (bar_pa + (p as u64) * 4096) as i64;
+        let _raw_v40: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, va, pa, 3) };
+        if _raw_v40 != 0 {
+            raw(FFI) { fermix_os_panic("K6 VIRTIO VMM MMIO map failed"); }
+        }
+        raw(FFI) { hal_invlpg(va as u64); }
+        p = p + 1;
+    }
+
+    let vq_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_virtio_vq_page[0])) };
+    let dma_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_virtio_dma_page[0])) };
+    raw(FFI) {
+        hal_memzero(vq_addr, 4096);
+        hal_memzero(dma_addr, 4096);
+    }
+
+    let common_va: usize = (mmio_va_base as usize) + (common_off as usize);
+    let notify_va: usize = (mmio_va_base as usize) + (notify_off as usize);
+    let device_va: usize = (mmio_va_base as usize) + (device_off as usize);
+
+    let sectors: i64 = raw(FFI) {
+        fermix_virtio_blk_probe_and_read_sector0(common_va, notify_va, notify_off_mul, device_va, vq_addr, dma_addr)
+    };
+    if sectors != 128 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] K6 VIRTIO driver failed rc=");
+            hal_serial_write_i64(sectors);
+            hal_serial_puts("\n");
+            fermix_os_panic("K6 VIRTIO probe/read failed");
+        }
+    }
+    raw(Mem) {
+        g_virtio_common_va = common_va;
+        g_virtio_notify_va = notify_va;
+        g_virtio_notify_off_mul = notify_off_mul;
+        g_virtio_ready = 1;
+    }
+
+    let ring_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k6_ring[0])) };
+    raw(FFI) { spsc_init(ring_addr); }
+    let sec_base: usize = dma_addr + 256;
+    var in_csum: u64 = 0xCBF29CE484222325;
+    var i: usize = 0;
+    while i < 64 {
+        let w: u64 = raw(FFI) { hal_mmio_r64(sec_base + i * 8) };
+        let _raw_v41: i64 = raw(FFI) { spsc_push(ring_addr, w) };
+        if _raw_v41 != 0 {
+            raw(FFI) { fermix_os_panic("K6 VIRTIO->SPSC push failed"); }
+        }
+        in_csum = k6_mix_checksum(in_csum, w);
+        i = i + 1;
+    }
+    var out_csum: u64 = 0xCBF29CE484222325;
+    i = 0;
+    while i < 64 {
+        var w: u64 = 0;
+        let w_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(w)) };
+        let exp_w: u64 = raw(FFI) { hal_mmio_r64(sec_base + i * 8) };
+        let _raw_v42: i64 = raw(FFI) { spsc_try_pop(ring_addr, w_addr) };
+        if _raw_v42 != 0 || w != exp_w {
+            raw(FFI) { fermix_os_panic("K6 VIRTIO->SPSC pop/verify failed"); }
+        }
+        out_csum = k6_mix_checksum(out_csum, w);
+        i = i + 1;
+    }
+    let _raw_v43: i64 = raw(FFI) { spsc_is_empty(ring_addr) };
+    if in_csum != out_csum || _raw_v43 != 1 {
+        raw(FFI) { fermix_os_panic("K6 VIRTIO->SPSC checksum mismatch"); }
+    }
+
+    let magic0: u64 = raw(FFI) { hal_mmio_r64(sec_base) };
+    raw(FFI) {
+        hal_serial_puts("[fermix-os] K6 VIRTIO ok | pci=1af4:1042 v1=1 sectors=");
+        hal_serial_write_i64(sectors);
+        hal_serial_puts(" qsize=16 rd_status=0 magic=");
+        hal_serial_write_hex64(magic0);
+        hal_serial_puts(" spsc_words=64 PASS\n");
+    }
+}
+// ============================================================================
+// K8: Ring-3 SYSCALL Dispatch, ELF64 W^X Loader & Capability Enforcement
+// ============================================================================
+
+export "C" fn x86_64_syscall_dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64) -> i64 using (Mem, FFI) {
+    let sc: u64 = raw(Mem) { g_syscall_count };
+    raw(Mem) { g_syscall_count = sc + 1; }
+
+    if num == 1 {
+        let caps_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ring3_caps[0])) };
+        let cap_rc: i64 = raw(FFI) { fermix_cap_check(caps_addr, arg0 as i64, arg1 as u32, 2, 1) };
+        var msg: DomainMessage = @zeroed;
+        msg.domain_kind = 1;
+        msg.op = 1;
+        if cap_rc == 0 {
+            msg.cap_authorized = 1;
+        } else {
+            msg.cap_authorized = 0;
+        }
+        msg.payload = arg2;
+        let msg_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(msg)) };
+        let drv_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ring3_drv)) };
+        let _raw_v44: i64 = raw(FFI) { fermix_domain_dispatch(msg_addr, drv_addr) };
+        if _raw_v44 != 0 {
+            return -3;
+        }
+        return msg.result as i64;
+    }
+
+    if num == 2 {
+        kthread_yield_locked();
+        return 0;
+    }
+
+    if num == 3 {
+        let pm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_proc_mgr[0])) };
+        let pid: i64 = raw(FFI) { fermix_proc_current(pm_addr) };
+        let _raw_v4: i64 = raw(FFI) { fermix_proc_ipc_send(pm_addr, pid, arg0 as i64, arg1 as u32, arg2) };
+        return _raw_v4;
+    }
+
+    if num == 4 {
+        let pm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_proc_mgr[0])) };
+        let pid: i64 = raw(FFI) { fermix_proc_current(pm_addr) };
+        var payload: u64 = 0;
+        let pay_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(payload)) };
+        let sender: i64 = raw(FFI) { fermix_proc_ipc_recv(pm_addr, pid, arg0 as i64, arg1 as u32, pay_addr) };
+        if sender < 0 {
+            return sender;
+        }
+        return payload as i64;
+    }
+
+    if num == 5 {
+        let l1_act: i32 = raw(Mem) { g_l1_exec_active };
+        if l1_act == 0 || arg0 != 1 || arg2 > 256 {
+            return -1;
+        }
+        if arg2 == 0 {
+            return 0;
+        }
+        let max_va: u64 = 0x00007FFFFFFFE000;
+        if arg1 < 0x40000000 || arg1 >= max_va || arg2 > (max_va - arg1) {
+            return -2;
+        }
+        let page_mask: u64 = 0xFFFFFFFFFFFFF000;
+        let first_page: u64 = arg1 & page_mask;
+        let last_page: u64 = (arg1 + arg2 - 1) & page_mask;
+        let vmm_a_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_proc_vmm_a[0])) };
+        let _raw_v45: i64 = raw(FFI) { fermix_vmm_translate(vmm_a_addr, first_page as i64) };
+        let _raw_v46: i64 = raw(FFI) { fermix_vmm_translate(vmm_a_addr, last_page as i64) };
+        if _raw_v45 < 0 ||
+            _raw_v46 < 0 {
+            return -2;
+        }
+        let cur_len: usize = raw(Mem) { g_l1_stdout_len };
+        let avail: usize = 256 - cur_len;
+        var to_copy: usize = arg2 as usize;
+        if to_copy > avail {
+            to_copy = avail;
+        }
+        if to_copy > 0 {
+            let dst_base: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_l1_stdout_buf[0])) };
+            raw(FFI) { hal_memcpy(dst_base + cur_len, arg1 as usize, to_copy); }
+            raw(Mem) { g_l1_stdout_len = cur_len + to_copy; }
+        }
+        return arg2 as i64;
+    }
+
+    if num == 60 {
+        return arg0 as i64;
+    }
+
+    return -1;
+}
+
+fn build_elf64_image_bytes(img_addr: usize, vaddr: u64, p_flags: u32, code_addr: usize, code_len: usize) using (FFI) {
+    raw(FFI) { hal_memzero(img_addr, 1032); }
+    raw(FFI) {
+        hal_mmio_w8(img_addr + 0, 0x7F);
+        hal_mmio_w8(img_addr + 1, 0x45); // 'E'
+        hal_mmio_w8(img_addr + 2, 0x4C); // 'L'
+        hal_mmio_w8(img_addr + 3, 0x46); // 'F'
+        hal_mmio_w8(img_addr + 4, 2);    // ELFCLASS64
+        hal_mmio_w8(img_addr + 5, 1);    // ELFDATA2LSB
+        hal_mmio_w8(img_addr + 6, 1);    // EV_CURRENT
+    }
+    write_le16(img_addr, 16, 2);
+    write_le16(img_addr, 18, 62);
+    write_le32(img_addr, 20, 1);
+    write_le64(img_addr, 24, vaddr);
+    write_le64(img_addr, 32, 64);
+    write_le16(img_addr, 52, 64);
+    write_le16(img_addr, 54, 56);
+    write_le16(img_addr, 56, 1);
+
+    write_le32(img_addr, 64, 1);
+    write_le32(img_addr, 68, p_flags);
+    write_le64(img_addr, 72, 128);
+    write_le64(img_addr, 80, vaddr);
+    write_le64(img_addr, 88, vaddr);
+    write_le64(img_addr, 96, code_len as u64);
+    write_le64(img_addr, 104, 4096);
+    write_le64(img_addr, 112, 4096);
+
+    raw(FFI) { hal_memcpy(img_addr + 128, code_addr, code_len); }
+    let total_len: u64 = (128 + code_len) as u64;
+    write_le64(img_addr, 1024, total_len);
+}
+
+fn build_ring3_elf64_image(img_addr: usize, vaddr: u64, p_flags: u32) using (Mem, FFI) {
+    let k_user_code: [u8; 31] = [
+        0xB8, 0x01, 0x00, 0x00, 0x00,
+        0x31, 0xFF,
+        0xBE, 0x01, 0x00, 0x00, 0x00,
+        0xBA, 0x78, 0x56, 0x34, 0x12,
+        0x0F, 0x05,
+        0x48, 0x89, 0xC7,
+        0xB8, 0x3C, 0x00, 0x00, 0x00,
+        0x0F, 0x05,
+        0x0F, 0x0B
+    ];
+    let code_addr: usize = raw(Mem) { @ptr_to_int(@ptr_of(k_user_code[0])) };
+    build_elf64_image_bytes(img_addr, vaddr, p_flags, code_addr, 31);
+}
+
+fn init_and_verify_k8_ring3_and_caps() using (Mem, Asm, FFI) {
+    let cap_rc: i64 = raw(FFI) { fermix_cap_self_test() };
+    if cap_rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] CAP self-test failed rc=");
+            hal_serial_write_i64(cap_rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("CAP self-test failed");
+        }
+    }
+
+    let user_code_va: u64 = 0x00440000;
+    let user_stack_va: u64 = 0x00441000;
+    let img_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ring3_elf_img)) };
+    var plan: Elf64LoadPlan = @zeroed;
+    let plan_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(plan)) };
+
+    build_ring3_elf64_image(img_addr, user_code_va, 7);
+    let _raw_v47: i64 = raw(FFI) { fermix_elf64_parse(img_addr, plan_addr) };
+    if _raw_v47 != -7 {
+        raw(FFI) { fermix_os_panic("K8 ELF64 failed to reject W^X RWX segment"); }
+    }
+
+    build_ring3_elf64_image(img_addr, user_code_va, 5);
+    let elf_rc: i64 = raw(FFI) { fermix_elf64_parse(img_addr, plan_addr) };
+    if elf_rc != 0 || plan.valid != 1 || plan.entry_va != user_code_va || plan.vmm_perm != 5 {
+        raw(FFI) { fermix_os_panic("K8 ELF64 parse failed"); }
+    }
+
+    let pmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_pmm[0])) };
+    let vmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_vmm[0])) };
+    let code_pa: i64 = raw(FFI) { fermix_pmm_alloc(pmm_addr) };
+    let stack_pa: i64 = raw(FFI) { fermix_pmm_alloc(pmm_addr) };
+    if code_pa <= 0 || stack_pa <= 0 {
+        raw(FFI) { fermix_os_panic("K8 PMM user frame alloc failed"); }
+    }
+    let _raw_v48: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, user_code_va as i64, code_pa, 8) };
+    if _raw_v48 != -3 {
+        raw(FFI) { fermix_os_panic("K8 VMM failed to reject userland RWX"); }
+    }
+    let _raw_v49: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, user_code_va as i64, code_pa, plan.vmm_perm) };
+    if _raw_v49 != 0 {
+        raw(FFI) { fermix_os_panic("K8 VMM map user code failed"); }
+    }
+    let _raw_v50: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, user_stack_va as i64, stack_pa, 7) };
+    if _raw_v50 != 0 {
+        raw(FFI) { fermix_os_panic("K8 VMM map user stack failed"); }
+    }
+    let _raw_v51: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, 0x00442000, code_pa, 3) };
+    if _raw_v51 != 0 {
+        raw(FFI) { fermix_os_panic("K8 VMM map temp code copy failed"); }
+    }
+    raw(FFI) {
+        hal_invlpg(0x00442000);
+        hal_memzero(0x00442000, 4096);
+        hal_memcpy(0x00442000, img_addr + (plan.seg_offset as usize), plan.seg_filesz as usize);
+    }
+    let _u: i64 = raw(FFI) { fermix_vmm_unmap_4k(vmm_addr, 0x00442000) };
+    raw(FFI) {
+        hal_invlpg(0x00442000);
+        hal_invlpg(user_code_va);
+        hal_invlpg(user_stack_va);
+    }
+
+    let caps_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ring3_caps[0])) };
+    raw(FFI) { fermix_cap_table_init(caps_addr, 42, 1); }
+    let net_slot: i64 = raw(FFI) { fermix_cap_mint(caps_addr, 2, 0x4E455401, 1) };
+    if net_slot != 0 {
+        raw(FFI) { fermix_os_panic("K8 cap mint failed"); }
+    }
+
+    let sys_stack_base: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_syscall_stack[0])) };
+    let sys_stack_top: u64 = (sys_stack_base + 8192) as u64;
+    raw(FFI) { hal_percpu_set_syscall_stack(sys_stack_top); }
+    raw(Mem) { g_syscall_count = 0; }
+
+    let efer: u64 = raw(FFI) { hal_rdmsr(0xC0000080) };
+    let star_hi: u64 = 0x0010;
+    let star_lo: u64 = 0x0008;
+    let star_val: u64 = (star_hi << 48) | (star_lo << 32);
+    var sys_entry_addr: u64 = 0;
+    raw(Asm) {
+        @asm("leaq syscall_entry(%%rip), %0", out("=r", sys_entry_addr));
+    }
+    raw(FFI) {
+        hal_wrmsr(0xC0000080, efer | 1);
+        hal_wrmsr(0xC0000081, star_val);
+        hal_wrmsr(0xC0000082, sys_entry_addr);
+        hal_wrmsr(0xC0000084, 0x200);
+    }
+
+    let exit_code: i64 = raw(FFI) { hal_enter_ring3(plan.entry_va, user_stack_va + 4080) };
+    let expected: i64 = ((0x12345678 ^ 0x464D5800) + 1) as i64;
+    let sc: u64 = raw(Mem) { g_syscall_count };
+    if exit_code != expected || sc != 2 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] K8 RING3 mismatch exit=");
+            hal_serial_write_hex64(exit_code as u64);
+            hal_serial_puts(" syscalls=");
+            hal_serial_write_i64(sc as i64);
+            hal_serial_puts("\n");
+            fermix_os_panic("K8 Ring-3 syscall/sysret verification failed");
+        }
+    }
+
+    raw(FFI) {
+        hal_serial_puts("[fermix-os] K8 RING3 ok | elf64_wx=1 cpl=3 syscalls=");
+        hal_serial_write_i64(sc as i64);
+        hal_serial_puts(" cap_ping=");
+        hal_serial_write_hex64(exit_code as u64);
+        hal_serial_puts(" PASS\n");
+    }
+}
+
+// ============================================================================
+// K9: FMX1 Resilient ABI Live Driver Hot-Upgrade
+// ============================================================================
+
+fn init_and_verify_k9_hot_upgrade() using (FFI) {
+    let rc: i64 = raw(FFI) { fermix_k9_hot_upgrade_self_test() };
+    if rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] K9 HOT-UPGRADE failed rc=");
+            hal_serial_write_i64(rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("K9 FMX1 hot-upgrade self-test failed");
+        }
+    }
+    raw(FFI) {
+        hal_serial_puts("[fermix-os] K9 HOT-UPGRADE ok | fmx1_vwt=1 v1->v2_pkts=16->32 domains=bare/hw/lang PASS\n");
+    }
+}
+
+// ============================================================================
+// K10: Per-Process CR3/PML4 Isolation & Multi-Process Lifecycle
+// ============================================================================
+
+fn k10_copy_to_phys_frame(phys_addr: i64, src_addr: usize, len: usize) using (Mem, FFI) {
+    let vmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_vmm[0])) };
+    let tmp_va: i64 = 0x00443000;
+    let _raw_v52: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, tmp_va, phys_addr, 3) };
+    if _raw_v52 != 0 {
+        raw(FFI) { fermix_os_panic("K10 temp frame map failed"); }
+    }
+    raw(FFI) {
+        hal_invlpg(tmp_va as u64);
+        hal_memzero(tmp_va as usize, 4096);
+    }
+    if src_addr != 0 && len > 0 {
+        raw(FFI) { hal_memcpy(tmp_va as usize, src_addr, len); }
+    }
+    let _u: i64 = raw(FFI) { fermix_vmm_unmap_4k(vmm_addr, tmp_va) };
+    raw(FFI) { hal_invlpg(tmp_va as u64); }
+}
+
+fn k10_read_u64_phys_frame(phys_addr: i64) -> u64 using (Mem, FFI) {
+    let vmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_vmm[0])) };
+    let tmp_va: i64 = 0x00443000;
+    let _raw_v53: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, tmp_va, phys_addr, 3) };
+    if _raw_v53 != 0 {
+        raw(FFI) { fermix_os_panic("K10 temp frame read map failed"); }
+    }
+    raw(FFI) { hal_invlpg(tmp_va as u64); }
+    let val: u64 = raw(FFI) { hal_mmio_r64(tmp_va as usize) };
+    let _u: i64 = raw(FFI) { fermix_vmm_unmap_4k(vmm_addr, tmp_va) };
+    raw(FFI) { hal_invlpg(tmp_va as u64); }
+    return val;
+}
+
+export "C" fn k10_proc_thread_entry(tid: i64) using (Mem, FFI) {
+    let pm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_proc_mgr[0])) };
+    let pid: i64 = raw(FFI) { fermix_proc_find_by_tid(pm_addr, tid) };
+    if pid <= 0 {
+        raw(FFI) { fermix_os_panic("K10 proc thread missing PID"); }
+    }
+    let entry_va: u64 = raw(Mem) { g_k10_proc_entry_va[tid as usize] };
+    let user_rsp: u64 = raw(Mem) { g_k10_proc_user_rsp[tid as usize] };
+    let code: i64 = raw(FFI) { hal_enter_ring3(entry_va, user_rsp) };
+    let _raw_v54: i64 = raw(FFI) { fermix_proc_exit(pm_addr, pid, code) };
+    if _raw_v54 != 0 {
+        raw(FFI) { fermix_os_panic("K10 fermix_proc_exit failed"); }
+    }
+}
+
+fn init_and_verify_k10_proc() using (Mem, Asm, FFI) {
+    let unit_rc: i64 = raw(FFI) { fermix_proc_self_test() };
+    if unit_rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] K10 PROC unit self-test failed rc=");
+            hal_serial_write_i64(unit_rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("K10 PROC unit self-test failed");
+        }
+    }
+
+    let user_code_va: u64 = 0x40000000;
+    let user_data_va: u64 = 0x40001000;
+    let user_stack_va: u64 = 0x40002000;
+    let user_rsp_top: u64 = user_stack_va + 4080;
+
+    let k_proc_a_code: [u8; 142] = [
+        0x41, 0xBC, 0x00, 0x10, 0x00, 0x40, 0x41, 0xBD, 0x01, 0x00, 0xFE, 0xCA,
+        0x4D, 0x89, 0x2C, 0x24, 0xB8, 0x02, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x4D,
+        0x8B, 0x34, 0x24, 0x4D, 0x39, 0xEE, 0x75, 0x52, 0xB8, 0x03, 0x00, 0x00,
+        0x00, 0xBF, 0x01, 0x00, 0x00, 0x00, 0xBE, 0x01, 0x00, 0x00, 0x00, 0x4C,
+        0x89, 0xF2, 0x0F, 0x05, 0x48, 0x83, 0xF8, 0xFC, 0x75, 0x46, 0xB8, 0x04,
+        0x00, 0x00, 0x00, 0x31, 0xFF, 0xBE, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x05,
+        0x48, 0x83, 0xF8, 0xFA, 0x75, 0x32, 0xB8, 0x03, 0x00, 0x00, 0x00, 0x31,
+        0xFF, 0xBE, 0x01, 0x00, 0x00, 0x00, 0x4C, 0x89, 0xF2, 0x0F, 0x05, 0x48,
+        0x85, 0xC0, 0x75, 0x1C, 0xBF, 0x29, 0x00, 0x00, 0x00, 0xB8, 0x3C, 0x00,
+        0x00, 0x00, 0x0F, 0x05, 0x0F, 0x0B, 0xBF, 0x65, 0x00, 0x00, 0x00, 0xB8,
+        0x3C, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x0F, 0x0B, 0xBF, 0x66, 0x00, 0x00,
+        0x00, 0xB8, 0x3C, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x0F, 0x0B
+    ];
+
+    let k_proc_b_code: [u8; 168] = [
+        0x41, 0xBC, 0x00, 0x10, 0x00, 0x40, 0x49, 0x8B, 0x04, 0x24, 0x48, 0x85,
+        0xC0, 0x75, 0x6F, 0x41, 0xBD, 0x02, 0x00, 0xEF, 0xBE, 0x4D, 0x89, 0x2C,
+        0x24, 0xB8, 0x02, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x4D, 0x8B, 0x34, 0x24,
+        0x4D, 0x39, 0xEE, 0x75, 0x63, 0xB8, 0x04, 0x00, 0x00, 0x00, 0xBF, 0x01,
+        0x00, 0x00, 0x00, 0xBE, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x48, 0x83,
+        0xF8, 0xFC, 0x75, 0x5A, 0xB8, 0x03, 0x00, 0x00, 0x00, 0x31, 0xFF, 0xBE,
+        0x01, 0x00, 0x00, 0x00, 0x4C, 0x89, 0xEA, 0x0F, 0x05, 0x48, 0x83, 0xF8,
+        0xFA, 0x75, 0x43, 0xB8, 0x04, 0x00, 0x00, 0x00, 0x31, 0xFF, 0xBE, 0x01,
+        0x00, 0x00, 0x00, 0x0F, 0x05, 0x41, 0xBE, 0x01, 0x00, 0xFE, 0xCA, 0x4C,
+        0x39, 0xF0, 0x75, 0x2A, 0xBF, 0x2A, 0x00, 0x00, 0x00, 0xB8, 0x3C, 0x00,
+        0x00, 0x00, 0x0F, 0x05, 0x0F, 0x0B, 0xBF, 0x6F, 0x00, 0x00, 0x00, 0xB8,
+        0x3C, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x0F, 0x0B, 0xBF, 0x70, 0x00, 0x00,
+        0x00, 0xB8, 0x3C, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x0F, 0x0B, 0xBF, 0x71,
+        0x00, 0x00, 0x00, 0xB8, 0x3C, 0x00, 0x00, 0x00, 0x0F, 0x05, 0x0F, 0x0B
+    ];
+
+    let vmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_vmm[0])) };
+    let vmm_a_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_proc_vmm_a[0])) };
+    let vmm_b_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_proc_vmm_b[0])) };
+    let pmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_pmm[0])) };
+    let img_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ring3_elf_img)) };
+
+    let kernel_cr3: i64 = raw(FFI) { fermix_vmm_cr3(vmm_addr) };
+    let cr3_a: i64 = vmm_a_addr as i64;
+    let cr3_b: i64 = vmm_b_addr as i64;
+    let _raw_v55: i64 = raw(FFI) { fermix_vmm_clone_kernel(vmm_a_addr, vmm_addr, cr3_a) };
+    let _raw_v56: i64 = raw(FFI) { fermix_vmm_clone_kernel(vmm_b_addr, vmm_addr, cr3_b) };
+    if _raw_v55 != 0 ||
+        _raw_v56 != 0 {
+        raw(FFI) { fermix_os_panic("K10 VMM per-process PML4 clone failed"); }
+    }
+
+    var plan_a: Elf64LoadPlan = @zeroed;
+    var plan_b: Elf64LoadPlan = @zeroed;
+    let plan_a_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(plan_a)) };
+    let plan_b_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(plan_b)) };
+
+    let code_a_ptr: usize = raw(Mem) { @ptr_to_int(@ptr_of(k_proc_a_code[0])) };
+    build_elf64_image_bytes(img_addr, user_code_va, 5, code_a_ptr, 142);
+    let _raw_v57: i64 = raw(FFI) { fermix_elf64_parse(img_addr, plan_a_addr) };
+    if _raw_v57 != 0 || plan_a.vmm_perm != 5 {
+        raw(FFI) { fermix_os_panic("K10 ELF64 parse Proc A failed"); }
+    }
+    let code_pa_a: i64 = raw(FFI) { fermix_pmm_alloc(pmm_addr) };
+    let data_pa_a: i64 = raw(FFI) { fermix_pmm_alloc(pmm_addr) };
+    let stack_pa_a: i64 = raw(FFI) { fermix_pmm_alloc(pmm_addr) };
+    if code_pa_a <= 0 || data_pa_a <= 0 || stack_pa_a <= 0 {
+        raw(FFI) { fermix_os_panic("K10 PMM alloc Proc A failed"); }
+    }
+    k10_copy_to_phys_frame(code_pa_a, img_addr + (plan_a.seg_offset as usize), plan_a.seg_filesz as usize);
+    k10_copy_to_phys_frame(data_pa_a, 0, 0);
+    k10_copy_to_phys_frame(stack_pa_a, 0, 0);
+
+    let code_b_ptr: usize = raw(Mem) { @ptr_to_int(@ptr_of(k_proc_b_code[0])) };
+    build_elf64_image_bytes(img_addr, user_code_va, 5, code_b_ptr, 168);
+    let _raw_v58: i64 = raw(FFI) { fermix_elf64_parse(img_addr, plan_b_addr) };
+    if _raw_v58 != 0 || plan_b.vmm_perm != 5 {
+        raw(FFI) { fermix_os_panic("K10 ELF64 parse Proc B failed"); }
+    }
+    let code_pa_b: i64 = raw(FFI) { fermix_pmm_alloc(pmm_addr) };
+    let data_pa_b: i64 = raw(FFI) { fermix_pmm_alloc(pmm_addr) };
+    let stack_pa_b: i64 = raw(FFI) { fermix_pmm_alloc(pmm_addr) };
+    if code_pa_b <= 0 || data_pa_b <= 0 || stack_pa_b <= 0 {
+        raw(FFI) { fermix_os_panic("K10 PMM alloc Proc B failed"); }
+    }
+    k10_copy_to_phys_frame(code_pa_b, img_addr + (plan_b.seg_offset as usize), plan_b.seg_filesz as usize);
+    k10_copy_to_phys_frame(data_pa_b, 0, 0);
+    k10_copy_to_phys_frame(stack_pa_b, 0, 0);
+
+    let _raw_v59: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_a_addr, user_code_va as i64, code_pa_a, 5) };
+    let _raw_v60: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_a_addr, user_data_va as i64, data_pa_a, 7) };
+    let _raw_v61: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_a_addr, user_stack_va as i64, stack_pa_a, 7) };
+    let _raw_v62: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_b_addr, user_code_va as i64, code_pa_b, 5) };
+    let _raw_v63: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_b_addr, user_data_va as i64, data_pa_b, 7) };
+    let _raw_v64: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_b_addr, user_stack_va as i64, stack_pa_b, 7) };
+    if _raw_v59 != 0 ||
+        _raw_v60 != 0 ||
+        _raw_v61 != 0 ||
+        _raw_v62 != 0 ||
+        _raw_v63 != 0 ||
+        _raw_v64 != 0 {
+        raw(FFI) { fermix_os_panic("K10 VMM map isolated user pages failed"); }
+    }
+    let _raw_v65: i64 = raw(FFI) { fermix_vmm_verify_isolated(vmm_a_addr, vmm_b_addr, vmm_addr, user_code_va as i64) };
+    let _raw_v66: i64 = raw(FFI) { fermix_vmm_verify_isolated(vmm_a_addr, vmm_b_addr, vmm_addr, user_data_va as i64) };
+    if _raw_v65 != 0 ||
+        _raw_v66 != 0 {
+        raw(FFI) { fermix_os_panic("K10 VMM isolation verification failed"); }
+    }
+
+    let pm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_proc_mgr[0])) };
+    let sched_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_sched[0])) };
+    let _raw_v67: i64 = raw(FFI) { fermix_proc_init(pm_addr, kernel_cr3) };
+    if _raw_v67 != 0 {
+        raw(FFI) { fermix_os_panic("K10 ProcessManager init failed"); }
+    }
+    let p_ipc0: i64 = raw(FFI) { fermix_proc_cap_mint(pm_addr, 0, 5, 0, 1 | 2 | 8) };
+    let p_ipc1: i64 = raw(FFI) { fermix_proc_cap_mint(pm_addr, 0, 5, 1, 1 | 2 | 8) };
+    if p_ipc0 != 0 || p_ipc1 != 1 {
+        raw(FFI) { fermix_os_panic("K10 parent cap mint failed"); }
+    }
+    let p_gen0: u32 = raw(FFI) { fermix_proc_cap_gen(pm_addr, 0, p_ipc0) };
+
+    let _raw_v68: i64 = raw(FFI) { fermix_sched_init(sched_addr, 1) };
+    let _raw_v69: i64 = raw(FFI) { fermix_sched_set_cr3(sched_addr, 0, kernel_cr3) };
+    if _raw_v68 != 0 ||
+        _raw_v69 != 0 {
+        raw(FFI) { fermix_os_panic("K10 scheduler init failed"); }
+    }
+    let tid_a: i64 = raw(FFI) { fermix_sched_spawn(sched_addr, 1) };
+    let tid_b: i64 = raw(FFI) { fermix_sched_spawn(sched_addr, 1) };
+    let _raw_v70: i64 = raw(FFI) { fermix_sched_set_cr3(sched_addr, tid_a, cr3_a) };
+    let _raw_v71: i64 = raw(FFI) { fermix_sched_set_cr3(sched_addr, tid_b, cr3_b) };
+    if tid_a != 1 || tid_b != 2 ||
+        _raw_v70 != 0 ||
+        _raw_v71 != 0 {
+        raw(FFI) { fermix_os_panic("K10 scheduler thread spawn/CR3 bind failed"); }
+    }
+
+    let pid_a: i64 = raw(FFI) { fermix_proc_spawn(pm_addr, 0, tid_a, cr3_a, plan_a.entry_va, user_rsp_top, 1) };
+    let pid_b: i64 = raw(FFI) { fermix_proc_spawn(pm_addr, 0, tid_b, cr3_b, plan_b.entry_va, user_rsp_top, 1) };
+    if pid_a != 1 || pid_b != 2 {
+        raw(FFI) { fermix_os_panic("K10 fermix_proc_spawn failed"); }
+    }
+    let _raw_v72: i64 = raw(FFI) { fermix_proc_cap_count(pm_addr, pid_a) };
+    let _raw_v73: i64 = raw(FFI) { fermix_proc_cap_count(pm_addr, pid_b) };
+    if _raw_v72 != 0 ||
+        _raw_v73 != 0 {
+        raw(FFI) { fermix_os_panic("K10 child inherited ambient capabilities"); }
+    }
+    let _raw_v74: i64 = raw(FFI) { fermix_proc_cap_grant(pm_addr, 0, p_ipc0, p_gen0, pid_a, 2) };
+    let _raw_v75: i64 = raw(FFI) { fermix_proc_cap_grant(pm_addr, 0, p_ipc0, p_gen0, pid_b, 1) };
+    if _raw_v74 != 0 ||
+        _raw_v75 != 0 {
+        raw(FFI) { fermix_os_panic("K10 attenuated cap grant failed"); }
+    }
+
+    raw(Mem) {
+        g_k10_proc_entry_va[tid_a as usize] = plan_a.entry_va;
+        g_k10_proc_user_rsp[tid_a as usize] = user_rsp_top;
+        g_k10_proc_entry_va[tid_b as usize] = plan_b.entry_va;
+        g_k10_proc_user_rsp[tid_b as usize] = user_rsp_top;
+    }
+    var proc_fn: u64 = 0;
+    raw(Asm) {
+        @asm("leaq k10_proc_thread_entry(%%rip), %0", out("=r", proc_fn));
+    }
+    kthread_prepare_stack(tid_a, proc_fn);
+    kthread_prepare_stack(tid_b, proc_fn);
+
+    let ksys_base: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_kthread_syscall_stacks[0])) };
+    let ksys_top0: u64 = (ksys_base + K5_STACK_SIZE) as u64;
+    raw(FFI) { hal_percpu_set_syscall_stack(ksys_top0); }
+    raw(Mem) { g_k10_ring3_sched_active = 1; }
+    while true {
+        raw(FFI) { hal_cli(); }
+        let _raw_v76: i64 = raw(FFI) { fermix_sched_pending_workers(sched_addr) };
+        if _raw_v76 == 0 {
+            break;
+        }
+        kthread_yield_locked();
+    }
+    raw(Mem) { g_k10_ring3_sched_active = 0; }
+    raw(FFI) { hal_write_cr3(kernel_cr3 as u64); }
+
+    let sched_reaped: i64 = raw(FFI) { fermix_sched_reap(sched_addr) };
+    if sched_reaped != 2 {
+        raw(FFI) { fermix_os_panic("K10 scheduler reap mismatch"); }
+    }
+
+    var status_a: i64 = -1;
+    var status_b: i64 = -1;
+    let st_a_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(status_a)) };
+    let st_b_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(status_b)) };
+    let _raw_v77: i64 = raw(FFI) { fermix_proc_wait(pm_addr, 0, pid_a, st_a_addr) };
+    let _raw_v78: i64 = raw(FFI) { fermix_proc_wait(pm_addr, 0, pid_b, st_b_addr) };
+    if _raw_v77 != 0 ||
+        _raw_v78 != 0 {
+        raw(FFI) { fermix_os_panic("K10 fermix_proc_wait failed"); }
+    }
+    if status_a != 41 || status_b != 42 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] K10 PROC unexpected exit codes a=");
+            hal_serial_write_i64(status_a);
+            hal_serial_puts(" b=");
+            hal_serial_write_i64(status_b);
+            hal_serial_puts("\n");
+            fermix_os_panic("K10 Ring-3 process verification failed");
+        }
+    }
+    let _raw_v79: i64 = raw(FFI) { fermix_proc_wait(pm_addr, 0, pid_a, st_a_addr) };
+    if _raw_v79 == 0 {
+        raw(FFI) { fermix_os_panic("K10 double wait unexpectedly succeeded"); }
+    }
+
+    let phys_val_a: u64 = k10_read_u64_phys_frame(data_pa_a);
+    let phys_val_b: u64 = k10_read_u64_phys_frame(data_pa_b);
+    if phys_val_a != 0xCAFE0001 || phys_val_b != 0xBEEF0002 {
+        raw(FFI) { fermix_os_panic("K10 physical memory isolation readback mismatch"); }
+    }
+
+    let _f1: i64 = raw(FFI) { fermix_pmm_free(pmm_addr, code_pa_a) };
+    let _f2: i64 = raw(FFI) { fermix_pmm_free(pmm_addr, data_pa_a) };
+    let _f3: i64 = raw(FFI) { fermix_pmm_free(pmm_addr, stack_pa_a) };
+    let _f4: i64 = raw(FFI) { fermix_pmm_free(pmm_addr, code_pa_b) };
+    let _f5: i64 = raw(FFI) { fermix_pmm_free(pmm_addr, data_pa_b) };
+    let _f6: i64 = raw(FFI) { fermix_pmm_free(pmm_addr, stack_pa_b) };
+
+    let cr3_sw: i64 = raw(FFI) { fermix_sched_cr3_switches(sched_addr) };
+    let reaped_n: i64 = raw(FFI) { fermix_proc_reaped(pm_addr) };
+    raw(FFI) {
+        hal_serial_puts("[fermix-os] K10 PROC ok | procs=2 cr3_isolated=1 no_ambient_cap=1 cr3_switches=");
+        hal_serial_write_i64(cr3_sw);
+        hal_serial_puts(" ipc_cap=");
+        hal_serial_write_hex64(phys_val_a);
+        hal_serial_puts(" wait_rc=");
+        hal_serial_write_i64(status_a);
+        hal_serial_puts("/");
+        hal_serial_write_i64(status_b);
+        hal_serial_puts(" reaped=");
+        hal_serial_write_i64(reaped_n);
+        hal_serial_puts(" PASS\n");
+    }
+}
+
+// ============================================================================
+// K11: Capability-Only VFS + Persistent VirtIO-Blk FS + Capability Shell
+// ============================================================================
+
+fn hal_virtio_read_sector(sector: u64, dst_addr: usize) using (Mem, FFI) {
+    let rdy: i32 = raw(Mem) { g_virtio_ready };
+    if rdy == 0 {
+        raw(FFI) { fermix_os_panic("K11 VirtIO-blk device not initialized"); }
+    }
+    let cva: usize = raw(Mem) { g_virtio_common_va };
+    let nva: usize = raw(Mem) { g_virtio_notify_va };
+    let nmul: u32 = raw(Mem) { g_virtio_notify_off_mul };
+    let vq_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_virtio_vq_page[0])) };
+    let dma_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_virtio_dma_page[0])) };
+    let rc: i64 = raw(FFI) { fermix_virtio_blk_read_sector(cva, nva, nmul, vq_addr, dma_addr, sector) };
+    if rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] K11 VirtIO read failed sector=");
+            hal_serial_write_i64(sector as i64);
+            hal_serial_puts(" rc=");
+            hal_serial_write_i64(rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("K11 VirtIO-blk sector read failed");
+        }
+    }
+    raw(FFI) { hal_memcpy(dst_addr, dma_addr + 256, 512); }
+}
+
+fn hal_virtio_write_sector(sector: u64, src_addr: usize) using (Mem, FFI) {
+    let rdy: i32 = raw(Mem) { g_virtio_ready };
+    if rdy == 0 {
+        raw(FFI) { fermix_os_panic("K11 VirtIO-blk device not initialized"); }
+    }
+    let cva: usize = raw(Mem) { g_virtio_common_va };
+    let nva: usize = raw(Mem) { g_virtio_notify_va };
+    let nmul: u32 = raw(Mem) { g_virtio_notify_off_mul };
+    let vq_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_virtio_vq_page[0])) };
+    let dma_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_virtio_dma_page[0])) };
+    raw(FFI) { hal_memcpy(dma_addr + 256, src_addr, 512); }
+    let rc: i64 = raw(FFI) { fermix_virtio_blk_write_sector(cva, nva, nmul, vq_addr, dma_addr, sector) };
+    if rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] K11 VirtIO write failed sector=");
+            hal_serial_write_i64(sector as i64);
+            hal_serial_puts(" rc=");
+            hal_serial_write_i64(rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("K11 VirtIO-blk sector write failed");
+        }
+    }
+}
+
+fn k11_vfs_mount_from_disk(vfs_addr: usize) using (Mem, FFI) {
+    let sec_a_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k11_sec_a)) };
+    raw(FFI) { fermix_vfs_init(vfs_addr); }
+    hal_virtio_read_sector(2, sec_a_addr);
+    let _raw_v80: i64 = raw(FFI) { fermix_vfs_load_superblock(vfs_addr, sec_a_addr) };
+    if _raw_v80 != 0 {
+        raw(FFI) { fermix_os_panic("K11 VFS superblock mount failed"); }
+    }
+    hal_virtio_read_sector(3, sec_a_addr);
+    let _raw_v81: i64 = raw(FFI) { fermix_vfs_load_dir_table(vfs_addr, sec_a_addr) };
+    if _raw_v81 != 0 {
+        raw(FFI) { fermix_os_panic("K11 VFS dir table mount failed"); }
+    }
+    hal_virtio_read_sector(4, sec_a_addr);
+    let _raw_v82: i64 = raw(FFI) { fermix_vfs_load_file_table_half(vfs_addr, 0, sec_a_addr) };
+    if _raw_v82 != 0 {
+        raw(FFI) { fermix_os_panic("K11 VFS file table half 0 mount failed"); }
+    }
+    hal_virtio_read_sector(5, sec_a_addr);
+    let _raw_v83: i64 = raw(FFI) { fermix_vfs_load_file_table_half(vfs_addr, 1, sec_a_addr) };
+    if _raw_v83 != 0 {
+        raw(FFI) { fermix_os_panic("K11 VFS file table half 1 mount failed"); }
+    }
+}
+
+fn k11_bind_shell_cap(name: str, cap_slot: i64, cap_gen: u32, kind: u32, obj_id: u64, rights: u32, one_shot: u32) using (Mem, FFI) {
+    var nb: ShellNameBuf = @zeroed;
+    let name_addr: usize = raw(Mem) { @ptr_to_int(name) };
+    let nlen: usize = cstr_len(name_addr);
+    if nlen > 16 {
+        raw(FFI) { fermix_os_panic("K11 shell cap name too long"); }
+    }
+    let nb_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(nb)) };
+    raw(FFI) { hal_memcpy(nb_addr, name_addr, nlen); }
+    nb.len = nlen as i64;
+    let sh_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_shell)) };
+    let _raw_v84: i64 = raw(FFI) { fermix_shell_bind_cap(sh_addr, nb_addr, cap_slot, cap_gen, kind, obj_id, rights, one_shot) };
+    if _raw_v84 < 0 {
+        raw(FFI) { fermix_os_panic("K11 shell bind cap failed"); }
+    }
+}
+
+fn k11_shell_exec(cmd_str: str, out_bytes_addr: usize, out_len_ptr: usize) -> i64 using (Mem, FFI) {
+    raw(FFI) {
+        hal_mmio_w64(out_len_ptr, 0);
+        hal_serial_puts("[fermix-shell] $ ");
+        hal_serial_puts(cmd_str);
+        hal_serial_puts("\n");
+    }
+
+    let line_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k11_sh_line)) };
+    let cmd_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k11_sh_cmd)) };
+    let sh_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_shell)) };
+    let scaps_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_shell_caps[0])) };
+    let vfs_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_vfs[0])) };
+    let sec_a_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k11_sec_a)) };
+    let sec_b_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k11_sec_b)) };
+    let sec_c_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k11_sec_c)) };
+    let txt_in_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k11_txt_in)) };
+    let txt_out_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k11_txt_out)) };
+    let sh_out_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k11_sh_out)) };
+
+    raw(FFI) { hal_memzero(line_addr, 136); }
+    let cmd_str_addr: usize = raw(Mem) { @ptr_to_int(cmd_str) };
+    let clen: usize = cstr_len(cmd_str_addr);
+    if clen > 128 {
+        return -99;
+    }
+    raw(FFI) { hal_memcpy(line_addr, cmd_str_addr, clen); }
+    raw(Mem) { g_k11_sh_line.len = clen as i64; }
+
+    raw(FFI) { hal_memzero(cmd_addr, 208); }
+    let prc: i64 = raw(FFI) { fermix_shell_parse_cmd(sh_addr, line_addr, cmd_addr) };
+    if prc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-shell] ERR parse=");
+            hal_serial_write_i64(prc);
+            hal_serial_puts("\n");
+        }
+        return prc;
+    }
+
+    let ckind: i64 = raw(Mem) { g_k11_sh_cmd.cmd_kind };
+
+    if ckind == 4 {
+        let _fc: i64 = raw(FFI) { fermix_shell_format_caps(sh_addr, sh_out_addr) };
+        let n: usize = raw(Mem) { (g_k11_sh_out.len) as usize };
+        raw(FFI) {
+            hal_memcpy(out_bytes_addr, sh_out_addr, n);
+            hal_mmio_w64(out_len_ptr, n as u64);
+            hal_serial_puts("[fermix-shell] ");
+            hal_serial_write_bytes(sh_out_addr, n);
+            hal_serial_puts("\n");
+        }
+        return 0;
+    }
+
+    if ckind == 1 {
+        let b: usize = raw(Mem) { (g_k11_sh_cmd.binding_idx) as usize };
+        let b_slot: i64 = raw(Mem) { g_shell.cap_slot[b] };
+        let b_gen: u32 = raw(Mem) { g_shell.cap_gen[b] };
+        let cap_rc: i64 = raw(FFI) { fermix_cap_check(scaps_addr, b_slot, b_gen, 1, 1) };
+        if cap_rc != 0 {
+            raw(FFI) {
+                hal_serial_puts("[fermix-shell] ERR cap=");
+                hal_serial_write_i64(cap_rc);
+                hal_serial_puts("\n");
+            }
+            return cap_rc;
+        }
+        let b_obj: u64 = raw(Mem) { g_shell.obj_id[b] };
+        let eff_r: u32 = raw(Mem) { g_k11_sh_cmd.effective_rights };
+        let lrc: i64 = raw(FFI) { fermix_vfs_list_dir(vfs_addr, b_obj, eff_r, txt_out_addr) };
+        if lrc < 0 {
+            return lrc;
+        }
+        let n: usize = raw(Mem) { (g_k11_txt_out.len) as usize };
+        raw(FFI) {
+            hal_memcpy(out_bytes_addr, txt_out_addr, n);
+            hal_mmio_w64(out_len_ptr, n as u64);
+            hal_serial_puts("[fermix-shell] ");
+        }
+        if n == 0 {
+            raw(FFI) { hal_serial_puts("(empty)"); }
+        } else {
+            raw(FFI) { hal_serial_write_bytes(txt_out_addr, n); }
+        }
+        raw(FFI) { hal_serial_puts("\n"); }
+        return 0;
+    }
+
+    if ckind == 2 {
+        let b: usize = raw(Mem) { (g_k11_sh_cmd.binding_idx) as usize };
+        let b_slot: i64 = raw(Mem) { g_shell.cap_slot[b] };
+        let b_gen: u32 = raw(Mem) { g_shell.cap_gen[b] };
+        let cap_rc: i64 = raw(FFI) { fermix_cap_check(scaps_addr, b_slot, b_gen, 1, 1) };
+        if cap_rc != 0 {
+            return cap_rc;
+        }
+        var cp: DirPathBuf = @zeroed;
+        let cp_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(cp)) };
+        let rel_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k11_sh_cmd.rel_path[0])) };
+        let rel_len: i64 = raw(Mem) { g_k11_sh_cmd.rel_path_len };
+        raw(FFI) { hal_memcpy(cp_addr, rel_addr, rel_len as usize); }
+        cp.len = rel_len;
+        let safe_rc: i64 = raw(FFI) { fermix_cap_dir_path_safe(cp_addr) };
+        if safe_rc != 0 {
+            raw(FFI) {
+                hal_serial_puts("[fermix-shell] ERR dircap_confinement=");
+                hal_serial_write_i64(safe_rc);
+                hal_serial_puts("\n");
+            }
+            return safe_rc;
+        }
+        var vp: VfsPathBuf = @zeroed;
+        let vp_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(vp)) };
+        raw(FFI) { hal_memcpy(vp_addr, rel_addr, rel_len as usize); }
+        vp.len = rel_len;
+        let b_obj: u64 = raw(Mem) { g_shell.obj_id[b] };
+        let eff_r: u32 = raw(Mem) { g_k11_sh_cmd.effective_rights };
+        let fslot: i64 = raw(FFI) { fermix_vfs_open_at(vfs_addr, b_obj, eff_r, 1, 0, vp_addr) };
+        if fslot < 0 {
+            return fslot;
+        }
+        let dsec: i64 = raw(FFI) { fermix_vfs_file_sector(vfs_addr, fslot) };
+        if dsec < 0 {
+            return dsec;
+        }
+        hal_virtio_read_sector(dsec as u64, sec_a_addr);
+        let rlen: i64 = raw(FFI) { fermix_vfs_read_file_extract(vfs_addr, fslot, sec_a_addr, txt_out_addr) };
+        if rlen < 0 {
+            return rlen;
+        }
+        let n: usize = rlen as usize;
+        raw(FFI) {
+            hal_memcpy(out_bytes_addr, txt_out_addr, n);
+            hal_mmio_w64(out_len_ptr, n as u64);
+            hal_serial_puts("[fermix-shell] ");
+            hal_serial_write_bytes(txt_out_addr, n);
+        }
+        if n == 0 {
+            raw(FFI) { hal_serial_puts("\n"); }
+        } else {
+            let last_ch: u8 = raw(FFI) { hal_mmio_r8(txt_out_addr + n - 1) };
+            if last_ch != 10 {
+                raw(FFI) { hal_serial_puts("\n"); }
+            }
+        }
+        return 0;
+    }
+
+    if ckind == 3 {
+        let b: usize = raw(Mem) { (g_k11_sh_cmd.binding_idx) as usize };
+        let b_slot: i64 = raw(Mem) { g_shell.cap_slot[b] };
+        let b_gen: u32 = raw(Mem) { g_shell.cap_gen[b] };
+        let cap_rc: i64 = raw(FFI) { fermix_cap_check(scaps_addr, b_slot, b_gen, 1, 2) };
+        if cap_rc != 0 {
+            raw(FFI) {
+                hal_serial_puts("[fermix-shell] ERR cap_write=");
+                hal_serial_write_i64(cap_rc);
+                hal_serial_puts("\n");
+            }
+            return cap_rc;
+        }
+        var cp: DirPathBuf = @zeroed;
+        let cp_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(cp)) };
+        let rel_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k11_sh_cmd.rel_path[0])) };
+        let rel_len: i64 = raw(Mem) { g_k11_sh_cmd.rel_path_len };
+        raw(FFI) { hal_memcpy(cp_addr, rel_addr, rel_len as usize); }
+        cp.len = rel_len;
+        let safe_rc: i64 = raw(FFI) { fermix_cap_dir_path_safe(cp_addr) };
+        if safe_rc != 0 {
+            return safe_rc;
+        }
+        var vp: VfsPathBuf = @zeroed;
+        let vp_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(vp)) };
+        raw(FFI) { hal_memcpy(vp_addr, rel_addr, rel_len as usize); }
+        vp.len = rel_len;
+        let pay_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k11_sh_cmd.payload[0])) };
+        let pay_len: i64 = raw(Mem) { g_k11_sh_cmd.payload_len };
+        raw(FFI) {
+            hal_memzero(txt_in_addr, 520);
+            hal_memcpy(txt_in_addr, pay_addr, pay_len as usize);
+        }
+        raw(Mem) { g_k11_txt_in.len = pay_len; }
+        let b_obj: u64 = raw(Mem) { g_shell.obj_id[b] };
+        let eff_r: u32 = raw(Mem) { g_k11_sh_cmd.effective_rights };
+        let fslot: i64 = raw(FFI) {
+            fermix_vfs_write_file_stage(vfs_addr, b_obj, eff_r, vp_addr, txt_in_addr, sec_a_addr, sec_b_addr, sec_c_addr)
+        };
+        if fslot < 0 {
+            raw(FFI) {
+                hal_serial_puts("[fermix-shell] ERR vfs_write=");
+                hal_serial_write_i64(fslot);
+                hal_serial_puts("\n");
+            }
+            return fslot;
+        }
+        let dsec: i64 = raw(FFI) { fermix_vfs_file_sector(vfs_addr, fslot) };
+        let ft_sec: u64 = (4 + (fslot / 8)) as u64;
+        hal_virtio_write_sector(dsec as u64, sec_a_addr);
+        hal_virtio_write_sector(ft_sec, sec_b_addr);
+        hal_virtio_write_sector(2, sec_c_addr);
+        raw(FFI) {
+            hal_serial_puts("[fermix-shell] wrote sector=");
+            hal_serial_write_i64(dsec);
+            hal_serial_puts(" bytes=");
+            hal_serial_write_i64(pay_len);
+            hal_serial_puts("\n");
+        }
+        return 0;
+    }
+
+    if ckind == 5 {
+        let drv_b: usize = raw(Mem) { (g_k11_sh_cmd.binding_idx) as usize };
+        let cap_b: usize = raw(Mem) { (g_k11_sh_cmd.arg2_binding_idx) as usize };
+        let drv_slot: i64 = raw(Mem) { g_shell.cap_slot[drv_b] };
+        let drv_gen: u32 = raw(Mem) { g_shell.cap_gen[drv_b] };
+        let drv_rc: i64 = raw(FFI) { fermix_cap_check(scaps_addr, drv_slot, drv_gen, 3, 2) };
+        if drv_rc != 0 {
+            return drv_rc;
+        }
+        let cap_slot: i64 = raw(Mem) { g_shell.cap_slot[cap_b] };
+        let cap_gen: u32 = raw(Mem) { g_shell.cap_gen[cap_b] };
+        let burn_rc: i64 = raw(FFI) { fermix_cap_ephemeral_use_and_burn(scaps_addr, cap_slot, cap_gen, 32) };
+        if burn_rc != 0 {
+            raw(FFI) {
+                hal_serial_puts("[fermix-shell] ERR oneshot_upgrade=");
+                hal_serial_write_i64(burn_rc);
+                hal_serial_puts("\n");
+            }
+            return burn_rc;
+        }
+        let _mr: i64 = raw(FFI) { fermix_shell_mark_revoked(sh_addr, cap_b as i64) };
+        var vwt1: Fmx1Vwt = Fmx1Vwt {
+            magic: 827870534,
+            abi_version: 1,
+            struct_size: 40,
+            struct_align: 8,
+            field_count: 5,
+            base_field_count: 5,
+        };
+        var vwt2: Fmx1Vwt = Fmx1Vwt {
+            magic: 827870534,
+            abi_version: 2,
+            struct_size: 56,
+            struct_align: 8,
+            field_count: 7,
+            base_field_count: 5,
+        };
+        let v1_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k11_drv_v1[0])) };
+        let v2_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k11_drv_v2)) };
+        let w1_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(vwt1)) };
+        let w2_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(vwt2)) };
+        let up_rc: i64 = raw(FFI) { fermix_drv_hot_upgrade_v1_to_v2(v1_addr, v2_addr, w1_addr, w2_addr, 1) };
+        if up_rc != 0 {
+            return up_rc;
+        }
+        raw(FFI) { hal_serial_puts("[fermix-shell] upgraded @drv0 v1->v2 (FMX1 VWT) | @drv_cap burned\n"); }
+        return 0;
+    }
+
+    return -98;
+}
+
+fn init_and_verify_k11_vfs_and_shell() using (Mem, FFI) {
+    let vfs_rc: i64 = raw(FFI) { fermix_vfs_self_test() };
+    if vfs_rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] K11 VFS self-test failed rc=");
+            hal_serial_write_i64(vfs_rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("K11 VFS self-test failed");
+        }
+    }
+    let sh_rc: i64 = raw(FFI) { fermix_shell_self_test() };
+    if sh_rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] K11 SHELL self-test failed rc=");
+            hal_serial_write_i64(sh_rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("K11 SHELL self-test failed");
+        }
+    }
+
+    let vfs_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_vfs[0])) };
+    k11_vfs_mount_from_disk(vfs_addr);
+
+    let scaps_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_shell_caps[0])) };
+    let sh_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_shell)) };
+    raw(FFI) {
+        fermix_cap_table_init(scaps_addr, 11, 2);
+        fermix_shell_init(sh_addr);
+    }
+
+    let s_docs: i64 = raw(FFI) { fermix_cap_mint(scaps_addr, 1, 1, 1 | 2 | 8) };
+    let g_docs: u32 = raw(FFI) { fermix_cap_slot_gen(scaps_addr, s_docs) };
+    let s_docs_ro: i64 = raw(FFI) { fermix_cap_attenuate(scaps_addr, s_docs, g_docs, 1) };
+    let g_docs_ro: u32 = raw(FFI) { fermix_cap_slot_gen(scaps_addr, s_docs_ro) };
+    let s_tmp: i64 = raw(FFI) { fermix_cap_mint(scaps_addr, 1, 2, 1 | 2) };
+    let g_tmp: u32 = raw(FFI) { fermix_cap_slot_gen(scaps_addr, s_tmp) };
+    let s_drv0: i64 = raw(FFI) { fermix_cap_mint(scaps_addr, 3, 0xD000, 1 | 2) };
+    let g_drv0: u32 = raw(FFI) { fermix_cap_slot_gen(scaps_addr, s_drv0) };
+    let s_drv_cap: i64 = raw(FFI) { fermix_cap_mint(scaps_addr, 4, 0xD000, 32) };
+    let g_drv_cap: u32 = raw(FFI) { fermix_cap_slot_gen(scaps_addr, s_drv_cap) };
+    if s_docs < 0 || s_docs_ro < 0 || s_tmp < 0 || s_drv0 < 0 || s_drv_cap < 0 {
+        raw(FFI) { fermix_os_panic("K11 shell capability mint/attenuate failed"); }
+    }
+
+    k11_bind_shell_cap("docs", s_docs, g_docs, 1, 1, 1 | 2 | 8, 0);
+    k11_bind_shell_cap("docs:ro", s_docs_ro, g_docs_ro, 1, 1, 1, 0);
+    k11_bind_shell_cap("tmp", s_tmp, g_tmp, 1, 2, 1 | 2, 0);
+    k11_bind_shell_cap("drv0", s_drv0, g_drv0, 3, 0xD000, 1 | 2, 0);
+    k11_bind_shell_cap("drv_cap", s_drv_cap, g_drv_cap, 4, 0xD000, 32, 1);
+
+    let v1_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k11_drv_v1[0])) };
+    let v2_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k11_drv_v2)) };
+    raw(FFI) {
+        hal_memzero(v1_addr, 40);
+        hal_memzero(v2_addr, 56);
+        fermix_drv_v1_init(v1_addr);
+    }
+    var p: u64 = 1;
+    while p <= 4 {
+        let _h: u64 = raw(FFI) { fermix_drv_v1_handle(v1_addr, 0x2000 + p) };
+        p = p + 1;
+    }
+
+    var out_buf: [u8; 512] = @zeroed;
+    var out_len: u64 = 0;
+    let ob_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(out_buf[0])) };
+    let ol_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(out_len)) };
+
+    if k11_shell_exec("caps", ob_addr, ol_addr) != 0 || out_len == 0 {
+        raw(FFI) { fermix_os_panic("K11 shell `caps` failed"); }
+    }
+    if k11_shell_exec("ls @docs", ob_addr, ol_addr) != 0 ||
+        bytes_eq_str(ob_addr, out_len as usize, "hello.txt") == 0 {
+        raw(FFI) { fermix_os_panic("K11 shell `ls @docs` mismatch"); }
+    }
+    if k11_shell_exec("ls @tmp", ob_addr, ol_addr) != 0 || out_len != 0 {
+        raw(FFI) { fermix_os_panic("K11 shell `ls @tmp` expected empty"); }
+    }
+    if k11_shell_exec("cat @docs/hello.txt", ob_addr, ol_addr) != 0 ||
+        bytes_eq_str(ob_addr, out_len as usize, "Hello from Fermix OS persistent capability VFS!\n") == 0 {
+        raw(FFI) { fermix_os_panic("K11 shell `cat @docs/hello.txt` mismatch"); }
+    }
+    if k11_shell_exec("cat @docs:ro/hello.txt", ob_addr, ol_addr) != 0 ||
+        bytes_eq_str(ob_addr, out_len as usize, "Hello from Fermix OS persistent capability VFS!\n") == 0 {
+        raw(FFI) { fermix_os_panic("K11 shell `cat @docs:ro/hello.txt` failed"); }
+    }
+    if k11_shell_exec("write @docs:ro/nope.txt x", ob_addr, ol_addr) != -3 {
+        raw(FFI) { fermix_os_panic("K11 shell failed to reject write on @docs:ro"); }
+    }
+    if k11_shell_exec("cat @docs/../secret.txt", ob_addr, ol_addr) != -7 {
+        raw(FFI) { fermix_os_panic("K11 shell failed to reject DirCap `..` traversal"); }
+    }
+    if k11_shell_exec("cat /etc/passwd", ob_addr, ol_addr) != -5 {
+        raw(FFI) { fermix_os_panic("K11 shell failed to reject global `/` path"); }
+    }
+    if k11_shell_exec("sudo ls @docs", ob_addr, ol_addr) != -4 {
+        raw(FFI) { fermix_os_panic("K11 shell failed to reject `sudo`"); }
+    }
+    if k11_shell_exec("write @tmp/out.txt fermix-k11-persisted-ok", ob_addr, ol_addr) != 0 {
+        raw(FFI) { fermix_os_panic("K11 shell `write @tmp/out.txt` failed"); }
+    }
+
+    k11_vfs_mount_from_disk(vfs_addr);
+    if k11_shell_exec("ls @tmp", ob_addr, ol_addr) != 0 ||
+        bytes_eq_str(ob_addr, out_len as usize, "out.txt") == 0 {
+        raw(FFI) { fermix_os_panic("K11 post-remount `ls @tmp` mismatch"); }
+    }
+    if k11_shell_exec("cat @tmp/out.txt", ob_addr, ol_addr) != 0 ||
+        bytes_eq_str(ob_addr, out_len as usize, "fermix-k11-persisted-ok") == 0 {
+        raw(FFI) { fermix_os_panic("K11 post-remount `cat @tmp/out.txt` mismatch"); }
+    }
+
+    let up1: i64 = k11_shell_exec("upgrade @drv0 @drv_cap", ob_addr, ol_addr);
+    let drv_ver: u32 = raw(Mem) { g_k11_drv_v2.version };
+    let drv_rx: u64 = raw(Mem) { g_k11_drv_v2.rx_packets };
+    if up1 != 0 || drv_ver != 2 || drv_rx != 4 {
+        raw(FFI) { fermix_os_panic("K11 shell first `upgrade @drv0 @drv_cap` failed"); }
+    }
+    if k11_shell_exec("upgrade @drv0 @drv_cap", ob_addr, ol_addr) != -2 {
+        raw(FFI) { fermix_os_panic("K11 shell second `upgrade @drv0 @drv_cap` was not revoked"); }
+    }
+
+    raw(FFI) {
+        hal_serial_puts("[fermix-os] K11 VFS+SHELL ok | blk_rw=1 persist=1 remount_ok=1 cap_confinement=1 ro_attenuate=1 oneshot_upgrade=1 PASS\n");
+    }
+}
+
+// ============================================================================
+// K12: ACPI RSDP/RSDT/MADT, Local APIC / IOAPIC, INIT-SIPI-SIPI & True SMP
+// ============================================================================
+
+fn acpi_checksum_ok(addr: usize, len: usize) -> i32 using (FFI) {
+    var sum: u8 = 0;
+    var i: usize = 0;
+    while i < len {
+        let b: u8 = raw(FFI) { hal_mmio_r8(addr + i) };
+        sum = (sum + b) & 0xFF;
+        i = i + 1;
+    }
+    if sum == 0 {
+        return 1;
+    }
+    return 0;
+}
+
+fn acpi_sig_eq(addr: usize, expected: str, n: usize) -> i32 using (Mem, FFI) {
+    let exp_addr: usize = raw(Mem) { @ptr_to_int(expected) };
+    var i: usize = 0;
+    while i < n {
+        let a: u8 = raw(FFI) { hal_mmio_r8(addr + i) };
+        let b: u8 = raw(FFI) { hal_mmio_r8(exp_addr + i) };
+        if a != b {
+            return 0;
+        }
+        i = i + 1;
+    }
+    return 1;
+}
+
+fn acpi_scan_rsdp_range(start: u32, end: u32) -> usize using (Mem, FFI) {
+    var addr: u32 = start;
+    while addr + 20 <= end {
+        let a: usize = addr as usize;
+        if acpi_sig_eq(a, "RSD PTR ", 8) != 0 && acpi_checksum_ok(a, 20) != 0 {
+            let rev: u8 = raw(FFI) { hal_mmio_r8(a + 15) };
+            if rev >= 2 {
+                let len: u32 = read_le32(a + 20);
+                if len >= 36 && acpi_checksum_ok(a, len as usize) != 0 {
+                    return a;
+                }
+            } else {
+                return a;
+            }
+        }
+        addr = addr + 16;
+    }
+    return 0;
+}
+
+fn acpi_find_rsdp() -> usize using (Mem, FFI) {
+    let ebda_seg: u16 = raw(FFI) { hal_mmio_r16(0x040E) };
+    let ebda_phys: u32 = (ebda_seg as u32) << 4;
+    if ebda_phys >= 0x80000 && ebda_phys < 0xA0000 {
+        let r: usize = acpi_scan_rsdp_range(ebda_phys, ebda_phys + 1024);
+        if r != 0 {
+            return r;
+        }
+    }
+    return acpi_scan_rsdp_range(0x000E0000, 0x00100000);
+}
+
+fn acpi_parse_madt() -> i32 using (Mem, FFI) {
+    let out_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_madt)) };
+    raw(FFI) { hal_memzero(out_addr, 32); }
+
+    let rsdp: usize = acpi_find_rsdp();
+    if rsdp == 0 {
+        return 0;
+    }
+    let rsdt_addr32: u32 = read_le32(rsdp + 16);
+    if rsdt_addr32 == 0 || rsdt_addr32 >= 0x3FF00000 {
+        return 0;
+    }
+    let rsdt: usize = rsdt_addr32 as usize;
+    let rsdt_len: u32 = read_le32(rsdt + 4);
+    if acpi_sig_eq(rsdt, "RSDT", 4) == 0 || rsdt_len < 36 || acpi_checksum_ok(rsdt, rsdt_len as usize) == 0 {
+        return 0;
+    }
+
+    let entry_count: u32 = (rsdt_len - 36) / 4;
+    var madt: usize = 0;
+    var i: u32 = 0;
+    while i < entry_count {
+        let tbl_phys: u32 = read_le32(rsdt + 36 + (i as usize) * 4);
+        if tbl_phys != 0 && tbl_phys < 0x3FF00000 {
+            let hdr: usize = tbl_phys as usize;
+            let hlen: u32 = read_le32(hdr + 4);
+            if acpi_sig_eq(hdr, "APIC", 4) != 0 && hlen >= 44 && acpi_checksum_ok(hdr, hlen as usize) != 0 {
+                madt = hdr;
+                break;
+            }
+        }
+        i = i + 1;
+    }
+    if madt == 0 {
+        return 0;
+    }
+
+    let madt_len: u32 = read_le32(madt + 4);
+    let lapic_addr32: u32 = read_le32(madt + 36);
+    raw(Mem) { g_madt.lapic_phys = lapic_addr32 as u64; }
+
+    var off: u32 = 44;
+    while off + 2 <= madt_len {
+        let rec_type: u8 = raw(FFI) { hal_mmio_r8(madt + (off as usize)) };
+        let rec_len: u8 = raw(FFI) { hal_mmio_r8(madt + (off as usize) + 1) };
+        if rec_len < 2 || off + (rec_len as u32) > madt_len {
+            break;
+        }
+        if rec_type == 0 && rec_len >= 8 {
+            let apic_id: u8 = raw(FFI) { hal_mmio_r8(madt + (off as usize) + 3) };
+            let cpu_flags: u32 = read_le32(madt + (off as usize) + 4);
+            let cur_cnt: u32 = raw(Mem) { g_madt.cpu_count };
+            if (cpu_flags & 3) != 0 && cur_cnt < 8 {
+                let idx: usize = cur_cnt as usize;
+                raw(Mem) {
+                    g_madt.cpu_lapic_ids[idx] = apic_id;
+                    g_madt.cpu_count = cur_cnt + 1;
+                }
+            }
+        } else if rec_type == 1 && rec_len >= 12 {
+            let cur_io: u64 = raw(Mem) { g_madt.ioapic_phys };
+            if cur_io == 0 {
+                let io_id: u8 = raw(FFI) { hal_mmio_r8(madt + (off as usize) + 2) };
+                let io_addr32: u32 = read_le32(madt + (off as usize) + 4);
+                raw(Mem) {
+                    g_madt.ioapic_id = io_id;
+                    g_madt.ioapic_phys = io_addr32 as u64;
+                }
+            }
+        } else if rec_type == 5 && rec_len >= 12 {
+            let ov: u64 = read_le64(madt + (off as usize) + 4);
+            raw(Mem) { g_madt.lapic_phys = ov; }
+        }
+        off = off + (rec_len as u32);
+    }
+
+    let lp: u64 = raw(Mem) { g_madt.lapic_phys };
+    let ip: u64 = raw(Mem) { g_madt.ioapic_phys };
+    let cc: u32 = raw(Mem) { g_madt.cpu_count };
+    if lp != 0 && ip != 0 && cc >= 2 {
+        return 1;
+    }
+    return 0;
+}
+
+fn lapic_read(reg: u32) -> u32 using (FFI) {
+    let addr: usize = (K12_LAPIC_VA as usize) + (reg as usize);
+    let _raw_v5: u32 = raw(FFI) { hal_mmio_r32(addr) };
+    return _raw_v5;
+}
+
+fn lapic_write(reg: u32, val: u32) using (FFI) {
+    let addr: usize = (K12_LAPIC_VA as usize) + (reg as usize);
+    raw(FFI) { hal_mmio_w32(addr, val); }
+    let _id: u32 = lapic_read(0x020);
+}
+
+fn ioapic_read(reg: u32) -> u32 using (FFI) {
+    let base: usize = K12_IOAPIC_VA as usize;
+    raw(FFI) { hal_mmio_w32(base, reg); }
+    let _raw_v6: u32 = raw(FFI) { hal_mmio_r32(base + 0x10) };
+    return _raw_v6;
+}
+
+fn ioapic_write(reg: u32, val: u32) using (FFI) {
+    let base: usize = K12_IOAPIC_VA as usize;
+    raw(FFI) {
+        hal_mmio_w32(base, reg);
+        hal_mmio_w32(base + 0x10, val);
+    }
+}
+
+fn lapic_enable_local() using (FFI) {
+    let apic_base: u64 = raw(FFI) { hal_rdmsr(0x1B) };
+    let bit11: u64 = 1 << 11;
+    raw(FFI) { hal_wrmsr(0x1B, apic_base | bit11); }
+    lapic_write(0x080, 0);
+    lapic_write(0x0F0, 0x100 | K12_APIC_SPURIOUS_VEC);
+}
+
+fn lapic_timer_start(init_count: u32) using (FFI) {
+    lapic_write(0x3E0, 0x3);
+    lapic_write(0x320, 0x20000 | K12_APIC_TIMER_VEC);
+    lapic_write(0x380, init_count);
+}
+
+fn lapic_timer_stop() using (FFI) {
+    lapic_write(0x320, 0x10000 | K12_APIC_TIMER_VEC);
+    lapic_write(0x380, 0);
+}
+
+export "C" fn x86_64_apic_timer_handler() using (Mem, FFI) {
+    let my_id: u32 = lapic_read(0x020) >> 24;
+    let bsp_id_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_bsp_lapic_id)) };
+    let bsp_id: u32 = raw(FFI) { hal_atomic_load32(bsp_id_addr) };
+    if my_id == bsp_id {
+        let bsp_t_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_bsp_apic_ticks)) };
+        raw(FFI) { hal_atomic_add64(bsp_t_addr, 1); }
+    } else {
+        let ap_t_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_apic_ticks)) };
+        raw(FFI) { hal_atomic_add64(ap_t_addr, 1); }
+    }
+    lapic_write(0x0B0, 0);
+}
+
+fn lapic_wait_icr_idle() using (FFI) {
+    var i: u32 = 0;
+    while i < 1000000 {
+        if (lapic_read(0x300) & (1 << 12)) == 0 {
+            return;
+        }
+        raw(FFI) { hal_pause(); }
+        i = i + 1;
+    }
+}
+
+fn lapic_send_init_ipi(target_apic_id: u8) using (FFI) {
+    lapic_wait_icr_idle();
+    lapic_write(0x310, (target_apic_id as u32) << 24);
+    lapic_write(0x300, 0x00004500);
+    lapic_wait_icr_idle();
+}
+
+fn lapic_send_sipi(target_apic_id: u8, vector_page: u8) using (FFI) {
+    lapic_wait_icr_idle();
+    lapic_write(0x310, (target_apic_id as u32) << 24);
+    lapic_write(0x300, 0x00004600 | (vector_page as u32));
+    lapic_wait_icr_idle();
+}
+
+export "C" fn ap_entry() using (Mem, FFI) {
+    let ap_st_base: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_stack[0])) };
+    let ap_ist_base: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_ist1_stack[0])) };
+    let ap_sys_base: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_syscall_stack[0])) };
+    raw(FFI) {
+        hal_ap_gdt_tss_and_idt_init((ap_st_base + 16384) as u64, (ap_ist_base + 8192) as u64, (ap_sys_base + 8192) as u64);
+    }
+    lapic_enable_local();
+
+    let my_lapic: u32 = lapic_read(0x020) >> 24;
+    let obs_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_observed_lapic_id)) };
+    raw(FFI) { hal_atomic_store32(obs_addr, my_lapic); }
+
+    lapic_timer_start(0x00080000);
+    raw(FFI) { hal_sti(); }
+
+    let on_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_online)) };
+    raw(FFI) { hal_atomic_store32(on_addr, 1); }
+
+    let wseq_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_xcore_work_seq)) };
+    let dseq_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_xcore_done_seq)) };
+    let lock_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_smp_lock)) };
+    let smp_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_smp[0])) };
+
+    var i: u32 = 0;
+    while i < K12_TASKS_PER_CPU {
+        while true {
+            let _raw_v9: u32 = raw(FFI) { hal_atomic_load32(wseq_addr) };
+            if !(_raw_v9 <= i) {
+                break;
+            }
+            raw(FFI) { hal_pause(); }
+        }
+        let tid: u64 = raw(Mem) { g_xcore_task_id[i as usize] };
+        let payload: u64 = raw(Mem) { g_xcore_task_payload[i as usize] };
+        let computed: u64 = payload ^ (((my_lapic as u64) + 1) << 16);
+
+        raw(FFI) { hal_spin_lock(lock_addr); }
+        let _c: i64 = raw(FFI) { fermix_smp_complete_task(smp_addr, 1, tid, computed) };
+        raw(FFI) {
+            hal_spin_unlock(lock_addr);
+            hal_atomic_store32(dseq_addr, i + 1);
+        }
+        i = i + 1;
+    }
+
+    let cstage_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_cap_stage)) };
+    let smpcaps_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_smp_caps[0])) };
+    let pre_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_cap_ap_pre_rc)) };
+    let post_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_cap_ap_post_rc)) };
+
+    while true {
+        let _raw_v10: u32 = raw(FFI) { hal_atomic_load32(cstage_addr) };
+        if !(_raw_v10 != 1) {
+            break;
+        }
+        raw(FFI) { hal_pause(); }
+    }
+    let cslot: i64 = raw(Mem) { g_cap_test_slot };
+    let cgen: u32 = raw(Mem) { g_cap_test_gen };
+    let pre_rc: i64 = raw(FFI) { fermix_cap_check(smpcaps_addr, cslot, cgen, 2, 3) };
+    raw(FFI) {
+        hal_atomic_store_i64(pre_addr, pre_rc);
+        hal_atomic_store32(cstage_addr, 2);
+    }
+
+    while true {
+        let _raw_v11: u32 = raw(FFI) { hal_atomic_load32(cstage_addr) };
+        if !(_raw_v11 != 3) {
+            break;
+        }
+        raw(FFI) { hal_pause(); }
+    }
+    let post_rc: i64 = raw(FFI) { fermix_cap_check(smpcaps_addr, cslot, cgen, 2, 3) };
+    raw(FFI) {
+        hal_atomic_store_i64(post_addr, post_rc);
+        hal_atomic_store32(cstage_addr, 4);
+    }
+
+    let ap_t_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_apic_ticks)) };
+    while true {
+        let _raw_v12: u64 = raw(FFI) { hal_atomic_load64(ap_t_addr) };
+        if !(_raw_v12 < 2) {
+            break;
+        }
+        raw(FFI) { hal_hlt(); }
+    }
+
+    lapic_timer_stop();
+    let done_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_done)) };
+    raw(FFI) {
+        hal_cli();
+        hal_atomic_store32(done_addr, 1);
+    }
+    while true {
+        raw(FFI) { hal_cli_hlt(); }
+    }
+}
+
+fn init_and_verify_k12_smp() using (Mem, Asm, FFI) {
+    let unit_rc: i64 = raw(FFI) { fermix_smp_self_test() };
+    if unit_rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] K12 SMP unit self-test failed rc=");
+            hal_serial_write_i64(unit_rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("K12 SMP unit self-test failed");
+        }
+    }
+
+    if acpi_parse_madt() == 0 {
+        raw(FFI) { fermix_os_panic("K12 ACPI RSDP/RSDT/MADT parse failed"); }
+    }
+    let madt: AcpiMadtInfo = raw(Mem) { g_madt };
+
+    raw(FFI) { hal_pic_mask_all(); }
+    let p1: u8 = raw(FFI) { hal_inb(0x21) };
+    let p2: u8 = raw(FFI) { hal_inb(0xA1) };
+    if p1 != 0xFF || p2 != 0xFF {
+        raw(FFI) { fermix_os_panic("K12 8259 PIC mask verification failed"); }
+    }
+
+    let vmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_vmm[0])) };
+    let _raw_v85: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, K12_LAPIC_VA as i64, madt.lapic_phys as i64, 9) };
+    let _raw_v86: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, K12_IOAPIC_VA as i64, madt.ioapic_phys as i64, 9) };
+    if _raw_v85 != 0 ||
+        _raw_v86 != 0 {
+        raw(FFI) { fermix_os_panic("K12 VMM LAPIC/IOAPIC UC+NX map failed"); }
+    }
+    raw(FFI) {
+        hal_invlpg(K12_LAPIC_VA);
+        hal_invlpg(K12_IOAPIC_VA);
+    }
+
+    let lapic_pte: u64 = raw(FFI) { fermix_vmm_get_pte(vmm_addr, K12_LAPIC_VA as i64) };
+    let ioapic_pte: u64 = raw(FFI) { fermix_vmm_get_pte(vmm_addr, K12_IOAPIC_VA as i64) };
+    let b1: u64 = 1;
+    let uc_nx_bits: u64 = (b1 << 0) | (b1 << 1) | (b1 << 3) | (b1 << 4) | (b1 << 63);
+    if (lapic_pte & uc_nx_bits) != uc_nx_bits || (ioapic_pte & uc_nx_bits) != uc_nx_bits {
+        raw(FFI) { fermix_os_panic("K12 VMM LAPIC/IOAPIC UC+NX PTE flags mismatch"); }
+    }
+
+    let ioapic_ver_reg: u32 = ioapic_read(0x01);
+    let ioapic_ver: i64 = (ioapic_ver_reg & 0xFF) as i64;
+    let ioapic_max_redir: i64 = (((ioapic_ver_reg >> 16) & 0xFF) + 1) as i64;
+    if ioapic_ver == 0 || ioapic_max_redir <= 0 || ioapic_max_redir > 240 {
+        raw(FFI) { fermix_os_panic("K12 IOAPIC version/max_redir invalid"); }
+    }
+    var r: i64 = 0;
+    while r < ioapic_max_redir {
+        let lo_reg: u32 = 0x10 + (r as u32) * 2;
+        ioapic_write(lo_reg, 0x00010000);
+        ioapic_write(lo_reg + 1, 0);
+        r = r + 1;
+    }
+
+    lapic_enable_local();
+    let bsp_id: u32 = lapic_read(0x020) >> 24;
+    let bsp_id_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_bsp_lapic_id)) };
+    raw(FFI) { hal_atomic_store32(bsp_id_addr, bsp_id); }
+
+    var ap_target_id: i32 = -1;
+    var ci: u32 = 0;
+    while ci < madt.cpu_count {
+        let cid: u32 = madt.cpu_lapic_ids[ci as usize] as u32;
+        if cid != bsp_id {
+            ap_target_id = cid as i32;
+            break;
+        }
+        ci = ci + 1;
+    }
+    if ap_target_id < 0 {
+        raw(FFI) { fermix_os_panic("K12 MADT did not report an AP CPU (is QEMU running with -smp 2?)"); }
+    }
+
+    let smp_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_smp[0])) };
+    let _raw_v87: i64 = raw(FFI) { fermix_smp_init(smp_addr, bsp_id as i64) };
+    let _raw_v88: i64 = raw(FFI) { fermix_smp_record_acpi(smp_addr, 1, 1, ioapic_ver, ioapic_max_redir, madt.cpu_count as i64) };
+    if _raw_v87 != 0 ||
+        _raw_v88 != 0 {
+        raw(FFI) { fermix_os_panic("K12 SmpState init/ACPI record failed"); }
+    }
+
+    let bsp_t_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_bsp_apic_ticks)) };
+    let ap_t_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_apic_ticks)) };
+    raw(FFI) {
+        hal_atomic_store64(bsp_t_addr, 0);
+        hal_atomic_store64(ap_t_addr, 0);
+    }
+    lapic_timer_start(0x00080000);
+    raw(FFI) { hal_sti(); }
+    while true {
+        let _raw_v13: u64 = raw(FFI) { hal_atomic_load64(bsp_t_addr) };
+        if !(_raw_v13 < 2) {
+            break;
+        }
+        raw(FFI) { hal_hlt(); }
+    }
+
+    let tramp_s: usize = raw(Mem) { @ptr_to_int(@ptr_of(ap_trampoline_start[0])) };
+    let tramp_e: usize = raw(Mem) { @ptr_to_int(@ptr_of(ap_trampoline_end[0])) };
+    let tramp_len: usize = tramp_e - tramp_s;
+    if tramp_len == 0 || tramp_len > 0x0E00 {
+        raw(FFI) { fermix_os_panic("K12 AP trampoline size out of bounds"); }
+    }
+    raw(FFI) {
+        hal_memzero(K12_TRAMP_PHYS as usize, 4096);
+        hal_memcpy(K12_TRAMP_PHYS as usize, tramp_s, tramp_len);
+    }
+
+    let cur_cr3: u64 = raw(FFI) { (fermix_vmm_cr3(vmm_addr)) as u64 };
+    let ap_st_base: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_stack[0])) };
+    var ap_fn_addr: u64 = 0;
+    raw(Asm) {
+        @asm("leaq ap_entry(%%rip), %0", out("=r", ap_fn_addr));
+    }
+    raw(FFI) {
+        hal_mmio_w64(K12_MAILBOX_CR3, cur_cr3);
+        hal_mmio_w64(K12_MAILBOX_STACK, (ap_st_base + 16384) as u64);
+        hal_mmio_w64(K12_MAILBOX_ENTRY, ap_fn_addr);
+    }
+
+    let _raw_v89: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, K12_TRAMP_PHYS as i64, K12_TRAMP_PHYS as i64, 1) };
+    if _raw_v89 != 0 {
+        raw(FFI) { fermix_os_panic("K12 VMM trampoline RX remap failed"); }
+    }
+    raw(FFI) { hal_invlpg(K12_TRAMP_PHYS); }
+
+    let on_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_online)) };
+    let done_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_done)) };
+    let wseq_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_xcore_work_seq)) };
+    let dseq_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_xcore_done_seq)) };
+    let cstage_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_cap_stage)) };
+    raw(FFI) {
+        hal_atomic_store32(on_addr, 0);
+        hal_atomic_store32(done_addr, 0);
+        hal_atomic_store32(wseq_addr, 0);
+        hal_atomic_store32(dseq_addr, 0);
+        hal_atomic_store32(cstage_addr, 0);
+        hal_mfence();
+    }
+
+    lapic_send_init_ipi(ap_target_id as u8);
+    let t0: u64 = raw(FFI) { hal_atomic_load64(bsp_t_addr) };
+    while true {
+        let _raw_v14: u64 = raw(FFI) { hal_atomic_load64(bsp_t_addr) };
+        if !(_raw_v14 < t0 + 2) {
+            break;
+        }
+        raw(FFI) { hal_hlt(); }
+    }
+
+    let sipi_vec: u8 = (K12_TRAMP_PHYS >> 12) as u8;
+    lapic_send_sipi(ap_target_id as u8, sipi_vec);
+    var wait: u32 = 0;
+    while wait < 2000000 {
+        let _raw_v90: u32 = raw(FFI) { hal_atomic_load32(on_addr) };
+        if _raw_v90 != 0 {
+            break;
+        }
+        raw(FFI) { hal_pause(); }
+        wait = wait + 1;
+    }
+    let _raw_v91: u32 = raw(FFI) { hal_atomic_load32(on_addr) };
+    if _raw_v91 == 0 {
+        lapic_send_sipi(ap_target_id as u8, sipi_vec);
+        wait = 0;
+        while wait < 10000000 {
+            let _raw_v92: u32 = raw(FFI) { hal_atomic_load32(on_addr) };
+            if _raw_v92 != 0 {
+                break;
+            }
+            raw(FFI) { hal_pause(); }
+            wait = wait + 1;
+        }
+    }
+    let _raw_v93: u32 = raw(FFI) { hal_atomic_load32(on_addr) };
+    if _raw_v93 == 0 {
+        raw(FFI) { fermix_os_panic("K12 AP failed to come online after INIT-SIPI-SIPI"); }
+    }
+
+    let obs_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_observed_lapic_id)) };
+    let ap_id: u32 = raw(FFI) { hal_atomic_load32(obs_addr) };
+    if ap_id != (ap_target_id as u32) {
+        raw(FFI) { fermix_os_panic("K12 AP observed LAPIC ID mismatch"); }
+    }
+    let lock_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_smp_lock)) };
+    raw(FFI) { hal_spin_lock(lock_addr); }
+    let online: i64 = raw(FFI) { fermix_smp_register_cpu(smp_addr, 1, ap_id as i64) };
+    raw(FFI) { hal_spin_unlock(lock_addr); }
+    if online != 2 {
+        raw(FFI) { fermix_os_panic("K12 SmpState register AP failed"); }
+    }
+
+    var ti: u32 = 0;
+    while ti < K12_TASKS_PER_CPU {
+        let ap_tid: u64 = 100 + (ti as u64);
+        let bsp_tid: u64 = 200 + (ti as u64);
+        let payload: u64 = 0x4B313200 + (ti as u64);
+        raw(Mem) {
+            g_xcore_task_id[ti as usize] = ap_tid;
+            g_xcore_task_payload[ti as usize] = payload;
+        }
+        raw(FFI) { hal_spin_lock(lock_addr); }
+        let _d1: i64 = raw(FFI) { fermix_smp_dispatch_task(smp_addr, 1, ap_tid) };
+        let _d2: i64 = raw(FFI) { fermix_smp_dispatch_task(smp_addr, 0, bsp_tid) };
+        raw(FFI) {
+            hal_spin_unlock(lock_addr);
+            hal_atomic_store32(wseq_addr, ti + 1);
+            hal_spin_lock(lock_addr);
+        }
+        let _c0: i64 = raw(FFI) { fermix_smp_complete_task(smp_addr, 0, bsp_tid, payload ^ 0x10000) };
+        raw(FFI) { hal_spin_unlock(lock_addr); }
+        while true {
+            let _raw_v15: u32 = raw(FFI) { hal_atomic_load32(dseq_addr) };
+            if !(_raw_v15 < ti + 1) {
+                break;
+            }
+            raw(FFI) { hal_pause(); }
+        }
+        ti = ti + 1;
+    }
+
+    let smpcaps_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_smp_caps[0])) };
+    raw(FFI) { fermix_cap_table_init(smpcaps_addr, 12, 1); }
+    let cslot: i64 = raw(FFI) { fermix_cap_mint(smpcaps_addr, 2, 0x534D5001, 3) };
+    if cslot < 0 {
+        raw(FFI) { fermix_os_panic("K12 CapTable mint failed"); }
+    }
+    let cgen: u32 = raw(FFI) { fermix_cap_slot_gen(smpcaps_addr, cslot) };
+    raw(Mem) {
+        g_cap_test_slot = cslot;
+        g_cap_test_gen = cgen;
+    }
+    let _raw_v94: i64 = raw(FFI) { fermix_smp_record_cap_grant(smp_addr, cslot, cgen) };
+    if _raw_v94 != 0 {
+        raw(FFI) { fermix_os_panic("K12 SmpState cap grant record failed"); }
+    }
+
+    raw(FFI) { hal_atomic_store32(cstage_addr, 1); }
+    while true {
+        let _raw_v16: u32 = raw(FFI) { hal_atomic_load32(cstage_addr) };
+        if !(_raw_v16 != 2) {
+            break;
+        }
+        raw(FFI) { hal_pause(); }
+    }
+    let revoke_rc: i64 = raw(FFI) { fermix_cap_revoke(smpcaps_addr, cslot) };
+    raw(FFI) { hal_atomic_store32(cstage_addr, 3); }
+    while true {
+        let _raw_v17: u32 = raw(FFI) { hal_atomic_load32(cstage_addr) };
+        if !(_raw_v17 != 4) {
+            break;
+        }
+        raw(FFI) { hal_pause(); }
+    }
+
+    let pre_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_cap_ap_pre_rc)) };
+    let post_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_cap_ap_post_rc)) };
+    let ap_pre_rc: i64 = raw(FFI) { hal_atomic_load_i64(pre_addr) };
+    let ap_post_rc: i64 = raw(FFI) { hal_atomic_load_i64(post_addr) };
+    let _raw_v95: i64 = raw(FFI) { fermix_smp_record_cap_revoke_check(smp_addr, ap_pre_rc, revoke_rc, ap_post_rc) };
+    if _raw_v95 != 0 {
+        raw(FFI) { fermix_os_panic("K12 cross-core CapTable generational revocation verification failed"); }
+    }
+
+    while true {
+        let _raw_v18: u32 = raw(FFI) { hal_atomic_load32(done_addr) };
+        if !(_raw_v18 == 0) {
+            break;
+        }
+        raw(FFI) { hal_pause(); }
+    }
+
+    lapic_timer_stop();
+    raw(FFI) { hal_cli(); }
+
+    let _rm: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, K12_TRAMP_PHYS as i64, K12_TRAMP_PHYS as i64, 3) };
+    raw(FFI) { hal_invlpg(K12_TRAMP_PHYS); }
+
+    let bsp_ticks: u64 = raw(FFI) { hal_atomic_load64(bsp_t_addr) };
+    let ap_ticks: u64 = raw(FFI) { hal_atomic_load64(ap_t_addr) };
+    let _raw_v96: i64 = raw(FFI) { fermix_smp_record_ticks(smp_addr, 0, bsp_ticks as i64) };
+    let _raw_v97: i64 = raw(FFI) { fermix_smp_record_ticks(smp_addr, 1, ap_ticks as i64) };
+    if _raw_v96 != 0 ||
+        _raw_v97 != 0 {
+        raw(FFI) { fermix_os_panic("K12 SmpState record APIC ticks failed"); }
+    }
+
+    let verify_rc: i64 = raw(FFI) { fermix_smp_verify(smp_addr, 2, (K12_TASKS_PER_CPU * 2) as i64) };
+    if verify_rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] K12 SMP verify failed rc=");
+            hal_serial_write_i64(verify_rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("K12 SMP final verification failed");
+        }
+    }
+
+    let online_n: i64 = raw(FFI) { fermix_smp_online_cpus(smp_addr) };
+    let tot_ticks: i64 = raw(FFI) { fermix_smp_total_apic_ticks(smp_addr) };
+    let tot_tasks: i64 = raw(FFI) { fermix_smp_total_sched_tasks(smp_addr) };
+    raw(FFI) {
+        hal_serial_puts("[fermix-os] K12 SMP ok | acpi_madt=1 pic_disabled=1 cpus=");
+        hal_serial_write_i64(online_n);
+        hal_serial_puts(" bsp_lapic=");
+        hal_serial_write_i64(bsp_id as i64);
+        hal_serial_puts(" ap_lapic=");
+        hal_serial_write_i64(ap_id as i64);
+        hal_serial_puts(" apic_ticks=");
+        hal_serial_write_i64(tot_ticks);
+        hal_serial_puts(" xcore_sched=");
+        hal_serial_write_i64(tot_tasks);
+        hal_serial_puts(" xcore_cap_revoke=1 PASS\n");
+    }
+}
+
+// ============================================================================
+// K13: Pure-Fermix VirtIO 1.0 Modern Network Driver + Ethernet/ARP/IPv4/UDP/DNS
+// ============================================================================
+
+fn init_and_verify_k13_virtio_net() using (Mem, FFI) {
+    let self_rc: i64 = raw(FFI) { fermix_virtio_net_self_test() };
+    if self_rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] K13 VIRTIO-NET self-test failed rc=");
+            hal_serial_write_i64(self_rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("K13 VIRTIO-NET self-test failed");
+        }
+    }
+
+    var found: i32 = 0;
+    var ndev: u8 = 0;
+    var dev: u8 = 0;
+    while dev < 32 {
+        let vendor: u16 = raw(FFI) { hal_pci_read16(0, dev, 0, 0x00) };
+        let device: u16 = raw(FFI) { hal_pci_read16(0, dev, 0, 0x02) };
+        if vendor == 0x1AF4 && device == 0x1041 {
+            found = 1;
+            ndev = dev;
+            break;
+        }
+        dev = dev + 1;
+    }
+    if found == 0 {
+        raw(FFI) { fermix_os_panic("K13 VIRTIO-NET modern virtio-net-pci (1af4:1041) not found on PCI bus 0"); }
+    }
+
+    let pci_cmd: u16 = raw(FFI) { hal_pci_read16(0, ndev, 0, 0x04) };
+    raw(FFI) { hal_pci_write16(0, ndev, 0, 0x04, pci_cmd | 0x0006); }
+
+    var common_bar: u8 = 0xFF;
+    var common_off: u32 = 0;
+    var notify_bar: u8 = 0xFF;
+    var notify_off: u32 = 0;
+    var notify_off_mul: u32 = 0;
+    var device_bar: u8 = 0xFF;
+    var device_off: u32 = 0;
+
+    var cap: u8 = raw(FFI) { hal_pci_read8(0, ndev, 0, 0x34) };
+    var step: u32 = 0;
+    while step < 64 && cap >= 0x40 {
+        let cap_vndr: u8 = raw(FFI) { hal_pci_read8(0, ndev, 0, cap) };
+        let cap_next: u8 = raw(FFI) { hal_pci_read8(0, ndev, 0, cap + 1) };
+        if cap_vndr == 0x09 {
+            let cfg_type: u8 = raw(FFI) { hal_pci_read8(0, ndev, 0, cap + 3) };
+            let bar: u8 = raw(FFI) { hal_pci_read8(0, ndev, 0, cap + 4) };
+            let off: u32 = raw(FFI) { hal_pci_read32(0, ndev, 0, cap + 8) };
+            if cfg_type == 1 && common_bar == 0xFF {
+                common_bar = bar;
+                common_off = off;
+            } else if cfg_type == 2 && notify_bar == 0xFF {
+                notify_bar = bar;
+                notify_off = off;
+                let _raw_v3: u32 = raw(FFI) { hal_pci_read32(0, ndev, 0, cap + 16) };
+                notify_off_mul = _raw_v3;
+            } else if cfg_type == 4 && device_bar == 0xFF {
+                device_bar = bar;
+                device_off = off;
+            }
+        }
+        cap = cap_next;
+        step = step + 1;
+    }
+
+    if common_bar == 0xFF || notify_bar == 0xFF || device_bar == 0xFF ||
+        common_bar != notify_bar || common_bar != device_bar {
+        raw(FFI) { fermix_os_panic("K13 VIRTIO-NET PCI capabilities incomplete or split across BARs"); }
+    }
+
+    let bar_pa: u64 = raw(FFI) { hal_pci_read_bar_phys(0, ndev, 0, common_bar) };
+    if bar_pa == 0 || (bar_pa & 0xFFF) != 0 {
+        raw(FFI) { fermix_os_panic("K13 VIRTIO-NET invalid MMIO BAR physical address"); }
+    }
+
+    var max_off: u32 = common_off;
+    if notify_off > max_off {
+        max_off = notify_off;
+    }
+    if device_off > max_off {
+        max_off = device_off;
+    }
+    let mmio_pages: u32 = (max_off / 4096) + 1;
+    if mmio_pages > 8 {
+        raw(FFI) { fermix_os_panic("K13 VIRTIO-NET MMIO span exceeds 8-page window"); }
+    }
+
+    let vmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_vmm[0])) };
+    let net_mmio_va: i64 = 0x00430000;
+    var p: u32 = 0;
+    while p < mmio_pages {
+        let va: i64 = net_mmio_va + (p as i64) * 4096;
+        let pa: i64 = (bar_pa + (p as u64) * 4096) as i64;
+        let _raw_v98: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, va, pa, 3) };
+        if _raw_v98 != 0 {
+            raw(FFI) { fermix_os_panic("K13 VIRTIO-NET VMM MMIO map failed"); }
+        }
+        raw(FFI) { hal_invlpg(va as u64); }
+        p = p + 1;
+    }
+
+    let rx_vq: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_virtio_net_rx_vq[0])) };
+    let tx_vq: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_virtio_net_tx_vq[0])) };
+    let rx_dma: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_virtio_net_rx_dma[0])) };
+    let tx_dma: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_virtio_net_tx_dma[0])) };
+    let net_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_virtio_net)) };
+    raw(FFI) {
+        hal_memzero(rx_vq, 4096);
+        hal_memzero(tx_vq, 4096);
+        hal_memzero(rx_dma, 4096);
+        hal_memzero(tx_dma, 4096);
+        hal_memzero(net_addr, 96);
+    }
+
+    let local_ip: u32 = 0x0A00020F;
+    let gw_ip: u32 = 0x0A000202;
+    let cva: usize = (net_mmio_va as usize) + (common_off as usize);
+    let nva: usize = (net_mmio_va as usize) + (notify_off as usize);
+    let dva: usize = (net_mmio_va as usize) + (device_off as usize);
+    let init_rc: i64 = raw(FFI) {
+        fermix_virtio_net_init(net_addr, cva, nva, notify_off_mul, dva, rx_vq, tx_vq, rx_dma, tx_dma, local_ip, gw_ip)
+    };
+    if init_rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] K13 VIRTIO-NET init failed rc=");
+            hal_serial_write_i64(init_rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("K13 VIRTIO-NET init failed");
+        }
+    }
+
+    let tx_f: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k13_tx_frame)) };
+    let rx_f: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k13_rx_frame)) };
+    raw(FFI) {
+        hal_memzero(tx_f, 516);
+        hal_memzero(rx_f, 516);
+    }
+    let _raw_v99: i64 = raw(FFI) { fermix_net_build_arp_request(net_addr, tx_f, gw_ip) };
+    if _raw_v99 != 60 {
+        raw(FFI) { fermix_os_panic("K13 ARP request build failed"); }
+    }
+    let _raw_v100: i64 = raw(FFI) { fermix_virtio_net_tx(net_addr, tx_f) };
+    if _raw_v100 != 0 {
+        raw(FFI) { fermix_os_panic("K13 ARP request TX failed"); }
+    }
+    var got_arp: i32 = 0;
+    var tries: u32 = 0;
+    while tries < 8 {
+        let rx_len: i64 = raw(FFI) { fermix_virtio_net_rx_poll(net_addr, rx_f) };
+        let _raw_v101: i64 = raw(FFI) { fermix_net_handle_arp_reply(net_addr, rx_f) };
+        if rx_len > 0 && _raw_v101 == 0 {
+            got_arp = 1;
+            break;
+        }
+        tries = tries + 1;
+    }
+    let arp_res: u8 = raw(Mem) { g_virtio_net.arp_resolved };
+    if got_arp == 0 || arp_res != 1 {
+        raw(FFI) { fermix_os_panic("K13 ARP reply RX/parse failed"); }
+    }
+
+    let dns_txid: u16 = 0x464D;
+    let src_port: u16 = 53000;
+    raw(FFI) { hal_memzero(tx_f, 516); }
+    let _raw_v102: i64 = raw(FFI) { fermix_net_build_udp_dns_query(net_addr, tx_f, dns_txid, src_port, 53) };
+    if _raw_v102 != 69 {
+        raw(FFI) { fermix_os_panic("K13 UDP/DNS query build failed"); }
+    }
+    let _raw_v103: i64 = raw(FFI) { fermix_virtio_net_tx(net_addr, tx_f) };
+    if _raw_v103 != 0 {
+        raw(FFI) { fermix_os_panic("K13 UDP/DNS query TX failed"); }
+    }
+
+    var pay_off: u32 = 0;
+    var pay_len: u32 = 0;
+    let poff_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(pay_off)) };
+    let plen_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(pay_len)) };
+    var got_udp: i32 = 0;
+    tries = 0;
+    while tries < 8 {
+        raw(FFI) { hal_memzero(rx_f, 516); }
+        let rx_len: i64 = raw(FFI) { fermix_virtio_net_rx_poll(net_addr, rx_f) };
+        let _raw_v104: i64 = raw(FFI) { fermix_net_extract_udp_payload(rx_f, src_port, poff_addr, plen_addr) };
+        if rx_len > 0 && _raw_v104 == 0 {
+            got_udp = 1;
+            break;
+        }
+        tries = tries + 1;
+    }
+    if got_udp == 0 || pay_len < 12 || (pay_off as usize) + (pay_len as usize) > 512 {
+        raw(FFI) { fermix_os_panic("K13 UDP/DNS reply RX/checksum verification failed"); }
+    }
+
+    var resolved_ip: u32 = 0;
+    let rip_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(resolved_ip)) };
+    let dns_rc: i64 = raw(FFI) { fermix_dns_resolve_a_record(rx_f + (pay_off as usize), pay_len as usize, dns_txid, rip_addr) };
+    if dns_rc != 0 || resolved_ip != 0x0A00022A {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] K13 DNS parse failed rc=");
+            hal_serial_write_i64(dns_rc);
+            hal_serial_puts(" ip=");
+            hal_serial_write_hex64(resolved_ip as u64);
+            hal_serial_puts("\n");
+            fermix_os_panic("K13 RFC 1035 DNS resolution verification failed");
+        }
+    }
+
+    raw(FFI) { hal_serial_puts("[fermix-os] K13 VIRTIO-NET ok | pci=1af4:1041 mac="); }
+    var m: usize = 0;
+    while m < 6 {
+        if m > 0 {
+            raw(FFI) { hal_serial_putc(58); } // ':'
+        }
+        let mb: u8 = raw(Mem) { g_virtio_net.mac[m] };
+        raw(FFI) { hal_serial_write_hex8(mb); }
+        m = m + 1;
+    }
+    let tx_p: u32 = raw(Mem) { g_virtio_net.tx_packets };
+    let rx_p: u32 = raw(Mem) { g_virtio_net.rx_packets };
+    raw(FFI) {
+        hal_serial_puts(" arp=1 udp_csum=1 dns_a=");
+        hal_serial_write_hex64(resolved_ip as u64);
+        hal_serial_puts(" tx=");
+        hal_serial_write_i64(tx_p as i64);
+        hal_serial_puts(" rx=");
+        hal_serial_write_i64(rx_p as i64);
+        hal_serial_puts(" PASS\n");
+    }
+}
+
+// ============================================================================
+// P2: Unified Multiboot (ptr, len) Slice -> fmxpkg.fmx + vfs.fmx `@assets`
+// ============================================================================
+
+fn init_and_verify_p2_fmxpkg_assets() using (Mem, FFI) {
+    let mnt_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_assets_mnt[0])) };
+    raw(FFI) { fermix_vfs_assets_init(mnt_addr); }
+
+    let pkg_phys: u64 = raw(Mem) { g_mb_assets_phys };
+    let pkg_sz: u64 = raw(Mem) { g_mb_assets_size };
+    if pkg_phys == 0 || pkg_sz < 32 {
+        raw(FFI) { fermix_os_panic("P2 FMXPKG Multiboot module missing"); }
+    }
+    let pkg_ptr: usize = pkg_phys as usize;
+    let pkg_len: usize = pkg_sz as usize;
+
+    let hdr: FmxPkgHeader = raw(FFI) { fmxpkg_validate_header(pkg_ptr, pkg_len) };
+    if hdr.err != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] P2 FMXPKG validate failed err=");
+            hal_serial_write_i64(hdr.err as i64);
+            hal_serial_puts("\n");
+            fermix_os_panic("P2 FMXPKG header/CRC32 validation failed");
+        }
+    }
+
+    let _raw_v105: i64 = raw(FFI) { fermix_vfs_assets_mount(mnt_addr, 3, pkg_phys, hdr.total_size, hdr.entry_count, hdr.crc32, pkg_ptr, pkg_len) };
+    if _raw_v105 != 0 {
+        raw(FFI) { fermix_os_panic("P2 VFS @assets mount failed"); }
+    }
+
+    let path_aa_str: str = "fonts/aa_noto_cjk15.bin";
+    let path_zh_str: str = "fonts/zh16.bin";
+    let path_bad_str: str = "../escape.bin";
+    let p_aa: usize = raw(Mem) { @ptr_to_int(path_aa_str) };
+    let p_zh: usize = raw(Mem) { @ptr_to_int(path_zh_str) };
+    let p_bad: usize = raw(Mem) { @ptr_to_int(path_bad_str) };
+    let l_aa: usize = cstr_len(p_aa);
+    let l_zh: usize = cstr_len(p_zh);
+    let l_bad: usize = cstr_len(p_bad);
+
+    let ro_deny: i64 = raw(FFI) { fermix_vfs_assets_authorize(mnt_addr, 3, 1 | 2, 2, p_aa, l_aa) };
+    let esc_deny: i64 = raw(FFI) { fermix_vfs_assets_authorize(mnt_addr, 3, 1, 1, p_bad, l_bad) };
+    let aa_auth: i64 = raw(FFI) { fermix_vfs_assets_authorize(mnt_addr, 3, 1, 1, p_aa, l_aa) };
+    let zh_auth: i64 = raw(FFI) { fermix_vfs_assets_authorize(mnt_addr, 3, 1, 1, p_zh, l_zh) };
+    if ro_deny >= 0 || esc_deny >= 0 || aa_auth != 0 || zh_auth != 0 {
+        raw(FFI) { fermix_os_panic("P2 VFS @assets capability/confinement check failed"); }
+    }
+
+    var list_out: VfsTextBuf = @zeroed;
+    let lo_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(list_out)) };
+    let listed: i64 = raw(FFI) { fermix_vfs_assets_list_dir(mnt_addr, 3, 1, pkg_ptr, pkg_len, lo_addr) };
+    if listed != (hdr.entry_count as i64) || list_out.len <= 0 {
+        raw(FFI) { fermix_os_panic("P2 VFS @assets list_dir failed"); }
+    }
+
+    let aa_b: FmxPkgSliceBounds = raw(FFI) { fmxpkg_read_slice_bounds(pkg_ptr, pkg_len, p_aa, l_aa) };
+    let zh_b: FmxPkgSliceBounds = raw(FFI) { fmxpkg_read_slice_bounds(pkg_ptr, pkg_len, p_zh, l_zh) };
+    if aa_b.err != 0 || aa_b.valid != 1 || aa_b.len < 24 ||
+        zh_b.err != 0 || zh_b.valid != 1 || zh_b.len < 16 {
+        raw(FFI) { fermix_os_panic("P2 FMXPKG font slice lookup failed"); }
+    }
+
+    let aa_ptr: usize = pkg_ptr + (aa_b.offset as usize);
+    let zh_ptr: usize = pkg_ptr + (zh_b.offset as usize);
+    let aa_glyphs: u32 = read_le32(aa_ptr + 8);
+    let zh_glyphs: u32 = read_le32(zh_ptr + 8);
+    let a0: u8 = raw(FFI) { hal_mmio_r8(aa_ptr + 0) };
+    let a1: u8 = raw(FFI) { hal_mmio_r8(aa_ptr + 1) };
+    let a2: u8 = raw(FFI) { hal_mmio_r8(aa_ptr + 2) };
+    let a3: u8 = raw(FFI) { hal_mmio_r8(aa_ptr + 3) };
+    let z0: u8 = raw(FFI) { hal_mmio_r8(zh_ptr + 0) };
+    let z1: u8 = raw(FFI) { hal_mmio_r8(zh_ptr + 1) };
+    let z2: u8 = raw(FFI) { hal_mmio_r8(zh_ptr + 2) };
+    let z3: u8 = raw(FFI) { hal_mmio_r8(zh_ptr + 3) };
+    if a0 != 0x46 || a1 != 0x4D || a2 != 0x58 || a3 != 0x41 ||
+        z0 != 0x46 || z1 != 0x4D || z2 != 0x58 || z3 != 0x5A ||
+        aa_glyphs < 200 || zh_glyphs < 200 {
+        raw(FFI) { fermix_os_panic("P2 FMXPKG font binary magic/count invalid"); }
+    }
+
+    raw(FFI) {
+        hal_serial_puts("[fermix-os] P2 FMXPKG @assets ok | source=multiboot entries=");
+        hal_serial_write_i64(hdr.entry_count as i64);
+        hal_serial_puts(" aa_glyphs=");
+        hal_serial_write_i64(aa_glyphs as i64);
+        hal_serial_puts(" zh16_glyphs=");
+        hal_serial_write_i64(zh_glyphs as i64);
+        hal_serial_puts(" ro_cap=1 PASS\n");
+    }
+}
+
+// ============================================================================
+// L1: End-to-End Static ELF64 Load from `@assets` -> Ring-3 Exec -> Reap
+// ============================================================================
+
+fn init_and_verify_l1_elf64_exec() using (Mem, FFI) {
+    let pkg_phys: u64 = raw(Mem) { g_mb_assets_phys };
+    let pkg_sz: u64 = raw(Mem) { g_mb_assets_size };
+    if pkg_phys == 0 || pkg_sz < 32 {
+        raw(FFI) { fermix_os_panic("L1 EXEC @assets Multiboot module missing"); }
+    }
+    let pkg_ptr: usize = pkg_phys as usize;
+    let pkg_len: usize = pkg_sz as usize;
+    let mnt_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_assets_mnt[0])) };
+
+    let bin_path_str: str = "bin/hello_l1.elf";
+    let bp_ptr: usize = raw(Mem) { @ptr_to_int(bin_path_str) };
+    let bp_len: usize = cstr_len(bp_ptr);
+
+    let _raw_v106: i64 = raw(FFI) { fermix_vfs_assets_authorize(mnt_addr, 3, 1, 1, bp_ptr, bp_len) };
+    if _raw_v106 != 0 {
+        raw(FFI) { fermix_os_panic("L1 EXEC @assets capability authorization failed"); }
+    }
+    let elf_b: FmxPkgSliceBounds = raw(FFI) { fmxpkg_read_slice_bounds(pkg_ptr, pkg_len, bp_ptr, bp_len) };
+    if elf_b.err != 0 || elf_b.valid != 1 || elf_b.len < 64 || elf_b.len > 1024 {
+        raw(FFI) { fermix_os_panic("L1 EXEC bin/hello_l1.elf lookup failed in @assets"); }
+    }
+
+    let img_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ring3_elf_img)) };
+    raw(FFI) {
+        hal_memzero(img_addr, 1032);
+        hal_memcpy(img_addr, pkg_ptr + (elf_b.offset as usize), elf_b.len as usize);
+    }
+    raw(Mem) { g_ring3_elf_img.len = elf_b.len as i64; }
+
+    var multi: Elf64MultiPlan = @zeroed;
+    let multi_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(multi)) };
+    let plan_rc: i64 = raw(FFI) { fermix_elf64_plan_static(img_addr, multi_addr) };
+    if plan_rc != 0 || multi.valid != 1 || multi.seg_count < 1 || multi.seg_count > 4 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] L1 EXEC elf64 plan failed rc=");
+            hal_serial_write_i64(plan_rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("L1 EXEC fermix_elf64_plan_static failed");
+        }
+    }
+
+    let vmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_vmm[0])) };
+    let vmm_a_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_proc_vmm_a[0])) };
+    let pmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_pmm[0])) };
+    let kernel_cr3: i64 = raw(FFI) { fermix_vmm_cr3(vmm_addr) };
+    let l1_cr3: i64 = vmm_a_addr as i64;
+    let _raw_v107: i64 = raw(FFI) { fermix_vmm_clone_kernel(vmm_a_addr, vmm_addr, l1_cr3) };
+    if _raw_v107 != 0 {
+        raw(FFI) { fermix_os_panic("L1 EXEC VMM clone_kernel failed"); }
+    }
+
+    var mapped_pas: [i64; 32] = @zeroed;
+    var mapped_count: usize = 0;
+    let one64: u64 = 1;
+    let nx_bit: u64 = one64 << 63;
+
+    var s: i64 = 0;
+    while s < multi.seg_count {
+        let su: usize = s as usize;
+        let seg_va: u64 = multi.seg_vaddr[su];
+        let seg_off: u64 = multi.seg_offset[su];
+        let seg_filesz: u64 = multi.seg_filesz[su];
+        let seg_memsz: u64 = multi.seg_memsz[su];
+        let seg_perm: i64 = multi.seg_vmm_perm[su];
+        if seg_va < 0x40000000 || seg_perm < 5 || seg_perm > 7 {
+            raw(FFI) { fermix_os_panic("L1 EXEC segment VA or W^X perm invalid"); }
+        }
+        let num_pages: u64 = (seg_memsz + 4095) / 4096;
+        var p: u64 = 0;
+        while p < num_pages {
+            if mapped_count >= 32 {
+                raw(FFI) { fermix_os_panic("L1 EXEC segment page count exceeded"); }
+            }
+            let pa: i64 = raw(FFI) { fermix_pmm_alloc(pmm_addr) };
+            if pa <= 0 {
+                raw(FFI) { fermix_os_panic("L1 EXEC PMM frame alloc failed"); }
+            }
+            mapped_pas[mapped_count] = pa;
+            mapped_count = mapped_count + 1;
+
+            let page_off: u64 = p * 4096;
+            if page_off < seg_filesz {
+                let rem: u64 = seg_filesz - page_off;
+                var copy_len: usize = 4096;
+                if rem < 4096 {
+                    copy_len = rem as usize;
+                }
+                k10_copy_to_phys_frame(pa, img_addr + (seg_off as usize) + (page_off as usize), copy_len);
+            } else {
+                k10_copy_to_phys_frame(pa, 0, 0);
+            }
+
+            let page_va: u64 = seg_va + page_off;
+            let _raw_v108: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_a_addr, page_va as i64, pa, seg_perm) };
+            if _raw_v108 != 0 {
+                raw(FFI) { fermix_os_panic("L1 EXEC VMM map segment page failed"); }
+            }
+            let pte: u64 = raw(FFI) { fermix_vmm_get_pte(vmm_a_addr, page_va as i64) };
+            if (pte & 1) == 0 || (pte & 4) == 0 || ((pte & 2) != 0 && (pte & nx_bit) == 0) {
+                raw(FFI) { fermix_os_panic("L1 EXEC VMM W^X PTE invariant failed"); }
+            }
+            p = p + 1;
+        }
+        s = s + 1;
+    }
+
+    let page_mask: u64 = 0xFFFFFFFFFFFFF000;
+    let user_stack_va: u64 = ((multi.max_vaddr + 4095) & page_mask) + 0x1000;
+    let user_rsp_top: u64 = user_stack_va + 4080;
+    let stack_pa: i64 = raw(FFI) { fermix_pmm_alloc(pmm_addr) };
+    if stack_pa <= 0 {
+        raw(FFI) { fermix_os_panic("L1 EXEC PMM stack frame alloc failed"); }
+    }
+    k10_copy_to_phys_frame(stack_pa, 0, 0);
+    let _raw_v109: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_a_addr, user_stack_va as i64, stack_pa, 7) };
+    if _raw_v109 != 0 {
+        raw(FFI) { fermix_os_panic("L1 EXEC VMM map user stack failed"); }
+    }
+
+    let pm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_proc_mgr[0])) };
+    let l1_pid: i64 = raw(FFI) { fermix_proc_spawn(pm_addr, 0, 1, l1_cr3, multi.entry_va, user_rsp_top, 1) };
+    let _raw_v110: i64 = raw(FFI) { fermix_proc_cap_count(pm_addr, l1_pid) };
+    if l1_pid <= 0 || _raw_v110 != 0 {
+        raw(FFI) { fermix_os_panic("L1 EXEC fermix_proc_spawn failed"); }
+    }
+    let _raw_v111: i64 = raw(FFI) { fermix_proc_switch(pm_addr, l1_pid) };
+    if _raw_v111 != l1_cr3 {
+        raw(FFI) { fermix_os_panic("L1 EXEC fermix_proc_switch failed"); }
+    }
+
+    let out_buf_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_l1_stdout_buf[0])) };
+    let sys_stack_base: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_syscall_stack[0])) };
+    let sys_stack_top: u64 = (sys_stack_base + 8192) as u64;
+    raw(FFI) {
+        hal_memzero(out_buf_addr, 256);
+        hal_percpu_set_syscall_stack(sys_stack_top);
+    }
+    raw(Mem) {
+        g_l1_stdout_len = 0;
+        g_l1_exec_active = 1;
+        g_syscall_count = 0;
+    }
+
+    raw(FFI) { hal_write_cr3(l1_cr3 as u64); }
+    let exit_code: i64 = raw(FFI) { hal_enter_ring3(multi.entry_va, user_rsp_top) };
+    raw(FFI) { hal_write_cr3(kernel_cr3 as u64); }
+    raw(Mem) { g_l1_exec_active = 0; }
+
+    let _raw_v112: i64 = raw(FFI) { fermix_proc_exit(pm_addr, l1_pid, exit_code) };
+    if _raw_v112 != 0 {
+        raw(FFI) { fermix_os_panic("L1 EXEC fermix_proc_exit failed"); }
+    }
+    let _raw_v113: i64 = raw(FFI) { fermix_proc_switch(pm_addr, 0) };
+    if _raw_v113 != kernel_cr3 {
+        raw(FFI) { fermix_os_panic("L1 EXEC switch back to kernel PID 0 failed"); }
+    }
+    var reaped_status: i64 = -1;
+    let rs_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(reaped_status)) };
+    let _raw_v114: i64 = raw(FFI) { fermix_proc_wait(pm_addr, 0, l1_pid, rs_addr) };
+    if _raw_v114 != 0 {
+        raw(FFI) { fermix_os_panic("L1 EXEC fermix_proc_wait failed"); }
+    }
+    var fi: usize = 0;
+    while fi < mapped_count {
+        let _fp: i64 = raw(FFI) { fermix_pmm_free(pmm_addr, mapped_pas[fi]) };
+        fi = fi + 1;
+    }
+    let _fs: i64 = raw(FFI) { fermix_pmm_free(pmm_addr, stack_pa) };
+
+    let out_len: usize = raw(Mem) { g_l1_stdout_len };
+    let sc: u64 = raw(Mem) { g_syscall_count };
+    let stdout_ok: i32 = bytes_eq_str(out_buf_addr, out_len, "hello from Fermix OS L1 Ring-3 ELF64\n");
+    if reaped_status != 0 || sc != 2 || stdout_ok == 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] L1 EXEC mismatch exit=");
+            hal_serial_write_i64(reaped_status);
+            hal_serial_puts(" syscalls=");
+            hal_serial_write_i64(sc as i64);
+            hal_serial_puts(" stdout_len=");
+            hal_serial_write_i64(out_len as i64);
+            hal_serial_puts("\n");
+            fermix_os_panic("L1 EXEC Ring-3 verification failed");
+        }
+    }
+
+    raw(FFI) {
+        hal_serial_puts("[fermix-os] L1 EXEC ok | bin=bin/hello_l1.elf wx=1 ring3=1 exit=");
+        hal_serial_write_i64(reaped_status);
+        hal_serial_puts(" PASS\n");
+    }
+}
+
+// ============================================================================
+// Bare-Metal x86_64 Kernel Entry Point (`kentry_x86_64`)
+// ============================================================================
+
+export "C" fn kentry_x86_64(mb_magic: u32, mb_info_addr: u32) using (Mem, Asm, FFI) {
+    raw(FFI) {
+        hal_serial_init();
+        hal_serial_puts("[fermix-os] x86_64 long mode active\n");
+        hal_gdt_tss_init();
+        hal_idt_init();
+    }
+    let _raw_v115: i32 = raw(FFI) { hal_run_k1_exception_tests() };
+    if _raw_v115 == 0 {
+        raw(FFI) { fermix_os_panic("K1 GDT/TSS/IDT controlled exception test failed"); }
+    }
+    raw(FFI) { hal_serial_puts("[fermix-os] K1 GDT/TSS/IDT ok | #DE=0 #UD=6 PASS\n"); }
+
+    init_k2_pmm_from_multiboot(mb_magic, mb_info_addr);
+    init_and_verify_k3_vmm();
+    init_and_verify_k4_heap();
+    init_and_verify_k5_sched();
+    init_and_verify_k6_spsc();
+    init_and_verify_k6_virtio();
+    init_and_verify_k8_ring3_and_caps();
+    init_and_verify_k9_hot_upgrade();
+    init_and_verify_k10_proc();
+    init_and_verify_k11_vfs_and_shell();
+    init_and_verify_k12_smp();
+    init_and_verify_k13_virtio_net();
+
+    let fmxpkg_rc: i64 = raw(FFI) { fermix_fmxpkg_self_test() };
+    if fmxpkg_rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] P1 FMXPKG self_test FAILED rc=");
+            hal_serial_write_i64(fmxpkg_rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("P1 FMXPKG zero-copy parser self-test failed");
+        }
+    }
+    raw(FFI) { hal_serial_puts("[fermix-os] P1 FMXPKG ok | self_test=1 PASS\n"); }
+
+    let panel_rc: i64 = raw(FFI) { fermix_panel_self_test() };
+    if panel_rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] D2 PANEL self_test FAILED rc=");
+            hal_serial_write_i64(panel_rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("D2 PANEL self-test failed");
+        }
+    }
+    raw(FFI) { hal_serial_puts("[fermix-os] D2 PANEL ok | tabs=8 launchers=4 hit_test=1 telemetry=4P4LPE PASS\n"); }
+
+    let term_rc: i64 = raw(FFI) { fermix_terminal_self_test() };
+    if term_rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] D2 TERMINAL self_test FAILED rc=");
+            hal_serial_write_i64(term_rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("D2 TERMINAL self-test failed");
+        }
+    }
+    raw(FFI) { hal_serial_puts("[fermix-os] D2 TERMINAL ok | viewports=2 utf8_bs=1 scrollback=64 cap_cmds=5 no_root=1 PASS\n"); }
+
+    let elf64_st_rc: i64 = raw(FFI) { fermix_elf64_self_test() };
+    if elf64_st_rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] L1 ELF64 self_test FAILED rc=");
+            hal_serial_write_i64(elf64_st_rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("L1 ELF64 self-test failed");
+        }
+    }
+    raw(FFI) { hal_serial_puts("[fermix-os] L1 ELF64 ok | et_exec=1 et_dyn=1 wx_reject=1 user_va=1 phdr_oob=1 PASS\n"); }
+
+    let bridge_rc: i64 = raw(FFI) { fermix_host_bridge_self_test() };
+    if bridge_rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] L3 HOST_BRIDGE self_test FAILED rc=");
+            hal_serial_write_i64(bridge_rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("L3 HOST_BRIDGE self-test failed");
+        }
+    }
+    raw(FFI) { hal_serial_puts("[fermix-os] L3 HOST_BRIDGE ok | guests=2 cap_gate=1 no_root=1 crc32=1 revoke=1 PASS\n"); }
+
+    let filer_rc: i64 = raw(FFI) { fermix_filer_self_test() };
+    if filer_rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] D3 FILER self_test FAILED rc=");
+            hal_serial_write_i64(filer_rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("D3 FILER self-test failed");
+        }
+    }
+    raw(FFI) { hal_serial_puts("[fermix-os] D3 FILER ok | caps=4 ro_dual=1 no_root=1 traversal_deny=1 tmp_rw=1 PASS\n"); }
+
+    init_and_verify_p2_fmxpkg_assets();
+    init_and_verify_l1_elf64_exec();
+
+    let total_frames: i64 = raw(FFI) { fermix_os_total_frames() };
+    let result: i64 = raw(FFI) { fermix_kmain() };
+
+    if result == 0x464D5830 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] M1 ok | K1=IDT K2=PMM K3=VMM K4=HEAP PASS\n");
+            hal_serial_puts("[fermix-os] M2 ok | K5=SCHED K6=SPSC+VIRTIO K7=FREESTANDING PASS\n");
+            hal_serial_puts("[fermix-os] M3 ok | K8=RING3+SYSCALL+ELF64 K9=FMX1_HOT_UPGRADE CAP=PURE_CAP+DOMAINS PASS\n");
+            hal_serial_puts("[fermix-os] M4 ok | K10=PROC K11=VFS+SHELL K12=SMP K13=VIRTIO-NET+DNS PASS\n");
+            hal_serial_puts("[fermix-os] boot ok | fermix_kmain=");
+            hal_serial_write_hex64(result as u64);
+            hal_serial_puts(" | frames=");
+            hal_serial_write_i64(total_frames);
+            hal_serial_puts(" PASS\n");
+            hal_qemu_debug_exit(0x10);
+        }
+    }
+
+    raw(FFI) {
+        hal_serial_puts("[fermix-os] kmain FAILED with code ");
+        hal_serial_write_i64(result);
+        hal_serial_puts("\n");
+        hal_qemu_debug_exit(0x11);
+    }
+}

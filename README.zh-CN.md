@@ -21,9 +21,9 @@
 ## 当前里程碑 · M1–M4（K1–K13）全链路闭环与 UEFI Live ISO
 
 - **零 Rust 工具链契约**：仅通过 [`TOOLCHAIN.toml`](TOOLCHAIN.toml) 锁定 `fermix-lang/fermix` 的 40 位（SHA-1）或 64 位（SHA-256）Commit SHA，直接拉取纯文本 ISO C23 引导种子构建 `fermix1`。
-- **真实 `x86_64` 长模式引导与中断异常（`M0` / `K1`）**：最小 Multiboot1 启动跳板（`boot/x86_64/multiboot.S`、`isr.S`、`hal.c`、`linker.ld`）切入 64 位长模式、配置 GDT/TSS 与 IDT 异常向量（`#DE`/`#UD`/`#DF`/`#GP`/`#PF`）、初始化 COM1（`0x3F8`）串口，随后转入纯 Fermix 内核子系统。
+- **零 C `x86_64` 长模式引导、SMP `swapgs` 与 Fermix HAL（`M0` / `K1` / `#37`）**：仅保留 4 个不可约简的纯汇编启动/上下文跳板（`boot/x86_64/multiboot.S`、支持多核 `swapgs` 每核 `GS` 系统调用栈隔离的 `isr.S`、`ap_trampoline.S`、`boot/uefi_x86_64/uefi_ap_tramp.S` 及 `linker.ld`），其余 HAL 全部迁移至 `hal/*.fmx`（`hal/x86_core.fmx`、`hal/x86_boot.fmx`、`hal/uefi_abi.fmx`、`hal/xhci.fmx`、`hal/uefi_boot.fmx`）——**全仓 0 个手写 `.c` 文件、`boot/` 下 0 个 `.h` 文件**。
 - **纯 Fermix 内核子系统（`M1` `K2–K4` 与 `M2` `K5–K6`）**：100% 安全 Fermix（零 `raw(FFI)`、零 `extern "C"`、零 `libc`），已落地真实物理页帧分配器（`K2`）、4 级 W^X 页表管理器（`K3`）、Slab + 合并块内核堆（`K4`）、PIT 定时器与轮转内核线程调度器（`K5`），复用 `fermix-wheels` 的无锁 SPSC 环形缓冲（`K6`），以及基于 Fermix `@bitfield`、类型化 `@mmio`、有界循环 `loop(max = N)` 与 `@no_recursion` 实现的 VirtIO 1.0 现代块设备驱动（`K6`）。
-- **原生 `--profile=freestanding` 与可插拔 `FMX_TRAP`（已删除 `boot/freestanding_shim/`）**：全部内核模块已通过 `fermix1 emit --lib --profile=freestanding` 零 `libc` 头文件编译，[`boot/x86_64/fmx_trap.h`](boot/x86_64/fmx_trap.h) 将 `FMX_TRAP(code)` 直接接至 `fermix_os_trap()`；剩余最小 C HAL 过渡代码继续跟踪 [`fermix-lang/fermix#32`](https://github.com/fermix-lang/fermix/issues/32)（`@interrupt`、MMIO `volatile`、裸机 `raw(Asm)`）。
+- **原生 `--profile=freestanding` 与零 C `fermix_trap`（`K7` 与 `#37` 已收官）**：全部 `kernel/src/*.fmx` 与 `hal/*.fmx` 模块均通过 `fermix1 emit --lib --profile=freestanding` 零 `libc` 头文件编译（`boot/freestanding_shim/`、`boot/x86_64/hal.c` 与 `boot/x86_64/fmx_trap.h` 均已删除），由 [`hal/x86_core.fmx`](hal/x86_core.fmx) 原生提供 `fermix_trap(code)` 陷阱处理。
 - **QEMU 自动化 CI 门禁**：每次推送与 PR 均自动构建 `fermix-os.elf` 并在 `qemu-system-x86_64` 中无头启动，断言 M0–M2 全链路 COM1 串口输出与 ISA debug-exit 退出码（`33`）。
 
 ### 纯 Fermix 内核模块清单（`kernel/src/*.fmx`）

@@ -47,6 +47,11 @@ class FermixOsHarnessTests(unittest.TestCase):
         self.assertIn("wm_comp", qemu_build.KERNEL_MODULES)
         self.assertTrue((ROOT / "boot" / "x86_64" / "ap_trampoline.S").is_file())
         self.assertFalse((ROOT / "boot" / "freestanding_shim").exists())
+        self.assertFalse((ROOT / "boot" / "x86_64" / "hal.c").exists())
+        self.assertFalse((ROOT / "boot" / "x86_64" / "fmx_trap.h").exists())
+        self.assertIn("swapgs", (ROOT / "boot" / "x86_64" / "isr.S").read_text(encoding="utf-8"))
+        for mod in qemu_build.HAL_MODULES:
+            self.assertTrue((ROOT / "hal" / f"{mod}.fmx").is_file())
         for mod in qemu_build.KERNEL_MODULES:
             self.assertTrue((ROOT / "kernel" / "src" / f"{mod}.fmx").is_file())
         self.assertEqual(gov.check_kernel_fmx_hygiene(ROOT), [])
@@ -360,7 +365,7 @@ class FermixOsHarnessTests(unittest.TestCase):
             self.assertTrue(any("hal/bad.c" in e for e in errs), errs)
             (root / "hal" / "bad.c").unlink()
 
-            # C and H files under boot/uefi_x86_64/ must be rejected (0-C UEFI target)
+            # C files anywhere and H files under boot/ must be rejected (0-C repo-wide TCB)
             (root / "boot" / "uefi_x86_64").mkdir(parents=True)
             (root / "boot" / "uefi_x86_64" / "uefi_ap_tramp.S").write_text(
                 ".globl uefi_ap_tramp_start\n", encoding="utf-8"
@@ -373,6 +378,15 @@ class FermixOsHarnessTests(unittest.TestCase):
             u_errs = gov.check_hal_fmx_governance(root)
             self.assertTrue(any("boot/uefi_x86_64/legacy.c" in e for e in u_errs), u_errs)
             self.assertTrue(any("boot/uefi_x86_64/legacy.h" in e for e in u_errs), u_errs)
+            (root / "boot" / "uefi_x86_64" / "legacy.c").unlink()
+            (root / "boot" / "uefi_x86_64" / "legacy.h").unlink()
+
+            # Assembly line cap under boot/ must reject oversized .S files
+            (root / "boot" / "uefi_x86_64" / "uefi_ap_tramp.S").write_text(
+                "nop\n" * (gov.BOOT_ASM_MAX_LINES + 1), encoding="utf-8"
+            )
+            asm_errs = gov.check_hal_fmx_governance(root)
+            self.assertTrue(any("TCB budget" in e for e in asm_errs), asm_errs)
 
             # raw(Asm) under kernel/src/ must still be rejected
             (root / "kernel" / "src" / "bad.fmx").write_text(

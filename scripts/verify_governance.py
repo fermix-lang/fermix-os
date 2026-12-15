@@ -20,8 +20,9 @@ REQUIRED_FILES: tuple[str, ...] = (
     ".gitattributes",
     "boot/x86_64/linker.ld",
     "boot/x86_64/multiboot.S",
-    "boot/x86_64/hal.c",
-    "boot/x86_64/fmx_trap.h",
+    "boot/x86_64/isr.S",
+    "hal/x86_core.fmx",
+    "hal/x86_boot.fmx",
     "kernel/src/kmain.fmx",
     "scripts/bootstrap_compiler.py",
     "scripts/build_and_boot_qemu.py",
@@ -106,8 +107,14 @@ def check_toolchain_contract(root: Path = ROOT) -> list[str]:
     return []
 
 
+BOOT_ASM_MAX_LINES = 1000
+EPHEMERAL_DIRS: frozenset[str] = frozenset(
+    {".git", ".cache", "build", ".mypy_cache", ".ruff_cache", "__pycache__"}
+)
+
+
 def check_hal_fmx_governance(root: Path = ROOT) -> list[str]:
-    """Verify the designated `hal/` Fermix HAL tier (raw(Asm)/raw(FFI)/MMIO allowed, no C)."""
+    """Verify Zero-C TCB (#37): 0 handwritten .c files repo-wide, 0 .h under boot/, .S cap."""
     errors: list[str] = []
     hal_dir = root / "hal"
     if not hal_dir.is_dir():
@@ -115,18 +122,32 @@ def check_hal_fmx_governance(root: Path = ROOT) -> list[str]:
     fmx_files = sorted(hal_dir.rglob("*.fmx"))
     if not fmx_files:
         errors.append("hal/ directory must contain at least one Fermix HAL module (*.fmx).")
-    for c_file in sorted(hal_dir.rglob("*.c")):
-        rel = c_file.relative_to(root).as_posix()
-        errors.append(f"{rel}: C source files are forbidden under hal/ (use Fermix *.fmx)")
-    uefi_boot_dir = root / "boot" / "uefi_x86_64"
-    if uefi_boot_dir.is_dir():
-        for c_or_h in sorted(
-            p for p in uefi_boot_dir.rglob("*") if p.is_file() and p.suffix in (".c", ".h")
-        ):
-            rel = c_or_h.relative_to(root).as_posix()
+
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in EPHEMERAL_DIRS)
+        for fname in sorted(filenames):
+            if fname.endswith(".c"):
+                rel = (Path(dirpath) / fname).relative_to(root).as_posix()
+                errors.append(
+                    f"{rel}: handwritten C source files are forbidden repo-wide "
+                    "(zero-C OS TCB locked in #37; use Fermix *.fmx)"
+                )
+
+    boot_dir = root / "boot"
+    if boot_dir.is_dir():
+        for h_file in sorted(boot_dir.rglob("*.h")):
+            rel = h_file.relative_to(root).as_posix()
             errors.append(
-                f"{rel}: C/H source files are forbidden under boot/uefi_x86_64/ "
-                "(zero-C UEFI target achieved in #37; only uefi_ap_tramp.S is permitted)"
+                f"{rel}: C/H header files are forbidden under boot/ "
+                "(zero-C TCB locked in #37; only pure-assembly *.S and linker scripts allowed)"
+            )
+        total_asm_lines = 0
+        for s_file in sorted(boot_dir.rglob("*.S")):
+            total_asm_lines += len(s_file.read_text(encoding="utf-8").splitlines())
+        if total_asm_lines > BOOT_ASM_MAX_LINES:
+            errors.append(
+                f"boot/: total assembly lines ({total_asm_lines}) exceeds "
+                f"{BOOT_ASM_MAX_LINES}-line TCB budget"
             )
     return errors
 

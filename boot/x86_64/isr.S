@@ -1,5 +1,5 @@
 /* Fermix OS — x86_64 ISR Stubs, IRQ0 PIT Handler, Context Switch, GDT/TSS Reload,
- * and Controlled Fault Self-Test.
+ * SMP Per-CPU GS Syscall Isolation (`swapgs`), and Controlled Fault Self-Test.
  */
 
 .section .text
@@ -10,10 +10,17 @@
 .extern x86_64_apic_timer_handler
 .extern x86_64_syscall_dispatch
 .extern kthread_on_exit
-.extern g_ring3_kernel_rsp
-.extern g_ring3_user_rsp
-.extern g_syscall_stack_top
-.extern g_ring3_exit_code
+
+/* Per-CPU GS struct layout (`PerCpuGs` in hal/x86_core.fmx, 64-byte aligned):
+ *   %gs:0   -> syscall_stack_top (uint64_t)
+ *   %gs:8   -> ring3_user_rsp    (uint64_t)
+ *   %gs:16  -> ring3_kernel_rsp  (uint64_t)
+ *   %gs:24  -> ring3_exit_code   (int64_t)
+ */
+.set PERCPU_SYSCALL_STACK_TOP, 0
+.set PERCPU_RING3_USER_RSP,    8
+.set PERCPU_RING3_KERNEL_RSP,  16
+.set PERCPU_RING3_EXIT_CODE,   24
 
 .macro ISR_NOERR vec
 .global isr_stub_\vec
@@ -72,6 +79,10 @@ isr_stub_default:
 
 isr_common_stub:
     cld
+    testq $3, 24(%rsp)
+    jz 1f
+    swapgs
+1:
     pushq %r15
     pushq %r14
     pushq %r13
@@ -110,6 +121,10 @@ isr_common_stub:
     popq %r14
     popq %r15
 
+    testq $3, 24(%rsp)
+    jz 2f
+    swapgs
+2:
     addq $16, %rsp
     iretq
 
@@ -117,6 +132,10 @@ isr_common_stub:
 .global irq0_stub
 irq0_stub:
     cld
+    testq $3, 8(%rsp)
+    jz 1f
+    swapgs
+1:
     pushq %r15
     pushq %r14
     pushq %r13
@@ -153,12 +172,21 @@ irq0_stub:
     popq %r13
     popq %r14
     popq %r15
+
+    testq $3, 8(%rsp)
+    jz 2f
+    swapgs
+2:
     iretq
 
 /* IDT vector 48 (0x30): Local APIC Periodic Timer IRQ. */
 .global apic_timer_stub
 apic_timer_stub:
     cld
+    testq $3, 8(%rsp)
+    jz 1f
+    swapgs
+1:
     pushq %r15
     pushq %r14
     pushq %r13
@@ -195,6 +223,11 @@ apic_timer_stub:
     popq %r13
     popq %r14
     popq %r15
+
+    testq $3, 8(%rsp)
+    jz 2f
+    swapgs
+2:
     iretq
 
 /* IDT vector 255 (0xFF): Local APIC Spurious Interrupt (no EOI). */
@@ -293,8 +326,8 @@ hal_test_pf_resume_rip:
     ret
 
 /* int64_t hal_enter_ring3(uint64_t user_rip, uint64_t user_rsp)
- * Saves kernel callee-saved registers & RSP, then drops to CPL=3 via iretq.
- * Returns cleanly when Ring-3 invokes SYS_EXIT (rax = 60).
+ * Saves kernel callee-saved registers & RSP in per-CPU GS, swaps to user GS,
+ * then drops to CPL=3 via iretq. Returns cleanly on SYS_EXIT (rax = 60).
  */
 .global hal_enter_ring3
 hal_enter_ring3:
@@ -304,42 +337,46 @@ hal_enter_ring3:
     pushq %r13
     pushq %r14
     pushq %r15
-    movq %rsp, g_ring3_kernel_rsp(%rip)
+    movq %rsp, %gs:PERCPU_RING3_KERNEL_RSP
 
     pushq $0x1B         /* User SS (g_gdt[3] | RPL=3) */
     pushq %rsi          /* User RSP */
     pushq $0x202        /* User RFLAGS (IF=1, bit 1=1) */
     pushq $0x23         /* User CS (g_gdt[4] | RPL=3) */
     pushq %rdi          /* User RIP */
+    cli                 /* Prevent IRQ between swapgs and iretq */
+    swapgs              /* Switch active GS to user GS (kernel per-CPU -> IA32_KERNEL_GS_BASE) */
     iretq
 
 /* x86_64 LSTAR syscall entry (CPL=0, CS=0x08, SS=0x10, IF=0 via SFMASK).
  * Hardware saved: rcx = user RIP, r11 = user RFLAGS.
  * User ABI: rax = num, rdi = arg0, rsi = arg1, rdx = arg2.
+ * SMP-safe: uses swapgs + per-CPU GS struct for stack & Ring-3 state isolation.
  */
 .global syscall_entry
 syscall_entry:
+    swapgs              /* Load kernel per-CPU GS from IA32_KERNEL_GS_BASE */
     cld
-    movq %rsp, g_ring3_user_rsp(%rip)
-    movq g_syscall_stack_top(%rip), %rsp
+    movq %rsp, %gs:PERCPU_RING3_USER_RSP
+    movq %gs:PERCPU_SYSCALL_STACK_TOP, %rsp
 
     cmpq $60, %rax
     jne 1f
-    movq %rdi, g_ring3_exit_code(%rip)
+    movq %rdi, %gs:PERCPU_RING3_EXIT_CODE
     movq %rdi, %rsi
     movq $60, %rdi
     xorq %rdx, %rdx
     xorq %rcx, %rcx
     andq $-16, %rsp
     call x86_64_syscall_dispatch
-    movq g_ring3_kernel_rsp(%rip), %rsp
+    movq %gs:PERCPU_RING3_KERNEL_RSP, %rsp
     popq %r15
     popq %r14
     popq %r13
     popq %r12
     popq %rbx
     popq %rbp
-    movq g_ring3_exit_code(%rip), %rax
+    movq %gs:PERCPU_RING3_EXIT_CODE, %rax
     ret
 1:
     pushq %rcx
@@ -369,6 +406,7 @@ syscall_entry:
     popq %r11
     popq %rcx
 
+    cli
     /* CVE-2012-0217 mitigation: validate canonical lower-half user RIP
      * (%rcx < 0x0000800000000000) before sysretq; otherwise fall back to iretq. */
     movq %rcx, %rdx
@@ -376,14 +414,16 @@ syscall_entry:
     testq %rdx, %rdx
     jnz 2f
 
-    movq g_ring3_user_rsp(%rip), %rsp
+    movq %gs:PERCPU_RING3_USER_RSP, %rsp
+    swapgs
     sysretq
 2:
-    pushq $0x1B                  /* User SS (g_gdt[3] | RPL=3) */
-    pushq g_ring3_user_rsp(%rip) /* User RSP */
-    pushq %r11                   /* User RFLAGS */
-    pushq $0x23                  /* User CS (g_gdt[4] | RPL=3) */
-    pushq %rcx                   /* User RIP */
+    pushq $0x1B                      /* User SS (g_gdt[3] | RPL=3) */
+    pushq %gs:PERCPU_RING3_USER_RSP  /* User RSP */
+    pushq %r11                       /* User RFLAGS */
+    pushq $0x23                      /* User CS (g_gdt[4] | RPL=3) */
+    pushq %rcx                       /* User RIP */
+    swapgs
     iretq
 
 .section .rodata

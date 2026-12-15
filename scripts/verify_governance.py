@@ -118,10 +118,16 @@ def check_hal_fmx_governance(root: Path = ROOT) -> list[str]:
     for c_file in sorted(hal_dir.rglob("*.c")):
         rel = c_file.relative_to(root).as_posix()
         errors.append(f"{rel}: C source files are forbidden under hal/ (use Fermix *.fmx)")
-    if (root / "boot" / "uefi_x86_64" / "xhci.c").exists():
-        errors.append(
-            "boot/uefi_x86_64/xhci.c is forbidden after migration to hal/xhci.fmx (#37)."
-        )
+    uefi_boot_dir = root / "boot" / "uefi_x86_64"
+    if uefi_boot_dir.is_dir():
+        for c_or_h in sorted(
+            p for p in uefi_boot_dir.rglob("*") if p.is_file() and p.suffix in (".c", ".h")
+        ):
+            rel = c_or_h.relative_to(root).as_posix()
+            errors.append(
+                f"{rel}: C/H source files are forbidden under boot/uefi_x86_64/ "
+                "(zero-C UEFI target achieved in #37; only uefi_ap_tramp.S is permitted)"
+            )
     return errors
 
 

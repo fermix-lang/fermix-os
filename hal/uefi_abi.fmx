@@ -1,0 +1,760 @@
+module uefi_abi;
+
+// Fermix OS — UEFI x86_64 Low-Level HAL & MS x64 ABI Protocol Bridge (`hal/uefi_abi.fmx`).
+// Provides freestanding memory primitives, Port I/O, volatile MMIO, CPUID/MSR/CR/TSC,
+// COM1 serial debug logging, PAT Write-Combining page-table splitting, DMA pool allocation,
+// freestanding trap handler, and MS x64 ABI (`efiapi`) indirect UEFI protocol calls.
+
+static var g_com1_present: i32 = 0;
+static var g_tsc_per_us: u64 = 2000;
+static var g_boot_tsc: u64 = 0;
+
+static var g_dma_base: usize = 0;
+static var g_dma_size: usize = 0;
+static var g_dma_off: usize = 0;
+
+static var g_pt_pool_base: usize = 0;
+static var g_pt_pool_pages: usize = 0;
+static var g_pt_pool_used: usize = 0;
+static var g_pat_wc_active: i32 = 0;
+static var g_pat_msr_val: u64 = 0;
+static var g_pat_wc_pages: u64 = 0;
+
+// ============================================================================
+// Freestanding Memory Primitives (Clang PE32+ & HAL shared helpers)
+// ============================================================================
+
+export "C" fn memset(dst: usize, c: i32, n: usize) -> usize using (Mem) {
+    let b: u8 = (c & 0xFF) as u8;
+    var i: usize = 0;
+    while i < n {
+        raw(Mem) {
+            @mmio_write.[u8](dst + i, b);
+        }
+        i = i + 1;
+    }
+    return dst;
+}
+
+export "C" fn memcpy(dst: usize, src: usize, n: usize) -> usize using (Mem) {
+    var i: usize = 0;
+    while i < n {
+        let b: u8 = raw(Mem) { @mmio_read.[u8](src + i) };
+        raw(Mem) {
+            @mmio_write.[u8](dst + i, b);
+        }
+        i = i + 1;
+    }
+    return dst;
+}
+
+export "C" fn memmove(dst: usize, src: usize, n: usize) -> usize using (Mem) {
+    if dst < src {
+        var i: usize = 0;
+        while i < n {
+            let b: u8 = raw(Mem) { @mmio_read.[u8](src + i) };
+            raw(Mem) {
+                @mmio_write.[u8](dst + i, b);
+            }
+            i = i + 1;
+        }
+    } else if dst > src {
+        var i: usize = n;
+        while i > 0 {
+            i = i - 1;
+            let b: u8 = raw(Mem) { @mmio_read.[u8](src + i) };
+            raw(Mem) {
+                @mmio_write.[u8](dst + i, b);
+            }
+        }
+    }
+    return dst;
+}
+
+export "C" fn uefi_memzero(dst: usize, n: usize) using (Mem) {
+    let _r: usize = memset(dst, 0, n);
+}
+
+export "C" fn uefi_memcpy(dst: usize, src: usize, n: usize) using (Mem) {
+    let _r: usize = memcpy(dst, src, n);
+}
+
+// ============================================================================
+// Port I/O, Volatile MMIO, Barriers & CPU Control Registers
+// ============================================================================
+
+export "C" fn uefi_outb(port: u16, val: u8) using (Asm) {
+    raw(Asm) {
+        @asm("outb %0, %1", in("a", val), in("Nd", port));
+    }
+}
+
+export "C" fn uefi_inb(port: u16) -> u8 using (Asm) {
+    var ret: u8 = 0;
+    raw(Asm) {
+        @asm("inb %1, %0", out("=a", ret), in("Nd", port));
+    }
+    return ret;
+}
+
+export "C" fn uefi_outl(port: u16, val: u32) using (Asm) {
+    raw(Asm) {
+        @asm("outl %0, %1", in("a", val), in("Nd", port));
+    }
+}
+
+export "C" fn uefi_inl(port: u16) -> u32 using (Asm) {
+    var ret: u32 = 0;
+    raw(Asm) {
+        @asm("inl %1, %0", out("=a", ret), in("Nd", port));
+    }
+    return ret;
+}
+
+export "C" fn uefi_mmio_r8(addr: usize) -> u8 using (Mem) {
+    let v: u8 = raw(Mem) { @mmio_read.[u8](addr) };
+    return v;
+}
+
+export "C" fn uefi_mmio_r16(addr: usize) -> u16 using (Mem) {
+    let v: u16 = raw(Mem) { @mmio_read.[u16](addr) };
+    return v;
+}
+
+export "C" fn uefi_mmio_r32(addr: usize) -> u32 using (Mem) {
+    let v: u32 = raw(Mem) { @mmio_read.[u32](addr) };
+    return v;
+}
+
+export "C" fn uefi_mmio_r64(addr: usize) -> u64 using (Mem) {
+    let v: u64 = raw(Mem) { @mmio_read.[u64](addr) };
+    return v;
+}
+
+export "C" fn uefi_mmio_w8(addr: usize, val: u8) using (Mem) {
+    raw(Mem) { @mmio_write.[u8](addr, val); }
+}
+
+export "C" fn uefi_mmio_w32(addr: usize, val: u32) using (Mem) {
+    raw(Mem) { @mmio_write.[u32](addr, val); }
+}
+
+export "C" fn uefi_mmio_w64(addr: usize, val: u64) using (Mem) {
+    raw(Mem) { @mmio_write.[u64](addr, val); }
+}
+
+export "C" fn uefi_mb() using (Asm) {
+    raw(Asm) {
+        @asm("mfence", clobber("memory"));
+    }
+}
+
+export "C" fn uefi_sfence() using (Asm) {
+    raw(Asm) {
+        @asm("sfence", clobber("memory"));
+    }
+}
+
+export "C" fn uefi_cli() using (Asm) {
+    raw(Asm) {
+        @asm("cli", clobber("memory"));
+    }
+}
+
+export "C" fn uefi_pause() using (Asm) {
+    raw(Asm) {
+        @asm("pause");
+    }
+}
+
+export "C" fn uefi_cli_hlt() using (Asm) {
+    while true {
+        raw(Asm) {
+            @asm("cli\n\thlt");
+        }
+    }
+}
+
+export "C" fn uefi_rdmsr(msr: u32) -> u64 using (Asm) {
+    var lo: u32 = 0;
+    var hi: u32 = 0;
+    raw(Asm) {
+        @asm("rdmsr", out("=a", lo), out("=d", hi), in("c", msr));
+    }
+    return ((hi as u64) << 32) | (lo as u64);
+}
+
+export "C" fn uefi_wrmsr(msr: u32, val: u64) using (Asm) {
+    let lo: u32 = (val & 0xFFFFFFFF) as u32;
+    let hi: u32 = (val >> 32) as u32;
+    raw(Asm) {
+        @asm("wrmsr", in("c", msr), in("a", lo), in("d", hi));
+    }
+}
+
+export "C" fn uefi_rdtsc() -> u64 using (Asm) {
+    var lo: u32 = 0;
+    var hi: u32 = 0;
+    raw(Asm) {
+        @asm("rdtsc", out("=a", lo), out("=d", hi));
+    }
+    return ((hi as u64) << 32) | (lo as u64);
+}
+
+export "C" fn uefi_read_cr0() -> u64 using (Asm) {
+    var v: u64 = 0;
+    raw(Asm) {
+        @asm("mov %%cr0, %0", out("=r", v));
+    }
+    return v;
+}
+
+export "C" fn uefi_write_cr0(val: u64) using (Asm) {
+    raw(Asm) {
+        @asm("mov %0, %%cr0", in("r", val), clobber("memory"));
+    }
+}
+
+export "C" fn uefi_read_cr3() -> u64 using (Asm) {
+    var v: u64 = 0;
+    raw(Asm) {
+        @asm("mov %%cr3, %0", out("=r", v));
+    }
+    return v;
+}
+
+export "C" fn uefi_write_cr3(val: u64) using (Asm) {
+    raw(Asm) {
+        @asm("mov %0, %%cr3", in("r", val), clobber("memory"));
+    }
+}
+
+export "C" fn uefi_cpuid(
+    leaf: u32,
+    subleaf: u32,
+    out_a: usize,
+    out_b: usize,
+    out_c: usize,
+    out_d: usize
+) using (Mem, Asm) {
+    var eax: u32 = leaf;
+    var ebx: u32 = 0;
+    var ecx: u32 = subleaf;
+    var edx: u32 = 0;
+    raw(Asm) {
+        @asm(
+            "cpuid",
+            inout("+a", eax),
+            out("=b", ebx),
+            inout("+c", ecx),
+            out("=d", edx)
+        );
+    }
+    if out_a != 0 {
+        uefi_mmio_w32(out_a, eax);
+    }
+    if out_b != 0 {
+        uefi_mmio_w32(out_b, ebx);
+    }
+    if out_c != 0 {
+        uefi_mmio_w32(out_c, ecx);
+    }
+    if out_d != 0 {
+        uefi_mmio_w32(out_d, edx);
+    }
+}
+
+// ============================================================================
+// COM1 Serial Debug Logging & Freestanding Trap Handler
+// ============================================================================
+
+export "C" fn uefi_com1_init() using (Mem, Asm) {
+    uefi_outb(0x3F8 + 7, 0xA5);
+    if uefi_inb(0x3F8 + 7) != 0xA5 {
+        raw(Mem) { g_com1_present = 0; }
+        return;
+    }
+    uefi_outb(0x3F8 + 1, 0x00);
+    uefi_outb(0x3F8 + 3, 0x80);
+    uefi_outb(0x3F8 + 0, 0x01);
+    uefi_outb(0x3F8 + 1, 0x00);
+    uefi_outb(0x3F8 + 3, 0x03);
+    uefi_outb(0x3F8 + 2, 0xC7);
+    uefi_outb(0x3F8 + 4, 0x0B);
+    raw(Mem) { g_com1_present = 1; }
+}
+
+export "C" fn uefi_serial_putc(c: u8) using (Mem, Asm) {
+    let present: i32 = raw(Mem) { g_com1_present };
+    if present == 0 {
+        return;
+    }
+    for _ in 0..4096 {
+        if (uefi_inb(0x3F8 + 5) & 0x20) != 0 {
+            break;
+        }
+    }
+    uefi_outb(0x3F8, c);
+}
+
+export "C" fn uefi_serial_puts_addr(addr: usize) using (Mem, Asm) {
+    let present: i32 = raw(Mem) { g_com1_present };
+    if present == 0 || addr == 0 {
+        return;
+    }
+    var off: usize = 0;
+    while off < 4096 {
+        let ch: u8 = uefi_mmio_r8(addr + off);
+        if ch == 0 {
+            break;
+        }
+        if ch == 10 {
+            uefi_serial_putc(13);
+        }
+        uefi_serial_putc(ch);
+        off = off + 1;
+    }
+}
+
+export "C" fn uefi_serial_puts(s: str) using (Mem, Asm) {
+    let addr: usize = raw(Mem) { @ptr_to_int(s) };
+    uefi_serial_puts_addr(addr);
+}
+
+export "C" fn uefi_serial_put_hex(v: u64) using (Mem, Asm) {
+    uefi_serial_putc(48); // '0'
+    uefi_serial_putc(120); // 'x'
+    var started: i32 = 0;
+    var shift: i32 = 60;
+    while shift >= 0 {
+        let d: u8 = ((v >> (shift as u64)) & 0xF) as u8;
+        if d != 0 || started != 0 || shift == 0 {
+            if d < 10 {
+                uefi_serial_putc(48 + d);
+            } else {
+                uefi_serial_putc(87 + d); // 'a' - 10
+            }
+            started = 1;
+        }
+        shift = shift - 4;
+    }
+}
+
+export "C" fn uefi_serial_put_dec(v_in: u64) using (Mem, Asm) {
+    var v: u64 = v_in;
+    if v == 0 {
+        uefi_serial_putc(48);
+        return;
+    }
+    var buf: [u8; 24] = [0; 24];
+    var n: usize = 0;
+    while v > 0 && n < 23 {
+        buf[n] = (48 + (v % 10)) as u8;
+        v = v / 10;
+        n = n + 1;
+    }
+    while n > 0 {
+        n = n - 1;
+        uefi_serial_putc(buf[n]);
+    }
+}
+
+export "C" fn fermix_trap(code: u32) using (Mem, Asm) {
+    uefi_serial_puts("[fermix-uefi] TRAP code=");
+    uefi_serial_put_dec(code as u64);
+    uefi_serial_puts("\n");
+    uefi_cli_hlt();
+}
+
+export "C" fn fermix_os_trap(code: i32) using (Mem, Asm) {
+    var ucode: u32 = 0;
+    if code < 0 {
+        ucode = (-code) as u32;
+    } else {
+        ucode = code as u32;
+    }
+    fermix_trap(ucode);
+}
+
+// ============================================================================
+// PIT-Calibrated TSC Delay, DMA Pool & PAT Write-Combining
+// ============================================================================
+
+export "C" fn uefi_tsc_calibrate() using (Mem, Asm) {
+    let p61: u8 = uefi_inb(0x61);
+    if p61 == 0xFF {
+        raw(Mem) {
+            g_tsc_per_us = 2400;
+            g_boot_tsc = uefi_rdtsc();
+        }
+        return;
+    }
+    uefi_outb(0x61, (p61 & 0xFD) | 0x01);
+    uefi_outb(0x43, 0xB0);
+    let reload: u16 = 11932; // ~10 ms
+    uefi_outb(0x42, (reload & 0xFF) as u8);
+    uefi_outb(0x42, (reload >> 8) as u8);
+    let t0: u64 = uefi_rdtsc();
+    var guard: u32 = 0;
+    while guard < 5000000 {
+        if (uefi_inb(0x61) & 0x20) != 0 {
+            break;
+        }
+        guard = guard + 1;
+    }
+    let dt: u64 = uefi_rdtsc() - t0;
+    var per_us: u64 = dt / 10000;
+    if per_us < 100 || per_us > 10000 {
+        per_us = 2000;
+    }
+    let now_tsc: u64 = uefi_rdtsc();
+    raw(Mem) {
+        g_tsc_per_us = per_us;
+        g_boot_tsc = now_tsc;
+    }
+}
+
+export "C" fn uefi_tsc_per_us() -> u64 using (Mem) {
+    let v: u64 = raw(Mem) { g_tsc_per_us };
+    return v;
+}
+
+export "C" fn uefi_boot_tsc() -> u64 using (Mem) {
+    let v: u64 = raw(Mem) { g_boot_tsc };
+    return v;
+}
+
+export "C" fn uefi_delay_us(us: u64) using (Mem, Asm) {
+    let start: u64 = uefi_rdtsc();
+    let per_us: u64 = raw(Mem) { g_tsc_per_us };
+    let target: u64 = us * per_us;
+    while (uefi_rdtsc() - start) < target {
+        uefi_pause();
+    }
+}
+
+export "C" fn uefi_dma_pool_init(base: usize, size: usize) using (Mem) {
+    raw(Mem) {
+        g_dma_base = base;
+        g_dma_size = size;
+        g_dma_off = 0;
+    }
+}
+
+export "C" fn uefi_dma_alloc(size: usize, align_in: usize) -> usize using (Mem, Asm) {
+    var align: usize = align_in;
+    if align < 16 {
+        align = 16;
+    }
+    let dma_off: usize = raw(Mem) { g_dma_off };
+    let dma_size: usize = raw(Mem) { g_dma_size };
+    let dma_base: usize = raw(Mem) { g_dma_base };
+    let aligned: usize = (dma_off + align - 1) & (~(align - 1));
+    if aligned + size > dma_size {
+        fermix_trap(99);
+    }
+    let ptr: usize = dma_base + aligned;
+    raw(Mem) {
+        g_dma_off = aligned + size;
+    }
+    uefi_memzero(ptr, size);
+    return ptr;
+}
+
+export "C" fn uefi_pt_pool_init(base: usize, pages: usize) using (Mem) {
+    raw(Mem) {
+        g_pt_pool_base = base;
+        g_pt_pool_pages = pages;
+        g_pt_pool_used = 0;
+    }
+}
+
+fn pt_pool_alloc_page() -> usize using (Mem) {
+    let base: usize = raw(Mem) { g_pt_pool_base };
+    let used: usize = raw(Mem) { g_pt_pool_used };
+    let pages: usize = raw(Mem) { g_pt_pool_pages };
+    if base == 0 || used >= pages {
+        return 0;
+    }
+    let p: usize = base + used * 4096;
+    raw(Mem) {
+        g_pt_pool_used = used + 1;
+    }
+    uefi_memzero(p, 4096);
+    return p;
+}
+
+export "C" fn uefi_enable_gop_pat_wc(fb_phys: u64, fb_bytes: u64) using (Mem, Asm) {
+    if fb_phys == 0 || fb_bytes == 0 {
+        return;
+    }
+    var d1: u32 = 0;
+    let d1_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(d1)) };
+    uefi_cpuid(1, 0, 0, 0, 0, d1_addr);
+    if (d1 & (1 << 16)) == 0 {
+        return;
+    }
+
+    // Program IA32_PAT (MSR 0x277): PA4 (bits 39:32) = 0x01 (Write-Combining).
+    var pat: u64 = uefi_rdmsr(0x277);
+    pat = (pat & (~((0xFF as u64) << 32))) | ((1 as u64) << 32);
+    raw(Mem) { g_pat_msr_val = pat; }
+    uefi_wrmsr(0x277, pat);
+
+    let cr0: u64 = uefi_read_cr0();
+    let cr3: u64 = uefi_read_cr3();
+    if (cr0 & ((1 as u64) << 16)) != 0 {
+        uefi_write_cr0(cr0 & (~((1 as u64) << 16)));
+    }
+
+    let pml4: usize = (cr3 & 0x000FFFFFFFFFF000) as usize;
+    let start: u64 = fb_phys & (~(0xFFF as u64));
+    let end: u64 = (fb_phys + fb_bytes + 0xFFF) & (~(0xFFF as u64));
+    var marked: u64 = 0;
+
+    var addr: u64 = start;
+    while addr < end {
+        let i4: usize = ((addr >> 39) & 0x1FF) as usize;
+        let i3: usize = ((addr >> 30) & 0x1FF) as usize;
+        let i2: usize = ((addr >> 21) & 0x1FF) as usize;
+        let i1: usize = ((addr >> 12) & 0x1FF) as usize;
+
+        let e4: u64 = uefi_mmio_r64(pml4 + i4 * 8);
+        if (e4 & 1) == 0 {
+            break;
+        }
+        let pdpt: usize = (e4 & 0x000FFFFFFFFFF000) as usize;
+        var e3: u64 = uefi_mmio_r64(pdpt + i3 * 8);
+        if (e3 & 1) == 0 {
+            break;
+        }
+
+        // Split 1 GiB huge page into 512 x 2 MiB pages
+        if (e3 & (1 << 7)) != 0 {
+            let new_pd: usize = pt_pool_alloc_page();
+            if new_pd == 0 {
+                break;
+            }
+            let base1g: u64 = e3 & 0x000FFFFFC0000000;
+            let flags: u64 = e3 & 0x800000000000007F;
+            var pat_bit: u64 = 0;
+            if (e3 & (1 << 12)) != 0 {
+                pat_bit = 1 << 12;
+            }
+            var k: u64 = 0;
+            while k < 512 {
+                uefi_mmio_w64(new_pd + (k as usize) * 8, (base1g + (k << 21)) | flags | (1 << 7) | pat_bit);
+                k = k + 1;
+            }
+            e3 = (new_pd as u64) | 0x03;
+            uefi_mmio_w64(pdpt + i3 * 8, e3);
+        }
+
+        let pd: usize = (e3 & 0x000FFFFFFFFFF000) as usize;
+        var e2: u64 = uefi_mmio_r64(pd + i2 * 8);
+        if (e2 & 1) == 0 {
+            break;
+        }
+
+        if (e2 & (1 << 7)) != 0 {
+            let page2m_end: u64 = (addr & (~(0x1FFFFF as u64))) + 0x200000;
+            if (addr & 0x1FFFFF) == 0 && page2m_end <= end {
+                // PA4 for 2MiB PDE: PAT(bit 12)=1, PCD(bit 4)=0, PWT(bit 3)=0
+                uefi_mmio_w64(pd + i2 * 8, (e2 & (~((1 as u64 << 4) | (1 as u64 << 3)))) | ((1 as u64) << 12));
+                marked = marked + 512;
+                addr = page2m_end;
+                continue;
+            }
+            let new_pt: usize = pt_pool_alloc_page();
+            if new_pt == 0 {
+                addr = addr + 0x1000;
+                continue;
+            }
+            let base2m: u64 = e2 & 0x000FFFFFFFE00000;
+            let flags: u64 = e2 & 0x800000000000007F;
+            var pte_pat: u64 = 0;
+            if (e2 & (1 << 12)) != 0 {
+                pte_pat = 1 << 7;
+            }
+            var k: u64 = 0;
+            while k < 512 {
+                uefi_mmio_w64(new_pt + (k as usize) * 8, (base2m + (k << 12)) | flags | pte_pat);
+                k = k + 1;
+            }
+            e2 = (new_pt as u64) | 0x03;
+            uefi_mmio_w64(pd + i2 * 8, e2);
+        }
+
+        let pt: usize = (e2 & 0x000FFFFFFFFFF000) as usize;
+        let e1: u64 = uefi_mmio_r64(pt + i1 * 8);
+        if (e1 & 1) != 0 {
+            uefi_mmio_w64(pt + i1 * 8, (e1 & (~((1 as u64 << 4) | (1 as u64 << 3)))) | ((1 as u64) << 7));
+            marked = marked + 1;
+        }
+        addr = addr + 0x1000;
+    }
+
+    uefi_write_cr3(cr3);
+    if (cr0 & ((1 as u64) << 16)) != 0 {
+        uefi_write_cr0(cr0);
+    }
+
+    if marked > 0 {
+        raw(Mem) {
+            g_pat_wc_active = 1;
+            g_pat_wc_pages = marked;
+        }
+    }
+}
+
+export "C" fn uefi_pat_wc_active() -> i32 using (Mem) {
+    let v: i32 = raw(Mem) { g_pat_wc_active };
+    return v;
+}
+
+export "C" fn uefi_pat_msr_val() -> u64 using (Mem) {
+    let v: u64 = raw(Mem) { g_pat_msr_val };
+    return v;
+}
+
+// ============================================================================
+// MS x64 ABI (`efiapi`) Indirect UEFI Protocol Call Bridges (1..5 args)
+// ============================================================================
+
+export "C" fn uefi_call1(fn_addr: usize, a1: u64) -> u64 using (Asm) {
+    if fn_addr == 0 {
+        return 0x8000000000000002;
+    }
+    var fn_r: u64 = fn_addr as u64;
+    var r1: u64 = a1;
+    raw(Asm) {
+        @asm(
+            "pushq %%rbp\n\tmovq %%rsp, %%rbp\n\tandq $-16, %%rsp\n\tsubq $32, %%rsp\n\tcall *%%rax\n\tmovq %%rbp, %%rsp\n\tpopq %%rbp",
+            inout("+a", fn_r),
+            inout("+c", r1),
+            clobber("rdx"),
+            clobber("r8"),
+            clobber("r9"),
+            clobber("r10"),
+            clobber("r11"),
+            clobber("cc"),
+            clobber("memory")
+        );
+    }
+    return fn_r;
+}
+
+export "C" fn uefi_call2(fn_addr: usize, a1: u64, a2: u64) -> u64 using (Asm) {
+    if fn_addr == 0 {
+        return 0x8000000000000002;
+    }
+    var fn_r: u64 = fn_addr as u64;
+    var r1: u64 = a1;
+    var r2: u64 = a2;
+    raw(Asm) {
+        @asm(
+            "pushq %%rbp\n\tmovq %%rsp, %%rbp\n\tandq $-16, %%rsp\n\tsubq $32, %%rsp\n\tcall *%%rax\n\tmovq %%rbp, %%rsp\n\tpopq %%rbp",
+            inout("+a", fn_r),
+            inout("+c", r1),
+            inout("+d", r2),
+            clobber("r8"),
+            clobber("r9"),
+            clobber("r10"),
+            clobber("r11"),
+            clobber("cc"),
+            clobber("memory")
+        );
+    }
+    return fn_r;
+}
+
+export "C" fn uefi_call3(fn_addr: usize, a1: u64, a2: u64, a3: u64) -> u64 using (Asm) {
+    if fn_addr == 0 {
+        return 0x8000000000000002;
+    }
+    var fn_r: u64 = fn_addr as u64;
+    var r1: u64 = a1;
+    var r2: u64 = a2;
+    var r3: u64 = a3;
+    raw(Asm) {
+        @asm(
+            "movq %3, %%r8\n\tpushq %%rbp\n\tmovq %%rsp, %%rbp\n\tandq $-16, %%rsp\n\tsubq $32, %%rsp\n\tcall *%%rax\n\tmovq %%rbp, %%rsp\n\tpopq %%rbp",
+            inout("+a", fn_r),
+            inout("+c", r1),
+            inout("+d", r2),
+            in("r", r3),
+            clobber("r8"),
+            clobber("r9"),
+            clobber("r10"),
+            clobber("r11"),
+            clobber("cc"),
+            clobber("memory")
+        );
+    }
+    return fn_r;
+}
+
+export "C" fn uefi_call4(fn_addr: usize, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 using (Asm) {
+    if fn_addr == 0 {
+        return 0x8000000000000002;
+    }
+    var fn_r: u64 = fn_addr as u64;
+    var r1: u64 = a1;
+    var r2: u64 = a2;
+    var r3: u64 = a3;
+    var r4: u64 = a4;
+    raw(Asm) {
+        @asm(
+            "movq %3, %%r8\n\tmovq %4, %%r9\n\tpushq %%rbp\n\tmovq %%rsp, %%rbp\n\tandq $-16, %%rsp\n\tsubq $32, %%rsp\n\tcall *%%rax\n\tmovq %%rbp, %%rsp\n\tpopq %%rbp",
+            inout("+a", fn_r),
+            inout("+c", r1),
+            inout("+d", r2),
+            in("r", r3),
+            in("r", r4),
+            clobber("r8"),
+            clobber("r9"),
+            clobber("r10"),
+            clobber("r11"),
+            clobber("cc"),
+            clobber("memory")
+        );
+    }
+    return fn_r;
+}
+
+export "C" fn uefi_call5(
+    fn_addr: usize,
+    a1: u64,
+    a2: u64,
+    a3: u64,
+    a4: u64,
+    a5: u64
+) -> u64 using (Asm) {
+    if fn_addr == 0 {
+        return 0x8000000000000002;
+    }
+    var fn_r: u64 = fn_addr as u64;
+    var r1: u64 = a1;
+    var r2: u64 = a2;
+    var r3: u64 = a3;
+    var r4: u64 = a4;
+    var r5: u64 = a5;
+    raw(Asm) {
+        @asm(
+            "movq %3, %%r8\n\tmovq %4, %%r9\n\tmovq %5, %%r10\n\tpushq %%rbp\n\tmovq %%rsp, %%rbp\n\tandq $-16, %%rsp\n\tsubq $48, %%rsp\n\tmovq %%r10, 32(%%rsp)\n\tcall *%%rax\n\tmovq %%rbp, %%rsp\n\tpopq %%rbp",
+            inout("+a", fn_r),
+            inout("+c", r1),
+            inout("+d", r2),
+            in("r", r3),
+            in("r", r4),
+            in("r", r5),
+            clobber("r8"),
+            clobber("r9"),
+            clobber("r10"),
+            clobber("r11"),
+            clobber("cc"),
+            clobber("memory")
+        );
+    }
+    return fn_r;
+}

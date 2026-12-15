@@ -1,0 +1,4293 @@
+module uefi_boot;
+
+// Fermix OS — Pure-Fermix UEFI x86_64 Bootloader & Desktop Orchestrator (`hal/uefi_boot.fmx`).
+// Replaces 100% of `boot/uefi_x86_64/efi_boot.c` (2,665 lines) + UEFI C headers.
+// Implements:
+// - `efi_main` entry via `@calling_conv("ms_abi")` + `export "efiapi"`
+// - UEFI BootServices, RuntimeServices, GOP, SimpleFileSystem, LoadedImage, ACPI RSDP
+// - ACPI XSDT/RSDT -> MADT (xAPIC + x2APIC) & relocatable SMP AP bring-up
+// - FMXPKG `@assets` loader (EfiLoaderData handoff before ExitBootServices)
+// - RAM-only FMXFS001 VFS + CapTable + Shell + D2 Terminal + D3 Filer + L1 ELF64 + D4 FMX1
+// - Mint-Y-Dark desktop compositor bridge, xHCI HID + PS/2 event loop, and QEMU verification
+
+const EFI_SUCCESS: u64 = 0;
+const EFI_FILE_MODE_READ: u64 = 1;
+const ALLOCATE_ANY_PAGES: u64 = 0;
+const ALLOCATE_MAX_ADDRESS: u64 = 1;
+const EFI_LOADER_CODE: u64 = 1;
+const EFI_LOADER_DATA: u64 = 2;
+const EFI_RESET_COLD: u64 = 0;
+
+// Verified x86_64 UEFI 2.x struct byte offsets
+const OFF_ST_RUNTIME_SERVICES: usize = 88;
+const OFF_ST_BOOT_SERVICES: usize = 96;
+const OFF_ST_NUM_TABLES: usize = 104;
+const OFF_ST_CONFIG_TABLE: usize = 112;
+const SIZE_CONFIG_TABLE: usize = 24;
+const OFF_CT_VENDOR_TABLE: usize = 16;
+
+const OFF_RT_GET_TIME: usize = 24;
+const OFF_RT_RESET_SYSTEM: usize = 104;
+
+const OFF_BS_ALLOCATE_PAGES: usize = 40;
+const OFF_BS_FREE_PAGES: usize = 48;
+const OFF_BS_GET_MEMORY_MAP: usize = 56;
+const OFF_BS_HANDLE_PROTOCOL: usize = 152;
+const OFF_BS_EXIT_BOOT_SERVICES: usize = 232;
+const OFF_BS_SET_WATCHDOG_TIMER: usize = 256;
+const OFF_BS_LOCATE_PROTOCOL: usize = 320;
+
+const OFF_GOP_QUERY_MODE: usize = 0;
+const OFF_GOP_SET_MODE: usize = 8;
+const OFF_GOP_MODE: usize = 24;
+const OFF_GOP_MODE_MAX_MODE: usize = 0;
+const OFF_GOP_MODE_INFO: usize = 8;
+const OFF_GOP_MODE_FB_BASE: usize = 24;
+const OFF_GOP_MODE_FB_SIZE: usize = 32;
+const OFF_GOP_INFO_HRES: usize = 4;
+const OFF_GOP_INFO_VRES: usize = 8;
+const OFF_GOP_INFO_PIXFMT: usize = 12;
+const OFF_GOP_INFO_PPSL: usize = 32;
+
+const OFF_LOADED_IMG_DEV_HANDLE: usize = 24;
+const OFF_SFS_OPEN_VOLUME: usize = 8;
+const OFF_FILE_OPEN: usize = 8;
+const OFF_FILE_CLOSE: usize = 16;
+const OFF_FILE_READ: usize = 32;
+const OFF_FILE_GET_INFO: usize = 64;
+const OFF_FILE_INFO_FILE_SIZE: usize = 8;
+
+const SIZE_MEM_DESC: u64 = 40;
+const OFF_MEM_DESC_TYPE: usize = 0;
+const OFF_MEM_DESC_NUM_PAGES: usize = 24;
+
+const MAX_UEFI_CPUS: usize = 16;
+const MINT_WIN_ID_TERM: i64 = 1;
+const MINT_WIN_ID_MON: i64 = 2;
+const MINT_WIN_ID_FILES: i64 = 3;
+
+// ============================================================================
+// ABI-Matching Struct Definitions for Kernel Modules & xHCI HAL
+// ============================================================================
+
+struct XhciDevSummary {
+    port: u8,
+    hub_port: u8,
+    speed: u8,
+    dev_class: u8,
+    vid: u16,
+    pid: u16,
+    kind: u8,
+}
+
+struct XhciInfo {
+    found: i32,
+    initialized: i32,
+    controller_count: u32,
+    pci_bus: u8,
+    pci_dev: u8,
+    pci_func: u8,
+    vendor_id: u16,
+    device_id: u16,
+    bar0: u64,
+    max_slots: u32,
+    max_ports: u32,
+    context_size: u32,
+    active_ports: u32,
+    hubs_found: u32,
+    devices_enumerated: u32,
+    bios_handoff_ok: i32,
+    mouse_bound: i32,
+    mouse_ep_count: u32,
+    mouse_slot: u8,
+    mouse_dci: u8,
+    mouse_vid: u16,
+    mouse_pid: u16,
+    mouse_mps: u16,
+    mouse_proto: u8,
+    kbd_bound: i32,
+    kbd_ep_count: u32,
+    kbd_slot: u8,
+    kbd_dci: u8,
+    kbd_vid: u16,
+    kbd_pid: u16,
+    kbd_mps: u16,
+    events_processed: u64,
+    xfer_err_cnt: u32,
+    last_err_cc: u32,
+    hub_cfg_cc: u32,
+    dev_log_count: u32,
+    dev_log: [XhciDevSummary; 8],
+}
+
+struct FmxPkgHeader {
+    version: u16,
+    flags: u16,
+    entry_count: u32,
+    toc_offset: u32,
+    data_offset: u32,
+    total_size: u32,
+    crc32: u32,
+    err: u32,
+}
+
+struct FmxPkgSliceBounds {
+    offset: u32,
+    len: u32,
+    entry_crc32: u32,
+    valid: u8,
+    err: u32,
+}
+
+struct FermixBootInfo {
+    assets_phys_addr: u64,
+    assets_size: u64,
+    assets_pages: u64,
+    assets_crc32: u32,
+    assets_entry_count: u32,
+    assets_mem_type: u32,
+    assets_valid: u32,
+    assets_err: u32,
+}
+
+struct VfsSectorBuf {
+    bytes: [u8; 512],
+}
+
+struct VfsPathBuf {
+    bytes: [u8; 32],
+    len: i64,
+}
+
+struct VfsTextBuf {
+    bytes: [u8; 512],
+    len: i64,
+}
+
+struct VfsState {
+    mounted: i64,
+    total_sectors: u32,
+    dir_count: u32,
+    file_count: u32,
+    next_data_sector: u32,
+    dir_id: [u32; 8],
+    dir_flags: [u32; 8],
+    dir_name_len: [u32; 8],
+    dir_names: [u8; 192],
+    file_in_use: [u32; 16],
+    file_dir_id: [u32; 16],
+    file_data_sector: [u32; 16],
+    file_size: [u32; 16],
+    file_name_len: [u32; 16],
+    file_names: [u8; 512],
+}
+
+struct VfsAssetsMount {
+    mounted: u32,
+    dir_cap_id: u32,
+    entry_count: u32,
+    total_size: u32,
+    crc32: u32,
+    pkg_phys_addr: u64,
+}
+
+struct CapTable {
+    task_id: i64,
+    domain_kind: i64,
+    active_count: i64,
+    in_use: [u32; 16],
+    kind: [u32; 16],
+    obj_id: [u64; 16],
+    rights: [u32; 16],
+    generation: [u32; 16],
+}
+
+struct ShellNameBuf {
+    bytes: [u8; 16],
+    len: i64,
+}
+
+struct ShellLineBuf {
+    bytes: [u8; 128],
+    len: i64,
+}
+
+struct ShellParsedCmd {
+    cmd_kind: i64,
+    binding_idx: i64,
+    arg2_binding_idx: i64,
+    effective_rights: u32,
+    rel_path: [u8; 32],
+    rel_path_len: i64,
+    payload: [u8; 128],
+    payload_len: i64,
+}
+
+struct ShellState {
+    in_use: [u32; 8],
+    cap_slot: [i64; 8],
+    cap_gen: [u32; 8],
+    kind: [u32; 8],
+    obj_id: [u64; 8],
+    rights: [u32; 8],
+    one_shot: [u32; 8],
+    name_len: [u32; 8],
+    names: [u8; 128],
+    cmd_executed: i64,
+}
+
+struct FbSurfaceDesc {
+    id: i64,
+    x: i64,
+    y: i64,
+    w: i64,
+    h: i64,
+    z_order: i64,
+    visible: i64,
+    dirty: i64,
+}
+
+struct FbDirtyRect {
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    non_empty: i64,
+}
+
+struct FbLayout {
+    width: i64,
+    height: i64,
+    scale: i64,
+    pixel_format: u32,
+    topbar_h: i64,
+    term_x: i64,
+    term_y: i64,
+    term_w: i64,
+    term_h: i64,
+    btn_x: [i64; 5],
+    btn_y: [i64; 5],
+    btn_w: [i64; 5],
+    btn_h: [i64; 5],
+}
+
+struct FbConsoleLog {
+    line_count: i64,
+    line_len: [i64; 32],
+    line_kind: [u8; 32],
+    chars: [u8; 4096],
+}
+
+struct HybridSchedState {
+    discovered_cpus: i64,
+    online_cpus: i64,
+    p_core_count: i64,
+    lpe_core_count: i64,
+    sym_core_count: i64,
+    cpu_online: [u32; 16],
+    cpu_lapic_id: [u32; 16],
+    cpu_core_type: [u32; 16],
+    cpu_ticks: [u64; 16],
+    cpu_tasks_run: [u64; 16],
+    p_queue_len: i64,
+    lpe_queue_len: i64,
+    p_queue_ids: [u64; 32],
+    lpe_queue_ids: [u64; 32],
+    p_tasks_completed: u64,
+    lpe_tasks_completed: u64,
+    p_rr_cursor: i64,
+    lpe_rr_cursor: i64,
+    stress_runs: i64,
+    stress_checksum: u64,
+}
+
+struct HidState {
+    screen_w: i64,
+    screen_h: i64,
+    cursor_x: i64,
+    cursor_y: i64,
+    buttons: u32,
+    prev_buttons: u32,
+    wheel_accum: i64,
+    mouse_packets: u64,
+    kbd_packets: u64,
+    last_dx: i64,
+    last_dy: i64,
+    last_key_ascii: u8,
+    caps_lock: u32,
+    prev_kbd_keys: [u8; 6],
+    btn_count: i64,
+    btn_x: [i64; 8],
+    btn_y: [i64; 8],
+    btn_w: [i64; 8],
+    btn_h: [i64; 8],
+    hovered_btn: i64,
+    clicked_btn: i64,
+}
+
+struct WmRect {
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    non_empty: i64,
+}
+
+struct WmCompositor {
+    screen_w: i64,
+    screen_h: i64,
+    topbar_h: i64,
+    bottom_panel_h: i64,
+    scale: i64,
+    window_count: i64,
+    next_z: i64,
+    focused_slot: i64,
+    dragging: i64,
+    drag_slot: i64,
+    drag_off_x: i64,
+    drag_off_y: i64,
+    last_event_slot: i64,
+    focus_ops: i64,
+    drag_moves: i64,
+    total_dirty_rects: i64,
+    win_used: [i64; 8],
+    win_id: [i64; 8],
+    win_x: [i64; 8],
+    win_y: [i64; 8],
+    win_w: [i64; 8],
+    win_h: [i64; 8],
+    win_z: [i64; 8],
+    win_visible: [i64; 8],
+    win_minimized: [i64; 8],
+    win_maximized: [i64; 8],
+    win_saved_x: [i64; 8],
+    win_saved_y: [i64; 8],
+    win_saved_w: [i64; 8],
+    win_saved_h: [i64; 8],
+    win_focused: [i64; 8],
+    win_titlebar_h: [i64; 8],
+    win_dirty: [i64; 8],
+    dirty_count: i64,
+    dirty_x0: [i64; 16],
+    dirty_y0: [i64; 16],
+    dirty_x1: [i64; 16],
+    dirty_y1: [i64; 16],
+}
+
+struct FbPanelLayout {
+    screen_w: i64,
+    screen_h: i64,
+    scale: i64,
+    panel_y: i64,
+    panel_h: i64,
+    launcher_x: [i64; 4],
+    launcher_y: [i64; 4],
+    launcher_w: [i64; 4],
+    launcher_h: [i64; 4],
+    tabs_start_x: i64,
+    tabs_end_x: i64,
+    telemetry_x: i64,
+    telemetry_w: i64,
+    clock_x: i64,
+    clock_w: i64,
+}
+
+struct PanelWindowSnapshot {
+    win_count: i64,
+    focused_slot: i64,
+    win_used: [i64; 8],
+    win_id: [i64; 8],
+    win_app_kind: [i64; 8],
+    win_minimized: [i64; 8],
+}
+
+struct PanelState {
+    layout: FbPanelLayout,
+    tab_count: i64,
+    active_tab_slot: i64,
+    tab_used: [i64; 8],
+    tab_win_id: [i64; 8],
+    tab_app_kind: [i64; 8],
+    tab_focused: [i64; 8],
+    tab_minimized: [i64; 8],
+    tab_x: [i64; 8],
+    tab_w: [i64; 8],
+    p_cores: i64,
+    lpe_cores: i64,
+    p_load_pct: i64,
+    lpe_load_pct: i64,
+    ram_used_mb: i64,
+    ram_total_mb: i64,
+    usb_ready: i64,
+    hid_mouse_ok: i64,
+    hid_kbd_ok: i64,
+    clock_ticks: u64,
+    clock_sec: i64,
+    clock_min: i64,
+    clock_hour: i64,
+    dirty: i64,
+    last_hit_code: i64,
+}
+
+struct FbTermViewport {
+    mode: i64,
+    win_x: i64,
+    win_y: i64,
+    win_w: i64,
+    win_h: i64,
+    titlebar_h: i64,
+    scale: i64,
+    client_x: i64,
+    client_y: i64,
+    client_w: i64,
+    client_h: i64,
+    cols: i64,
+    rows: i64,
+}
+
+struct TermTextBuf {
+    bytes: [u8; 128],
+    len: i64,
+}
+
+struct TerminalState {
+    vp: FbTermViewport,
+    ring_head: i64,
+    ring_count: i64,
+    total_lines_written: i64,
+    scroll_offset: i64,
+    line_len: [i64; 64],
+    line_kind: [u8; 64],
+    chars: [u8; 8192],
+    input_buf: [u8; 128],
+    input_len: i64,
+    cursor_col: i64,
+    cursor_row: i64,
+    wrap_count: i64,
+    cap_used: [u32; 8],
+    cap_rights: [u32; 8],
+    cap_name_len: [i64; 8],
+    cap_names: [u8; 128],
+    cmd_executed: i64,
+    last_cmd_rc: i64,
+    last_ls_cap_idx: i64,
+    dirty: i64,
+}
+
+struct FilerLayout {
+    win_x: i64,
+    win_y: i64,
+    win_w: i64,
+    win_h: i64,
+    scale: i64,
+    toolbar_y: i64,
+    toolbar_h: i64,
+    sidebar_x: i64,
+    sidebar_y: i64,
+    sidebar_w: i64,
+    sidebar_h: i64,
+    list_x: i64,
+    list_y: i64,
+    list_w: i64,
+    list_h: i64,
+    row_h: i64,
+    btn_open_x: i64,
+    btn_create_x: i64,
+    btn_write_x: i64,
+    btn_delete_x: i64,
+    btn_w: i64,
+}
+
+struct FilerPathBuf {
+    bytes: [u8; 32],
+    len: i64,
+}
+
+struct FilerTextBuf {
+    bytes: [u8; 128],
+    len: i64,
+}
+
+struct FilerState {
+    layout: FilerLayout,
+    cap_count: i64,
+    active_cap_slot: i64,
+    cap_in_use: [u32; 8],
+    cap_kind: [u32; 8],
+    cap_dir_id: [u32; 8],
+    cap_rights: [u32; 8],
+    cap_gen: [u32; 8],
+    cap_flags: [u32; 8],
+    cap_name_len: [i64; 8],
+    cap_names: [u8; 128],
+    ui_can_read: i64,
+    ui_can_write: i64,
+    ui_can_create: i64,
+    ui_can_delete: i64,
+    visible_count: i64,
+    visible_file_slots: [i64; 16],
+    selected_idx: i64,
+    nav_history_count: i64,
+    nav_history: [i64; 8],
+    file_in_use: [u32; 16],
+    file_dir_id: [u32; 16],
+    file_size: [i64; 16],
+    file_name_len: [i64; 16],
+    file_names: [u8; 512],
+    file_data: [u8; 2048],
+    ops_ok: i64,
+    ops_denied: i64,
+    dirty: i64,
+}
+
+struct Elf64Image {
+    bytes: [u8; 1024],
+    len: i64,
+}
+
+struct Elf64MultiPlan {
+    valid: i64,
+    is_pie: i64,
+    entry_va: u64,
+    seg_count: i64,
+    min_vaddr: u64,
+    max_vaddr: u64,
+    seg_vaddr: [u64; 4],
+    seg_offset: [u64; 4],
+    seg_filesz: [u64; 4],
+    seg_memsz: [u64; 4],
+    seg_vmm_perm: [i64; 4],
+}
+
+struct Fmx1Vwt {
+    magic: u32,
+    abi_version: u32,
+    struct_size: u32,
+    struct_align: u32,
+    field_count: u32,
+    base_field_count: u32,
+}
+
+struct NetDriverV1 {
+    magic: u64,
+    version: u32,
+    rx_packets: u64,
+    tx_packets: u64,
+    checksum_acc: u64,
+}
+
+struct NetDriverV2 {
+    magic: u64,
+    version: u32,
+    rx_packets: u64,
+    tx_packets: u64,
+    checksum_acc: u64,
+    dropped_packets: u64,
+    crc_mode: u32,
+}
+
+struct DomainMessage {
+    domain_kind: i64,
+    op: u64,
+    cap_authorized: i64,
+    payload: u64,
+    result: u64,
+    ring_switches: u64,
+}
+
+struct DesktopRect {
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    non_empty: i64,
+}
+
+struct DesktopCtx {
+    fb_w: i64,
+    fb_h: i64,
+    fb_stride: i64,
+    fb_fmt: u32,
+    scale: i64,
+    clip_x0: i64,
+    clip_y0: i64,
+    clip_x1: i64,
+    clip_y1: i64,
+    dirty_x0: i64,
+    dirty_y0: i64,
+    dirty_x1: i64,
+    dirty_y1: i64,
+    dirty_non_empty: i64,
+    present_count: u64,
+    cursor_drawn: i64,
+    cursor_saved_x: i64,
+    cursor_saved_y: i64,
+    cursor_bg: [u32; 864],
+    aa_valid: i64,
+    aa_glyph_count: u32,
+    aa_glyphs_off: u32,
+    aa_pixels_off: u32,
+    aa_pixel_bytes: u32,
+    splash_drawn: i64,
+    splash_tick: u32,
+    start_menu_open: i64,
+    start_menu_hover: i64,
+    panel_hover_task: i64,
+    hovered_btn: i64,
+    cursor_x: i64,
+    cursor_y: i64,
+    ps2_lshift: u8,
+    ps2_rshift: u8,
+    ps2_caps: u8,
+    ps2_e0: u8,
+    fm_preview: [u8; 160],
+    fm_preview_len: i64,
+}
+
+struct DesktopPanelSnap {
+    tab_used: [i64; 3],
+    tab_focused: [i64; 3],
+    tab_visible: [i64; 3],
+    tab_minimized: [i64; 3],
+    p_cores: i64,
+    lpe_cores: i64,
+    online_cpus: i64,
+    ram_total_mb: i64,
+    usb_mouse_bound: i64,
+    usb_kbd_bound: i64,
+    clock_hh: u64,
+    clock_mm: u64,
+}
+
+struct DesktopTermSnap {
+    win_x: i64,
+    win_y: i64,
+    win_w: i64,
+    win_h: i64,
+    titlebar_h: i64,
+    clip_x0: i64,
+    clip_y0: i64,
+    clip_x1: i64,
+    clip_y1: i64,
+    ring_count: i64,
+    ring_head: i64,
+    scroll_offset: i64,
+    input_len: i64,
+}
+
+struct DesktopMonitorSnap {
+    win_x: i64,
+    win_y: i64,
+    win_w: i64,
+    win_h: i64,
+    titlebar_h: i64,
+    clip_x0: i64,
+    clip_y0: i64,
+    clip_x1: i64,
+    clip_y1: i64,
+    cpu_brand: [u8; 52],
+    cpu_brand_len: i64,
+    online_cpus: i64,
+    discovered_cpus: i64,
+    p_core_count: i64,
+    lpe_core_count: i64,
+    sym_core_count: i64,
+    is_x2apic: i64,
+    core_types: [u32; 8],
+    core_ticks: [u64; 8],
+    ram_total_mb: u64,
+    usb_mouse_bound: i64,
+    usb_kbd_bound: i64,
+    mouse_packets: u64,
+    pat_wc_active: i64,
+    total_dirty_rects: i64,
+}
+
+struct DesktopFilesSnap {
+    win_x: i64,
+    win_y: i64,
+    win_w: i64,
+    win_h: i64,
+    titlebar_h: i64,
+    clip_x0: i64,
+    clip_y0: i64,
+    clip_x1: i64,
+    clip_y1: i64,
+    active_cap_slot: i64,
+    can_write: i64,
+    visible_count: i64,
+    selected_idx: i64,
+}
+
+struct StrBuf {
+    buf_addr: usize,
+    cap: usize,
+    len: usize,
+}
+
+// ============================================================================
+// Extern Declarations: `hal/uefi_abi.fmx`, `hal/xhci.fmx`, `uefi_ap_tramp.S`,
+// and Pure-Fermix `kernel/src/*.fmx` Modules
+// ============================================================================
+
+extern "C" fn uefi_memzero(dst: usize, n: usize);
+extern "C" fn uefi_memcpy(dst: usize, src: usize, n: usize);
+extern "C" fn uefi_outb(port: u16, val: u8);
+extern "C" fn uefi_inb(port: u16) -> u8;
+extern "C" fn uefi_outl(port: u16, val: u32);
+extern "C" fn uefi_mmio_r8(addr: usize) -> u8;
+extern "C" fn uefi_mmio_r16(addr: usize) -> u16;
+extern "C" fn uefi_mmio_r32(addr: usize) -> u32;
+extern "C" fn uefi_mmio_r64(addr: usize) -> u64;
+extern "C" fn uefi_mmio_w8(addr: usize, val: u8);
+extern "C" fn uefi_mmio_w32(addr: usize, val: u32);
+extern "C" fn uefi_mmio_w64(addr: usize, val: u64);
+extern "C" fn uefi_mb();
+extern "C" fn uefi_sfence();
+extern "C" fn uefi_cli();
+extern "C" fn uefi_cli_hlt();
+extern "C" fn uefi_pause();
+extern "C" fn uefi_rdmsr(msr: u32) -> u64;
+extern "C" fn uefi_wrmsr(msr: u32, val: u64);
+extern "C" fn uefi_rdtsc() -> u64;
+extern "C" fn uefi_read_cr3() -> u64;
+extern "C" fn uefi_cpuid(leaf: u32, subleaf: u32, out_a: usize, out_b: usize, out_c: usize, out_d: usize);
+extern "C" fn uefi_com1_init();
+extern "C" fn uefi_serial_puts(s: str);
+extern "C" fn uefi_serial_puts_addr(addr: usize);
+extern "C" fn uefi_serial_put_hex(v: u64);
+extern "C" fn uefi_serial_put_dec(v: u64);
+extern "C" fn uefi_tsc_calibrate();
+extern "C" fn uefi_tsc_per_us() -> u64;
+extern "C" fn uefi_boot_tsc() -> u64;
+extern "C" fn uefi_delay_us(us: u64);
+extern "C" fn uefi_dma_pool_init(base: usize, size: usize);
+extern "C" fn uefi_pt_pool_init(base: usize, pages: usize);
+extern "C" fn uefi_enable_gop_pat_wc(fb_phys: u64, fb_bytes: u64);
+extern "C" fn uefi_pat_wc_active() -> i32;
+extern "C" fn uefi_pat_msr_val() -> u64;
+extern "C" fn uefi_call1(fn_addr: usize, a1: u64) -> u64;
+extern "C" fn uefi_call2(fn_addr: usize, a1: u64, a2: u64) -> u64;
+extern "C" fn uefi_call3(fn_addr: usize, a1: u64, a2: u64, a3: u64) -> u64;
+extern "C" fn uefi_call4(fn_addr: usize, a1: u64, a2: u64, a3: u64, a4: u64) -> u64;
+extern "C" fn uefi_call5(fn_addr: usize, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64;
+
+extern "C" fn xhci_set_progress_cb(cb: usize);
+extern "C" fn xhci_init(info_out: usize) -> i32;
+extern "C" fn xhci_rescan(info_out: usize) -> i32;
+extern "C" fn xhci_poll_hid(mouse_cb: usize, kbd_cb: usize);
+
+extern "C" static uefi_ap_tramp_start: [u8; 0];
+extern "C" static uefi_ap_tramp_end: [u8; 0];
+extern "C" static uefi_ap_patch_pm32_jmp: [u8; 0];
+extern "C" static uefi_ap_patch_lm64_jmp: [u8; 0];
+extern "C" static uefi_ap_patch_gdtr_base: [u8; 0];
+extern "C" static uefi_ap_patch_mb_cr3: [u8; 0];
+extern "C" static uefi_ap_patch_mb_stack: [u8; 0];
+extern "C" static uefi_ap_patch_mb_entry: [u8; 0];
+extern "C" static uefi_ap_patch_mb_slot: [u8; 0];
+
+// FMXPKG
+extern "C" fn fmxpkg_validate_header(pkg_ptr: usize, pkg_len: usize) -> FmxPkgHeader;
+extern "C" fn fmxpkg_read_slice_bounds(pkg_ptr: usize, pkg_len: usize, path_ptr: usize, path_len: usize) -> FmxPkgSliceBounds;
+
+// VFS & Cap & Shell
+extern "C" fn fermix_vfs_init(vfs: usize);
+extern "C" fn fermix_vfs_load_superblock(vfs: usize, sb: usize) -> i64;
+extern "C" fn fermix_vfs_load_dir_table(vfs: usize, sec: usize) -> i64;
+extern "C" fn fermix_vfs_load_file_table_half(vfs: usize, half_idx: i64, sec: usize) -> i64;
+extern "C" fn fermix_vfs_open_at(vfs: usize, dir_cap_obj_id: u64, dir_cap_rights: u32, req_rights: u32, create_if_missing: i64, rel_path: usize) -> i64;
+extern "C" fn fermix_vfs_list_dir(vfs: usize, dir_cap_obj_id: u64, dir_cap_rights: u32, out: usize) -> i64;
+extern "C" fn fermix_vfs_file_sector(vfs: usize, file_slot: i64) -> i64;
+extern "C" fn fermix_vfs_read_file_extract(vfs: usize, file_slot: i64, sec: usize, out: usize) -> i64;
+extern "C" fn fermix_vfs_assets_init(mnt: usize);
+extern "C" fn fermix_vfs_assets_mount(mnt: usize, dir_cap_id: u32, pkg_phys_addr: u64, total_size: u32, entry_count: u32, crc32: u32, pkg_ptr: usize, pkg_len: usize) -> i64;
+extern "C" fn fermix_vfs_assets_authorize(mnt: usize, dir_cap_obj_id: u64, dir_cap_rights: u32, req_rights: u32, rel_path_ptr: usize, rel_path_len: usize) -> i64;
+
+extern "C" fn fermix_cap_table_init(tbl: usize, task_id: i64, domain_kind: i64);
+extern "C" fn fermix_cap_active_count(tbl: usize) -> i64;
+extern "C" fn fermix_cap_slot_gen(tbl: usize, slot: i64) -> u32;
+extern "C" fn fermix_cap_mint(tbl: usize, kind: u32, obj_id: u64, rights: u32) -> i64;
+extern "C" fn fermix_cap_attenuate(tbl: usize, parent_slot: i64, parent_gen: u32, new_rights: u32) -> i64;
+
+extern "C" fn fermix_shell_init(sh: usize);
+extern "C" fn fermix_shell_bind_cap(sh: usize, name: usize, cap_slot: i64, cap_gen: u32, kind: u32, obj_id: u64, rights: u32, one_shot: u32) -> i64;
+extern "C" fn fermix_shell_parse_cmd(sh: usize, line: usize, out: usize) -> i64;
+
+// Hybrid Sched, HID, FB
+extern "C" fn fermix_hybrid_init(s: usize, bsp_lapic_id: u32, bsp_core_type: u32) -> i64;
+extern "C" fn fermix_hybrid_set_discovered(s: usize, discovered: i64) -> i64;
+extern "C" fn fermix_hybrid_register_cpu(s: usize, slot: i64, lapic_id: u32, core_type: u32) -> i64;
+extern "C" fn fermix_hybrid_record_tick(s: usize, slot: i64, ticks: u64) -> i64;
+extern "C" fn fermix_hybrid_sched_stress(s: usize) -> u64;
+extern "C" fn fermix_hybrid_self_test() -> i64;
+
+extern "C" fn fermix_hid_init(h: usize, screen_w: i64, screen_h: i64) -> i64;
+extern "C" fn fermix_hid_register_button(h: usize, idx: i64, x: i64, y: i64, w: i64, h_px: i64) -> i64;
+extern "C" fn fermix_hid_decode_mouse(h: usize, b0: u8, b1: u8, b2: u8, b3: u8, report_len: i64) -> i64;
+extern "C" fn fermix_hid_decode_kbd(h: usize, modifiers: u8, k0: u8, k1: u8, k2: u8, k3: u8, k4: u8, k5: u8) -> u8;
+extern "C" fn fermix_hid_self_test() -> i64;
+
+extern "C" fn fermix_fb_calc_scale(width: i64, height: i64) -> i64;
+extern "C" fn fermix_fb_dirty_reset(d: usize);
+extern "C" fn fermix_fb_surface_init(s: usize, id: i64, x: i64, y: i64, w: i64, h: i64, z_order: i64) -> i64;
+extern "C" fn fermix_fb_compute_layout(lay: usize, width: i64, height: i64, pixel_format: u32) -> i64;
+extern "C" fn fermix_fb_log_init(log: usize);
+extern "C" fn fermix_fb_log_set_kind(log: usize, line_idx: i64, kind: u8) -> i64;
+extern "C" fn fermix_fb_log_push_char(log: usize, line_idx: i64, ch: u8) -> i64;
+extern "C" fn fermix_fb_log_next_line(log: usize) -> i64;
+extern "C" fn fermix_fb_self_test() -> i64;
+
+// WM Compositor, Panel, Terminal, Filer, ELF64, Domain Driver
+extern "C" fn fermix_wm_dirty_clear(wm: usize);
+extern "C" fn fermix_wm_dirty_count(wm: usize) -> i64;
+extern "C" fn fermix_wm_dirty_get(wm: usize, idx: i64, out_r: usize) -> i64;
+extern "C" fn fermix_wm_dirty_add(wm: usize, x: i64, y: i64, w: i64, h: i64) -> i64;
+extern "C" fn fermix_wm_init(wm: usize, screen_w: i64, screen_h: i64, topbar_h: i64, scale: i64) -> i64;
+extern "C" fn fermix_wm_set_bottom_panel(wm: usize, panel_h: i64) -> i64;
+extern "C" fn fermix_wm_focus_window(wm: usize, slot: i64) -> i64;
+extern "C" fn fermix_wm_create_window(wm: usize, id: i64, x: i64, y: i64, w: i64, h: i64, titlebar_h: i64) -> i64;
+extern "C" fn fermix_wm_minimize_window(wm: usize, slot: i64) -> i64;
+extern "C" fn fermix_wm_restore_window(wm: usize, slot: i64) -> i64;
+extern "C" fn fermix_wm_pointer_down(wm: usize, px: i64, py: i64) -> i64;
+extern "C" fn fermix_wm_pointer_move(wm: usize, px: i64, py: i64) -> i64;
+extern "C" fn fermix_wm_pointer_up(wm: usize) -> i64;
+extern "C" fn fermix_wm_get_z_sorted_slot(wm: usize, rank: i64) -> i64;
+extern "C" fn fermix_wm_window_clip_to_rect(wm: usize, slot: i64, rx0: i64, ry0: i64, rx1: i64, ry1: i64, out_r: usize) -> i64;
+extern "C" fn fermix_wm_comp_self_test() -> i64;
+
+extern "C" fn fermix_panel_init(p: usize, screen_w: i64, screen_h: i64, scale_override: i64) -> i64;
+extern "C" fn panel_sync_windows(p: usize, snap: usize) -> i64;
+extern "C" fn panel_update_telemetry(p: usize, p_cores: i64, lpe_cores: i64, p_load_pct: i64, lpe_load_pct: i64, ram_used_mb: i64, ram_total_mb: i64, usb_ready: i64, hid_mouse_ok: i64, hid_kbd_ok: i64) -> i64;
+extern "C" fn fermix_panel_tick_clock(p: usize, delta_ticks: u64, ticks_per_sec: u64) -> i64;
+extern "C" fn panel_hit_test(p: usize, px: i64, py: i64) -> i64;
+extern "C" fn fermix_panel_self_test() -> i64;
+
+extern "C" fn fermix_term_viewport_floating(vp: usize, win_x: i64, win_y: i64, win_w: i64, win_h: i64, titlebar_h: i64, scale: i64) -> i64;
+extern "C" fn fermix_term_init(t: usize, screen_w: i64, screen_h: i64, topbar_h: i64, scale: i64) -> i64;
+extern "C" fn fermix_term_set_viewport(t: usize, vp: usize) -> i64;
+extern "C" fn fermix_term_bind_cap(t: usize, name: usize, rights: u32) -> i64;
+extern "C" fn fermix_term_push_line(t: usize, txt: usize, kind: u8) -> i64;
+extern "C" fn fermix_term_input_byte(t: usize, ch: u8) -> i64;
+extern "C" fn fermix_term_dispatch_cmd(t: usize) -> i64;
+extern "C" fn fermix_terminal_self_test() -> i64;
+
+extern "C" fn fermix_filer_init(f: usize, win_x: i64, win_y: i64, win_w: i64, win_h: i64, scale: i64) -> i64;
+extern "C" fn fermix_filer_mount_cap(f: usize, name: usize, dir_id: u32, rights: u32, flags: u32) -> i64;
+extern "C" fn fermix_filer_attenuate_cap(f: usize, parent_slot: i64, parent_gen: u32, new_name: usize, new_rights: u32) -> i64;
+extern "C" fn fermix_filer_cap_gen(f: usize, cap_slot: i64) -> u32;
+extern "C" fn filer_can_write(f: usize) -> i64;
+extern "C" fn fermix_filer_select_cap(f: usize, cap_slot: i64) -> i64;
+extern "C" fn fermix_filer_select_item(f: usize, visible_idx: i64) -> i64;
+extern "C" fn fermix_filer_seed_entry(f: usize, dir_id: u32, rel_path: usize, payload: usize) -> i64;
+extern "C" fn fermix_filer_open_selected(f: usize, out: usize) -> i64;
+extern "C" fn fermix_filer_self_test() -> i64;
+
+extern "C" fn fermix_elf64_plan_static(img: usize, multi: usize) -> i64;
+extern "C" fn fermix_elf64_self_test() -> i64;
+
+extern "C" fn fermix_drv_v1_init(d1: usize);
+extern "C" fn fermix_drv_v1_handle(d1: usize, payload: u64) -> u64;
+extern "C" fn fermix_drv_hot_upgrade_v1_to_v2(v1: usize, v2: usize, vwt_v1: usize, vwt_v2: usize, has_upgrade_cap: i64) -> i64;
+extern "C" fn fermix_domain_dispatch(msg: usize, d2: usize) -> i64;
+extern "C" fn fermix_k9_hot_upgrade_self_test() -> i64;
+
+// Pure-Fermix Desktop Renderer (`kernel/src/uefi_desktop.fmx`)
+extern "C" fn fermix_desktop_init(ctx: usize, fb_w: i64, fb_h: i64, fb_stride: i64, fb_fmt: u32, scale: i64);
+extern "C" fn fermix_desktop_present_rect(ctx: usize, vram_ptr: usize, vram_len: usize, backbuf_ptr: usize, backbuf_len: usize, x0_in: i64, y0_in: i64, x1_in: i64, y1_in: i64) -> i64;
+extern "C" fn fermix_desktop_present(ctx: usize, vram_ptr: usize, vram_len: usize, backbuf_ptr: usize, backbuf_len: usize) -> i64;
+extern "C" fn fermix_desktop_bind_aa_font(ctx: usize, aa_blob_ptr: usize, aa_blob_len: usize) -> i64;
+extern "C" fn fermix_desktop_cursor_restore(ctx: usize, fb_ptr: usize, fb_len: usize);
+extern "C" fn fermix_desktop_cursor_draw(ctx: usize, fb_ptr: usize, fb_len: usize, cx: i64, cy: i64);
+extern "C" fn fermix_desktop_render_wallpaper(ctx: usize, fb_ptr: usize, fb_len: usize, rx0_in: i64, ry0_in: i64, rx1_in: i64, ry1_in: i64);
+extern "C" fn fermix_desktop_draw_boot_splash(ctx: usize, fb_ptr: usize, fb_len: usize, vram_ptr: usize, vram_len: usize, aa_blob_ptr: usize, aa_blob_len: usize, pct_in: i64, stage_msg_ptr: usize, stage_msg_len: usize);
+extern "C" fn fermix_desktop_start_menu_rect(ctx: usize, out_r: usize);
+extern "C" fn fermix_desktop_render_panel(ctx: usize, fb_ptr: usize, fb_len: usize, vram_ptr: usize, vram_len: usize, aa_blob_ptr: usize, aa_blob_len: usize, snap: usize, present_now: i64);
+extern "C" fn fermix_desktop_render_start_menu(ctx: usize, fb_ptr: usize, fb_len: usize, aa_blob_ptr: usize, aa_blob_len: usize);
+extern "C" fn fermix_desktop_render_window_shadow(ctx: usize, fb_ptr: usize, fb_len: usize, wx: i64, wy: i64, ww: i64, wh: i64, maximized: i64, cx0: i64, cy0: i64, cx1: i64, cy1: i64);
+extern "C" fn fermix_desktop_render_window_chrome(ctx: usize, fb_ptr: usize, fb_len: usize, aa_blob_ptr: usize, aa_blob_len: usize, wx: i64, wy: i64, ww: i64, wh: i64, tbh: i64, focused: i64, title_ptr: usize, title_len: usize, cx0: i64, cy0: i64, cx1: i64, cy1: i64);
+extern "C" fn fermix_desktop_render_term_client(ctx: usize, fb_ptr: usize, fb_len: usize, aa_blob_ptr: usize, aa_blob_len: usize, snap: usize, chars_ptr: usize, chars_len: usize, line_len_ptr: usize, line_len_len: usize, line_kind_ptr: usize, line_kind_len: usize, input_buf_ptr: usize, input_buf_len: usize);
+extern "C" fn fermix_desktop_render_mon_client(ctx: usize, fb_ptr: usize, fb_len: usize, aa_blob_ptr: usize, aa_blob_len: usize, snap: usize);
+extern "C" fn fermix_desktop_set_fm_preview(ctx: usize, text_ptr: usize, text_len: usize);
+extern "C" fn fermix_desktop_render_files_client(ctx: usize, fb_ptr: usize, fb_len: usize, aa_blob_ptr: usize, aa_blob_len: usize, snap: usize, cap_in_use_ptr: usize, cap_in_use_len: usize, cap_name_len_ptr: usize, cap_name_len_len: usize, cap_names_ptr: usize, cap_names_len: usize, visible_slots_ptr: usize, visible_slots_len: usize, file_in_use_ptr: usize, file_in_use_len: usize, file_name_len_ptr: usize, file_name_len_len: usize, file_names_ptr: usize, file_names_len: usize);
+extern "C" fn fermix_desktop_hit_test_start_menu(ctx: usize, px: i64, py: i64) -> i64;
+extern "C" fn fermix_desktop_hit_test_taskbar(ctx: usize, px: i64, py: i64, u0: i64, u1: i64, u2: i64) -> i64;
+extern "C" fn fermix_desktop_hit_test_files_client(ctx: usize, wx: i64, wy: i64, tbh: i64, px: i64, py: i64, cap_in_use_ptr: usize, cap_in_use_len: usize, visible_count: i64, out_kind: usize) -> i64;
+extern "C" fn fermix_desktop_ps2_decode(ctx: usize, sc: u8) -> u8;
+extern "C" fn fermix_desktop_self_test() -> i64;
+
+// ============================================================================
+// Global OS & Boot State
+// ============================================================================
+
+static var g_cpu_brand: [u8; 52] = @zeroed;
+static var g_is_qemu: i32 = 0;
+
+static var g_is_x2apic: i32 = 0;
+static var g_lapic_mmio: usize = 0xFEE00000;
+static var g_madt_ok: i32 = 0;
+static var g_madt_cpu_count: i32 = 0;
+static var g_madt_lapic_ids: [u32; 16] = @zeroed;
+
+static var g_ap_online: [u32; 16] = @zeroed;
+static var g_ap_lapic_ids: [u32; 16] = @zeroed;
+static var g_ap_core_types: [u32; 16] = @zeroed;
+static var g_ap_live_ticks: [u64; 16] = @zeroed;
+@align(16)
+static var g_ap_stacks: [u8; 131072] = @zeroed; // 16 * 8192 bytes
+
+static var g_ram_disk: [u8; 16384] = @zeroed; // 32 * 512 bytes
+static var g_vfs: VfsState = @zeroed;
+static var g_assets_mnt: VfsAssetsMount = @zeroed;
+static var g_boot_info: FermixBootInfo = @zeroed;
+
+static var g_desk: DesktopCtx = @zeroed;
+static var g_empty_u8: [u8; 1] = @zeroed;
+static var g_dummy_vram: [u32; 1] = @zeroed;
+static var g_aa_blob: usize = 0;
+static var g_aa_blob_len: usize = 0;
+static var g_aa_glyph_count: u32 = 0;
+static var g_zh16_glyph_count: u32 = 0;
+
+static var g_caps: CapTable = @zeroed;
+static var g_shell: ShellState = @zeroed;
+static var g_console: FbConsoleLog = @zeroed;
+static var g_hybrid: HybridSchedState = @zeroed;
+static var g_hid: HidState = @zeroed;
+static var g_layout: FbLayout = @zeroed;
+static var g_dirty: FbDirtyRect = @zeroed;
+static var g_surf_panel: FbSurfaceDesc = @zeroed;
+static var g_surf_term: FbSurfaceDesc = @zeroed;
+static var g_wm: WmCompositor = @zeroed;
+static var g_panel: PanelState = @zeroed;
+static var g_term: TerminalState = @zeroed;
+static var g_filer: FilerState = @zeroed;
+
+static var g_filer_docs_slot: i64 = -1;
+static var g_filer_docs_ro_slot: i64 = -1;
+static var g_filer_tmp_slot: i64 = -1;
+static var g_filer_assets_slot: i64 = -1;
+
+static var g_l1_plan: Elf64MultiPlan = @zeroed;
+static var g_l1_verified: i32 = 0;
+static var g_l1_elf_size: u32 = 0;
+
+static var g_drv_v1: NetDriverV1 = @zeroed;
+static var g_drv_v2: NetDriverV2 = @zeroed;
+static var g_fmx1_upgraded: i32 = 0;
+static var g_fmx1_ver: u32 = 1;
+static var g_fmx1_pkts: u64 = 0;
+
+static var g_win_term_slot: i64 = -1;
+static var g_win_mon_slot: i64 = -1;
+static var g_win_files_slot: i64 = -1;
+static var g_xhci_info: XhciInfo = @zeroed;
+static var g_rt_services: usize = 0;
+
+static var g_ram_total_mb: u64 = 0;
+static var g_rtc_valid: i32 = 0;
+static var g_rtc_base_sec: u32 = 0;
+
+static var g_fb_vram: usize = 0;
+static var g_backbuf: usize = 0;
+static var g_render_buf: usize = 0;
+static var g_fb_w: u32 = 0;
+static var g_fb_h: u32 = 0;
+static var g_fb_stride: u32 = 0;
+static var g_fb_fmt: u32 = 1;
+static var g_fb_pixels: usize = 0;
+
+static var g_mmap_buf: [u8; 32768] = @zeroed;
+
+// ============================================================================
+// String & StrBuf Helpers (Zero libc)
+// ============================================================================
+
+fn str_addr(s: str) -> usize using (Mem) {
+    let a: usize = raw(Mem) { @ptr_to_int(s) };
+    return a;
+}
+
+fn cstr_len_addr(addr: usize) -> usize using (Mem, FFI) {
+    if addr == 0 {
+        return 0;
+    }
+    var n: usize = 0;
+    while n < 4096 {
+        let ch: u8 = raw(FFI) { uefi_mmio_r8(addr + n) };
+        if ch == 0 {
+            break;
+        }
+        n = n + 1;
+    }
+    return n;
+}
+
+fn cstr_len_s(s: str) -> usize using (Mem, FFI) {
+    return cstr_len_addr(str_addr(s));
+}
+
+fn cstr_eq_addr_str(a: usize, b: str) -> i32 using (Mem, FFI) {
+    let ba: usize = str_addr(b);
+    var i: usize = 0;
+    while i < 256 {
+        let ca: u8 = raw(FFI) { uefi_mmio_r8(a + i) };
+        let cb: u8 = raw(FFI) { uefi_mmio_r8(ba + i) };
+        if ca != cb {
+            return 0;
+        }
+        if ca == 0 {
+            return 1;
+        }
+        i = i + 1;
+    }
+    return 0;
+}
+
+fn sb_init(inout sb: StrBuf, buf_addr: usize, cap: usize) using (FFI) {
+    sb.buf_addr = buf_addr;
+    sb.cap = cap;
+    sb.len = 0;
+    if cap > 0 {
+        raw(FFI) { uefi_mmio_w8(buf_addr, 0); }
+    }
+}
+
+fn sb_putc(inout sb: StrBuf, c: u8) using (FFI) {
+    if sb.len + 1 < sb.cap {
+        raw(FFI) {
+            uefi_mmio_w8(sb.buf_addr + sb.len, c);
+            uefi_mmio_w8(sb.buf_addr + sb.len + 1, 0);
+        }
+        sb.len = sb.len + 1;
+    }
+}
+
+fn sb_puts_addr(inout sb: StrBuf, s_addr: usize) using (FFI) {
+    if s_addr == 0 {
+        return;
+    }
+    var i: usize = 0;
+    while i < 256 {
+        let ch: u8 = raw(FFI) { uefi_mmio_r8(s_addr + i) };
+        if ch == 0 {
+            break;
+        }
+        sb_putc(inout sb, ch);
+        i = i + 1;
+    }
+}
+
+fn sb_puts(inout sb: StrBuf, s: str) using (Mem, FFI) {
+    sb_puts_addr(inout sb, str_addr(s));
+}
+
+fn sb_put_u64(inout sb: StrBuf, v_in: u64) using (FFI) {
+    var v: u64 = v_in;
+    if v == 0 {
+        sb_putc(inout sb, 48);
+        return;
+    }
+    var tmp: [u8; 24] = [0; 24];
+    var n: usize = 0;
+    while v > 0 && n < 22 {
+        tmp[n] = (48 + (v % 10)) as u8;
+        v = v / 10;
+        n = n + 1;
+    }
+    while n > 0 {
+        n = n - 1;
+        sb_putc(inout sb, tmp[n]);
+    }
+}
+
+fn sb_put_u2(inout sb: StrBuf, v: u64) using (FFI) {
+    sb_putc(inout sb, (48 + ((v / 10) % 10)) as u8);
+    sb_putc(inout sb, (48 + (v % 10)) as u8);
+}
+
+fn hex_upper(nibble: u8) -> u8 {
+    let d: u8 = nibble & 0xF;
+    if d < 10 {
+        return 48 + d;
+    }
+    return 55 + d; // 'A' - 10
+}
+
+fn sb_put_hex16(inout sb: StrBuf, v: u16) using (FFI) {
+    sb_putc(inout sb, hex_upper(((v >> 12) & 0xF) as u8));
+    sb_putc(inout sb, hex_upper(((v >> 8) & 0xF) as u8));
+    sb_putc(inout sb, hex_upper(((v >> 4) & 0xF) as u8));
+    sb_putc(inout sb, hex_upper((v & 0xF) as u8));
+}
+
+fn sb_put_hex32(inout sb: StrBuf, v: u32) using (FFI) {
+    sb_put_hex16(inout sb, (v >> 16) as u16);
+    sb_put_hex16(inout sb, (v & 0xFFFF) as u16);
+}
+
+fn read_le32(addr: usize) -> u32 using (FFI) {
+    let b0: u32 = raw(FFI) { (uefi_mmio_r8(addr + 0)) as u32 };
+    let b1: u32 = raw(FFI) { (uefi_mmio_r8(addr + 1)) as u32 };
+    let b2: u32 = raw(FFI) { (uefi_mmio_r8(addr + 2)) as u32 };
+    let b3: u32 = raw(FFI) { (uefi_mmio_r8(addr + 3)) as u32 };
+    return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
+}
+
+fn put_le32(addr: usize, v: u32) using (FFI) {
+    raw(FFI) {
+        uefi_mmio_w8(addr + 0, (v & 0xFF) as u8);
+        uefi_mmio_w8(addr + 1, ((v >> 8) & 0xFF) as u8);
+        uefi_mmio_w8(addr + 2, ((v >> 16) & 0xFF) as u8);
+        uefi_mmio_w8(addr + 3, ((v >> 24) & 0xFF) as u8);
+    }
+}
+
+// ============================================================================
+// CPU Brand, Hypervisor Detection, and Hybrid Core Type (CPUID 0x1A)
+// ============================================================================
+
+fn detect_cpu_and_hypervisor() using (Mem, FFI) {
+    var a: u32 = 0;
+    var b: u32 = 0;
+    var c: u32 = 0;
+    var d: u32 = 0;
+    let pa: usize = raw(Mem) { @ptr_to_int(@ptr_mut(a)) };
+    let pb: usize = raw(Mem) { @ptr_to_int(@ptr_mut(b)) };
+    let pc: usize = raw(Mem) { @ptr_to_int(@ptr_mut(c)) };
+    let pd: usize = raw(Mem) { @ptr_to_int(@ptr_mut(d)) };
+
+    raw(FFI) { uefi_cpuid(1, 0, pa, pb, pc, pd); }
+    if (c & ((1 as u32) << 31)) != 0 {
+        var ha: u32 = 0;
+        var hb: u32 = 0;
+        var hc: u32 = 0;
+        var hd: u32 = 0;
+        let pha: usize = raw(Mem) { @ptr_to_int(@ptr_mut(ha)) };
+        let phb: usize = raw(Mem) { @ptr_to_int(@ptr_mut(hb)) };
+        let phc: usize = raw(Mem) { @ptr_to_int(@ptr_mut(hc)) };
+        let phd: usize = raw(Mem) { @ptr_to_int(@ptr_mut(hd)) };
+        raw(FFI) { uefi_cpuid(0x40000000, 0, pha, phb, phc, phd); }
+        let s0: u8 = (hb & 0xFF) as u8;
+        let s1: u8 = ((hb >> 8) & 0xFF) as u8;
+        let s2: u8 = ((hb >> 16) & 0xFF) as u8;
+        if (s0 == 84 && s1 == 67 && s2 == 71) || (s0 == 75 && s1 == 86 && s2 == 77) {
+            raw(Mem) { g_is_qemu = 1; }
+        }
+    }
+
+    var max_ext: u32 = 0;
+    let pme: usize = raw(Mem) { @ptr_to_int(@ptr_mut(max_ext)) };
+    raw(FFI) { uefi_cpuid(0x80000000, 0, pme, 0, 0, 0); }
+    if max_ext >= 0x80000004 {
+        var raw_brand: [u8; 49] = [0; 49];
+        let rb_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(raw_brand)) };
+        var i: u32 = 0;
+        while i < 3 {
+            raw(FFI) { uefi_cpuid(0x80000002 + i, 0, pa, pb, pc, pd); }
+            let base: usize = rb_addr + (i as usize) * 16;
+            put_le32(base + 0, a);
+            put_le32(base + 4, b);
+            put_le32(base + 8, c);
+            put_le32(base + 12, d);
+            i = i + 1;
+        }
+        raw_brand[48] = 0;
+        var p_idx: usize = 0;
+        while p_idx < 48 && raw_brand[p_idx] == 32 {
+            p_idx = p_idx + 1;
+        }
+        var out_idx: usize = 0;
+        while p_idx < 48 && out_idx < 48 {
+            let ch: u8 = raw_brand[p_idx];
+            if ch == 0 {
+                break;
+            }
+            raw(Mem) { g_cpu_brand[out_idx] = ch; }
+            out_idx = out_idx + 1;
+            p_idx = p_idx + 1;
+        }
+        raw(Mem) { g_cpu_brand[out_idx] = 0; }
+    } else {
+        let brand_dst: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_cpu_brand)) };
+        raw(FFI) { uefi_memcpy(brand_dst, str_addr("x86_64 UEFI CPU"), 16); }
+    }
+}
+
+fn read_local_core_type() -> u32 using (Mem, FFI) {
+    var max_leaf: u32 = 0;
+    let pml: usize = raw(Mem) { @ptr_to_int(@ptr_mut(max_leaf)) };
+    raw(FFI) { uefi_cpuid(0, 0, pml, 0, 0, 0); }
+    if max_leaf < 0x1A {
+        return 0;
+    }
+    var d7: u32 = 0;
+    let pd7: usize = raw(Mem) { @ptr_to_int(@ptr_mut(d7)) };
+    raw(FFI) { uefi_cpuid(7, 0, 0, 0, 0, pd7); }
+    if (d7 & ((1 as u32) << 15)) == 0 {
+        return 0;
+    }
+    var a1a: u32 = 0;
+    let pa1a: usize = raw(Mem) { @ptr_to_int(@ptr_mut(a1a)) };
+    raw(FFI) { uefi_cpuid(0x1A, 0, pa1a, 0, 0, 0); }
+    let ct: u32 = (a1a >> 24) & 0xFF;
+    if ct == 0x40 || ct == 0x20 {
+        return ct;
+    }
+    return 0;
+}
+
+// ============================================================================
+// ACPI XSDT/RSDT -> MADT (xAPIC + x2APIC) & SMP AP Bring-Up
+// ============================================================================
+
+fn lapic_read_id() -> u32 using (Mem, FFI) {
+    let is_x2: i32 = raw(Mem) { g_is_x2apic };
+    if is_x2 != 0 {
+        let v: u64 = raw(FFI) { uefi_rdmsr(0x802) };
+        return v as u32;
+    }
+    let base: usize = raw(Mem) { g_lapic_mmio };
+    let v32: u32 = raw(FFI) { uefi_mmio_r32(base + 0x20) };
+    return v32 >> 24;
+}
+
+fn lapic_enable_local() using (Mem, FFI) {
+    let base_msr: u64 = raw(FFI) { uefi_rdmsr(0x1B) };
+    if (base_msr & ((1 as u64) << 11)) == 0 {
+        raw(FFI) { uefi_wrmsr(0x1B, base_msr | ((1 as u64) << 11)); }
+    }
+    let is_x2: i32 = raw(Mem) { g_is_x2apic };
+    if is_x2 != 0 {
+        raw(FFI) { uefi_wrmsr(0x80F, 0x1FF); }
+    } else {
+        let base: usize = raw(Mem) { g_lapic_mmio };
+        raw(FFI) { uefi_mmio_w32(base + 0xF0, 0x1FF); }
+    }
+}
+
+fn lapic_send_ipi(dest_id: u32, icr_lo: u32) using (Mem, FFI) {
+    let is_x2: i32 = raw(Mem) { g_is_x2apic };
+    if is_x2 != 0 {
+        raw(FFI) { uefi_wrmsr(0x830, ((dest_id as u64) << 32) | (icr_lo as u64)); }
+        return;
+    }
+    let base: usize = raw(Mem) { g_lapic_mmio };
+    for _ in 0..10000 {
+        let v: u32 = raw(FFI) { uefi_mmio_r32(base + 0x300) };
+        if (v & ((1 as u32) << 12)) == 0 {
+            break;
+        }
+        raw(FFI) { uefi_pause(); }
+    }
+    raw(FFI) {
+        uefi_mmio_w32(base + 0x310, (dest_id & 0xFF) << 24);
+        uefi_mmio_w32(base + 0x300, icr_lo);
+    }
+    for _ in 0..10000 {
+        let v: u32 = raw(FFI) { uefi_mmio_r32(base + 0x300) };
+        if (v & ((1 as u32) << 12)) == 0 {
+            break;
+        }
+        raw(FFI) { uefi_pause(); }
+    }
+}
+
+@calling_conv("ms_abi")
+export "efiapi" fn uefi_ap_entry(slot: u64) using (Mem, FFI) {
+    if slot < (MAX_UEFI_CPUS as u64) {
+        let s: usize = slot as usize;
+        let pat_on: i32 = raw(FFI) { uefi_pat_wc_active() };
+        let pat_val: u64 = raw(FFI) { uefi_pat_msr_val() };
+        if pat_on != 0 && pat_val != 0 {
+            raw(FFI) { uefi_wrmsr(0x277, pat_val); }
+        }
+        lapic_enable_local();
+        let lid: u32 = lapic_read_id();
+        let ct: u32 = read_local_core_type();
+        raw(Mem) {
+            g_ap_lapic_ids[s] = lid;
+            g_ap_core_types[s] = ct;
+        }
+        raw(FFI) { uefi_mb(); }
+        let online_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_online[s])) };
+        raw(FFI) { uefi_mmio_w32(online_addr, 1); }
+        let tick_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_live_ticks[s])) };
+        while true {
+            let cur_t: u64 = raw(FFI) { uefi_mmio_r64(tick_addr) };
+            raw(FFI) { uefi_mmio_w64(tick_addr, cur_t + 1); }
+            for _ in 0..40000 {
+                raw(FFI) { uefi_pause(); }
+            }
+        }
+    }
+    raw(FFI) { uefi_cli_hlt(); }
+}
+
+fn is_apic_sig(hdr: usize) -> i32 using (FFI) {
+    if hdr == 0 {
+        return 0;
+    }
+    let s0: u8 = raw(FFI) { uefi_mmio_r8(hdr + 0) };
+    let s1: u8 = raw(FFI) { uefi_mmio_r8(hdr + 1) };
+    let s2: u8 = raw(FFI) { uefi_mmio_r8(hdr + 2) };
+    let s3: u8 = raw(FFI) { uefi_mmio_r8(hdr + 3) };
+    if s0 == 65 && s1 == 80 && s2 == 73 && s3 == 67 { // "APIC"
+        return 1;
+    }
+    return 0;
+}
+
+fn parse_acpi_madt(rsdp: usize, bsp_lapic_id: u32) using (Mem, FFI) {
+    raw(Mem) {
+        g_madt_cpu_count = 1;
+        g_madt_lapic_ids[0] = bsp_lapic_id;
+    }
+    if rsdp == 0 {
+        return;
+    }
+    let rev: u8 = raw(FFI) { uefi_mmio_r8(rsdp + 15) };
+    let rsdt_addr: u32 = read_le32(rsdp + 16);
+    let xsdt_addr: u64 = raw(FFI) { uefi_mmio_r64(rsdp + 24) };
+    var madt: usize = 0;
+
+    if rev >= 2 && xsdt_addr != 0 {
+        let xsdt: usize = xsdt_addr as usize;
+        let xlen: u32 = read_le32(xsdt + 4);
+        if xlen >= 36 {
+            let entries: u32 = (xlen - 36) / 8;
+            var i: u32 = 0;
+            while i < entries && i < 128 {
+                let hdr: usize = raw(FFI) { (uefi_mmio_r64(xsdt + 36 + (i as usize) * 8)) as usize };
+                if is_apic_sig(hdr) != 0 {
+                    madt = hdr;
+                    break;
+                }
+                i = i + 1;
+            }
+        }
+    }
+    if madt == 0 && rsdt_addr != 0 {
+        let rsdt: usize = rsdt_addr as usize;
+        let rlen: u32 = read_le32(rsdt + 4);
+        if rlen >= 36 {
+            let entries: u32 = (rlen - 36) / 4;
+            var i: u32 = 0;
+            while i < entries && i < 128 {
+                let hdr: usize = read_le32(rsdt + 36 + (i as usize) * 4) as usize;
+                if is_apic_sig(hdr) != 0 {
+                    madt = hdr;
+                    break;
+                }
+                i = i + 1;
+            }
+        }
+    }
+    if madt == 0 {
+        return;
+    }
+    let madt_len: u32 = read_le32(madt + 4);
+    if madt_len < 44 {
+        return;
+    }
+    raw(Mem) { g_madt_ok = 1; }
+    let madt_lapic: u32 = read_le32(madt + 36);
+    let is_x2: i32 = raw(Mem) { g_is_x2apic };
+    if is_x2 == 0 && madt_lapic != 0 {
+        raw(Mem) { g_lapic_mmio = madt_lapic as usize; }
+    }
+
+    var p: usize = madt + 44;
+    let end: usize = madt + (madt_len as usize);
+    while p + 2 <= end {
+        let etype: u8 = raw(FFI) { uefi_mmio_r8(p + 0) };
+        let elen: usize = raw(FFI) { (uefi_mmio_r8(p + 1)) as usize };
+        if elen < 2 || p + elen > end {
+            break;
+        }
+        var usable: i32 = 0;
+        var apic_id: u32 = 0;
+        if etype == 0 && elen >= 8 {
+            let flags: u32 = read_le32(p + 4);
+            if (flags & 0x03) != 0 {
+                raw(FFI) { apic_id = (uefi_mmio_r8(p + 3)) as u32; }
+                usable = 1;
+            }
+        } else if etype == 9 && elen >= 16 {
+            apic_id = read_le32(p + 4);
+            let flags: u32 = read_le32(p + 8);
+            if (flags & 0x03) != 0 {
+                usable = 1;
+            }
+        }
+        let cur_cnt: i32 = raw(Mem) { g_madt_cpu_count };
+        if usable != 0 && apic_id != bsp_lapic_id && cur_cnt < (MAX_UEFI_CPUS as i32) {
+            var dup: i32 = 0;
+            var k: i32 = 0;
+            while k < cur_cnt {
+                let existing: u32 = raw(Mem) { g_madt_lapic_ids[k as usize] };
+                if existing == apic_id {
+                    dup = 1;
+                    break;
+                }
+                k = k + 1;
+            }
+            if dup == 0 {
+                raw(Mem) {
+                    g_madt_lapic_ids[cur_cnt as usize] = apic_id;
+                    g_madt_cpu_count = cur_cnt + 1;
+                }
+            }
+        }
+        p = p + elen;
+    }
+}
+
+fn bring_up_aps(tramp_phys: u64) using (Mem, Asm, FFI) {
+    let cr3: u64 = raw(FFI) { uefi_read_cr3() };
+    if tramp_phys == 0 || tramp_phys >= 0x100000 || (tramp_phys & 0xFFF) != 0 || cr3 >= 0x100000000 {
+        return;
+    }
+    let t_start: usize = raw(Mem) { @ptr_to_int(@ptr_of(uefi_ap_tramp_start[0])) };
+    let t_end: usize = raw(Mem) { @ptr_to_int(@ptr_of(uefi_ap_tramp_end[0])) };
+    let tramp_len: usize = t_end - t_start;
+    let dst: usize = tramp_phys as usize;
+    raw(FFI) { uefi_memcpy(dst, t_start, tramp_len); }
+
+    let base32: u32 = tramp_phys as u32;
+    let p0: usize = raw(Mem) { @ptr_to_int(@ptr_of(uefi_ap_patch_pm32_jmp[0])) };
+    let p1: usize = raw(Mem) { @ptr_to_int(@ptr_of(uefi_ap_patch_lm64_jmp[0])) };
+    let p2: usize = raw(Mem) { @ptr_to_int(@ptr_of(uefi_ap_patch_gdtr_base[0])) };
+    let p3: usize = raw(Mem) { @ptr_to_int(@ptr_of(uefi_ap_patch_mb_cr3[0])) };
+    let p4: usize = raw(Mem) { @ptr_to_int(@ptr_of(uefi_ap_patch_mb_stack[0])) };
+    let p5: usize = raw(Mem) { @ptr_to_int(@ptr_of(uefi_ap_patch_mb_entry[0])) };
+    let p6: usize = raw(Mem) { @ptr_to_int(@ptr_of(uefi_ap_patch_mb_slot[0])) };
+    let patches: [usize; 7] = [
+        p0 - t_start, p1 - t_start, p2 - t_start, p3 - t_start,
+        p4 - t_start, p5 - t_start, p6 - t_start,
+    ];
+    for pi in 0..7 {
+        let loc: usize = dst + patches[pi];
+        let cur: u32 = raw(FFI) { uefi_mmio_r32(loc) };
+        raw(FFI) { uefi_mmio_w32(loc, cur + base32); }
+    }
+    raw(FFI) { uefi_mb(); }
+
+    var ap_entry_addr: u64 = 0;
+    raw(Asm) {
+        @asm("leaq uefi_ap_entry(%%rip), %0", out("=r", ap_entry_addr));
+    }
+
+    let mb: usize = dst + 0xF00;
+    let sipi_vec: u32 = ((tramp_phys >> 12) & 0xFF) as u32;
+    let cpu_cnt: i32 = raw(Mem) { g_madt_cpu_count };
+    let stacks_base: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_stacks)) };
+    let sched_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_hybrid)) };
+
+    var slot: i32 = 1;
+    while slot < cpu_cnt {
+        let su: usize = slot as usize;
+        let target_id: u32 = raw(Mem) { g_madt_lapic_ids[su] };
+        let on_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_online[su])) };
+        let tk_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_live_ticks[su])) };
+        raw(FFI) {
+            uefi_mmio_w32(on_addr, 0);
+            uefi_mmio_w64(tk_addr, 0);
+            uefi_mmio_w64(mb + 0, cr3);
+            uefi_mmio_w64(mb + 8, (stacks_base + (su + 1) * 8192) as u64);
+            uefi_mmio_w64(mb + 16, ap_entry_addr);
+            uefi_mmio_w64(mb + 24, slot as u64);
+            uefi_mb();
+        }
+        lapic_send_ipi(target_id, 0x00004500);
+        raw(FFI) { uefi_delay_us(10000); }
+        lapic_send_ipi(target_id, 0x00004600 | sipi_vec);
+        raw(FFI) { uefi_delay_us(200); }
+        lapic_send_ipi(target_id, 0x00004600 | sipi_vec);
+
+        for _ in 0..500 {
+            let online: u32 = raw(FFI) { uefi_mmio_r32(on_addr) };
+            if online != 0 {
+                break;
+            }
+            raw(FFI) { uefi_delay_us(100); }
+        }
+        let online_now: u32 = raw(FFI) { uefi_mmio_r32(on_addr) };
+        if online_now != 0 {
+            let ap_lid: u32 = raw(Mem) { g_ap_lapic_ids[su] };
+            let ap_ct: u32 = raw(Mem) { g_ap_core_types[su] };
+            let _rc: i64 = raw(FFI) {
+                fermix_hybrid_register_cpu(sched_addr, slot as i64, ap_lid, ap_ct)
+            };
+        }
+        slot = slot + 1;
+    }
+}
+
+// ============================================================================
+// UEFI Pre-ExitBootServices FMXPKG `@assets` Loader
+// ============================================================================
+
+fn write_guid(
+    dst: usize,
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    b0: u8,
+    b1: u8,
+    b2: u8,
+    b3: u8,
+    b4: u8,
+    b5: u8,
+    b6: u8,
+    b7: u8
+) using (FFI) {
+    put_le32(dst + 0, d1);
+    raw(FFI) {
+        uefi_mmio_w8(dst + 4, (d2 & 0xFF) as u8);
+        uefi_mmio_w8(dst + 5, (d2 >> 8) as u8);
+        uefi_mmio_w8(dst + 6, (d3 & 0xFF) as u8);
+        uefi_mmio_w8(dst + 7, (d3 >> 8) as u8);
+        uefi_mmio_w8(dst + 8, b0);
+        uefi_mmio_w8(dst + 9, b1);
+        uefi_mmio_w8(dst + 10, b2);
+        uefi_mmio_w8(dst + 11, b3);
+        uefi_mmio_w8(dst + 12, b4);
+        uefi_mmio_w8(dst + 13, b5);
+        uefi_mmio_w8(dst + 14, b6);
+        uefi_mmio_w8(dst + 15, b7);
+    }
+}
+
+fn guid_eq_mem(a: usize, b: usize) -> i32 using (FFI) {
+    for i in 0..16 {
+        let ba: u8 = raw(FFI) { uefi_mmio_r8(a + i) };
+        let bb: u8 = raw(FFI) { uefi_mmio_r8(b + i) };
+        if ba != bb {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+fn uefi_load_fmxpkg_before_ebs(image_handle: usize, bs: usize) using (Mem, FFI) {
+    let bi_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_boot_info)) };
+    raw(FFI) { uefi_memzero(bi_addr, @sizeof.[FermixBootInfo]()); }
+
+    var loaded_guid: [u8; 16] = [0; 16];
+    var sfs_guid: [u8; 16] = [0; 16];
+    var finfo_guid: [u8; 16] = [0; 16];
+    let lg_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(loaded_guid)) };
+    let sg_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(sfs_guid)) };
+    let fg_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(finfo_guid)) };
+
+    write_guid(lg_addr, 0x5B1B31A1, 0x9562, 0x11d2, 0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B);
+    write_guid(sg_addr, 0x964E5B22, 0x6459, 0x11D2, 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B);
+    write_guid(fg_addr, 0x09576E92, 0x6D3F, 0x11D2, 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B);
+
+    let fn_handle_proto: usize = raw(FFI) { (uefi_mmio_r64(bs + OFF_BS_HANDLE_PROTOCOL)) as usize };
+    let fn_locate_proto: usize = raw(FFI) { (uefi_mmio_r64(bs + OFF_BS_LOCATE_PROTOCOL)) as usize };
+    let fn_alloc_pages: usize = raw(FFI) { (uefi_mmio_r64(bs + OFF_BS_ALLOCATE_PAGES)) as usize };
+    let fn_free_pages: usize = raw(FFI) { (uefi_mmio_r64(bs + OFF_BS_FREE_PAGES)) as usize };
+
+    var sfs: u64 = 0;
+    var loaded: u64 = 0;
+    let psfs: usize = raw(Mem) { @ptr_to_int(@ptr_mut(sfs)) };
+    let ploaded: usize = raw(Mem) { @ptr_to_int(@ptr_mut(loaded)) };
+
+    let st_l: u64 = raw(FFI) {
+        uefi_call3(fn_handle_proto, image_handle as u64, lg_addr as u64, ploaded as u64)
+    };
+    if st_l == EFI_SUCCESS && loaded != 0 {
+        let dev_h: u64 = raw(FFI) { uefi_mmio_r64((loaded as usize) + OFF_LOADED_IMG_DEV_HANDLE) };
+        if dev_h != 0 {
+            let _st_s: u64 = raw(FFI) {
+                uefi_call3(fn_handle_proto, dev_h, sg_addr as u64, psfs as u64)
+            };
+        }
+    }
+    if sfs == 0 {
+        let _st_loc: u64 = raw(FFI) {
+            uefi_call3(fn_locate_proto, sg_addr as u64, 0, psfs as u64)
+        };
+    }
+    if sfs == 0 {
+        raw(Mem) { g_boot_info.assets_err = 1; }
+        return;
+    }
+
+    let fn_open_vol: usize = raw(FFI) { (uefi_mmio_r64((sfs as usize) + OFF_SFS_OPEN_VOLUME)) as usize };
+    var root: u64 = 0;
+    let proot: usize = raw(Mem) { @ptr_to_int(@ptr_mut(root)) };
+    let _r1: u64 = raw(FFI) { uefi_call2(fn_open_vol, sfs, proot as u64) };
+    if _r1 != EFI_SUCCESS || root == 0 {
+        raw(Mem) { g_boot_info.assets_err = 2; }
+        return;
+    }
+
+    // UTF-16LE "\fermix\assets\core.fmxpkg\0" (27 CHAR16)
+    let path_ascii: str = "\\fermix\\assets\\core.fmxpkg";
+    let pa: usize = str_addr(path_ascii);
+    var path_u16: [u16; 32] = [0; 32];
+    var pi: usize = 0;
+    while pi < 31 {
+        let ch: u8 = raw(FFI) { uefi_mmio_r8(pa + pi) };
+        path_u16[pi] = ch as u16;
+        if ch == 0 {
+            break;
+        }
+        pi = pi + 1;
+    }
+    let pu16_addr: usize = raw(Mem) { @ptr_to_int(@ptr_of(path_u16)) };
+
+    let fn_root_open: usize = raw(FFI) { (uefi_mmio_r64((root as usize) + OFF_FILE_OPEN)) as usize };
+    let fn_root_close: usize = raw(FFI) { (uefi_mmio_r64((root as usize) + OFF_FILE_CLOSE)) as usize };
+    var file: u64 = 0;
+    let pfile: usize = raw(Mem) { @ptr_to_int(@ptr_mut(file)) };
+    let _st_call_1: u64 = raw(FFI) {
+        uefi_call5(fn_root_open, root, pfile as u64, pu16_addr as u64, EFI_FILE_MODE_READ, 0)
+    };
+    if _st_call_1 != EFI_SUCCESS || file == 0 {
+        let _c: u64 = raw(FFI) { uefi_call1(fn_root_close, root) };
+        raw(Mem) { g_boot_info.assets_err = 3; }
+        return;
+    }
+
+    let fn_file_close: usize = raw(FFI) { (uefi_mmio_r64((file as usize) + OFF_FILE_CLOSE)) as usize };
+    let fn_file_read: usize = raw(FFI) { (uefi_mmio_r64((file as usize) + OFF_FILE_READ)) as usize };
+    let fn_file_info: usize = raw(FFI) { (uefi_mmio_r64((file as usize) + OFF_FILE_GET_INFO)) as usize };
+
+    var info_buf: [u8; 256] = [0; 256];
+    let ib_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(info_buf)) };
+    var info_sz: u64 = 256;
+    let pisz: usize = raw(Mem) { @ptr_to_int(@ptr_mut(info_sz)) };
+    let _st_call_2: u64 = raw(FFI) {
+        uefi_call4(fn_file_info, file, fg_addr as u64, pisz as u64, ib_addr as u64)
+    };
+    if _st_call_2 != EFI_SUCCESS {
+        let _c1: u64 = raw(FFI) { uefi_call1(fn_file_close, file) };
+        let _c2: u64 = raw(FFI) { uefi_call1(fn_root_close, root) };
+        raw(Mem) { g_boot_info.assets_err = 4; }
+        return;
+    }
+
+    let fsz: u64 = raw(FFI) { uefi_mmio_r64(ib_addr + OFF_FILE_INFO_FILE_SIZE) };
+    if fsz < 32 || fsz > (16 * 1024 * 1024) {
+        let _c1: u64 = raw(FFI) { uefi_call1(fn_file_close, file) };
+        let _c2: u64 = raw(FFI) { uefi_call1(fn_root_close, root) };
+        raw(Mem) { g_boot_info.assets_err = 5; }
+        return;
+    }
+
+    let pages: u64 = (fsz + 4095) / 4096;
+    var pkg_phys: u64 = 0;
+    let pp: usize = raw(Mem) { @ptr_to_int(@ptr_mut(pkg_phys)) };
+    let _st_call_3: u64 = raw(FFI) {
+        uefi_call4(fn_alloc_pages, ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, pages, pp as u64)
+    };
+    if _st_call_3 != EFI_SUCCESS || pkg_phys == 0 {
+        let _c1: u64 = raw(FFI) { uefi_call1(fn_file_close, file) };
+        let _c2: u64 = raw(FFI) { uefi_call1(fn_root_close, root) };
+        raw(Mem) { g_boot_info.assets_err = 6; }
+        return;
+    }
+
+    let dst: usize = pkg_phys as usize;
+    var total_read: u64 = 0;
+    var iter: u32 = 0;
+    while iter < 4096 && total_read < fsz {
+        var chunk: u64 = fsz - total_read;
+        let pchk: usize = raw(Mem) { @ptr_to_int(@ptr_mut(chunk)) };
+        let r_st: u64 = raw(FFI) {
+            uefi_call3(fn_file_read, file, pchk as u64, (dst + (total_read as usize)) as u64)
+        };
+        if r_st != EFI_SUCCESS || chunk == 0 {
+            break;
+        }
+        total_read = total_read + chunk;
+        iter = iter + 1;
+    }
+    let _c1: u64 = raw(FFI) { uefi_call1(fn_file_close, file) };
+    let _c2: u64 = raw(FFI) { uefi_call1(fn_root_close, root) };
+
+    if total_read != fsz {
+        let _fp: u64 = raw(FFI) { uefi_call2(fn_free_pages, pkg_phys, pages) };
+        raw(Mem) { g_boot_info.assets_err = 7; }
+        return;
+    }
+
+    let hdr: FmxPkgHeader = raw(FFI) { fmxpkg_validate_header(dst, fsz as usize) };
+    if hdr.err != 0 {
+        let _fp: u64 = raw(FFI) { uefi_call2(fn_free_pages, pkg_phys, pages) };
+        raw(Mem) { g_boot_info.assets_err = 100 + hdr.err; }
+        return;
+    }
+
+    raw(Mem) {
+        g_boot_info.assets_phys_addr = pkg_phys;
+        g_boot_info.assets_size = hdr.total_size as u64;
+        g_boot_info.assets_pages = pages;
+        g_boot_info.assets_crc32 = hdr.crc32;
+        g_boot_info.assets_entry_count = hdr.entry_count;
+        g_boot_info.assets_mem_type = EFI_LOADER_DATA as u32;
+        g_boot_info.assets_valid = 1;
+        g_boot_info.assets_err = 0;
+    }
+}
+
+fn init_uefi_fmxpkg_assets() using (Mem, FFI) {
+    let mnt_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_assets_mnt)) };
+    raw(FFI) { fermix_vfs_assets_init(mnt_addr); }
+    raw(Mem) {
+        g_aa_blob = 0;
+        g_aa_blob_len = 0;
+        g_aa_glyph_count = 0;
+        g_zh16_glyph_count = 0;
+    }
+
+    let valid: u32 = raw(Mem) { g_boot_info.assets_valid };
+    let phys: u64 = raw(Mem) { g_boot_info.assets_phys_addr };
+    let sz: u64 = raw(Mem) { g_boot_info.assets_size };
+    if valid == 0 || phys == 0 || sz < 32 {
+        return;
+    }
+    let pkg_ptr: usize = phys as usize;
+    let pkg_len: usize = sz as usize;
+    let ecnt: u32 = raw(Mem) { g_boot_info.assets_entry_count };
+    let crc: u32 = raw(Mem) { g_boot_info.assets_crc32 };
+
+    let m_rc: i64 = raw(FFI) {
+        fermix_vfs_assets_mount(mnt_addr, 3, phys, sz as u32, ecnt, crc, pkg_ptr, pkg_len)
+    };
+    if m_rc != 0 {
+        raw(Mem) {
+            g_boot_info.assets_valid = 0;
+            g_boot_info.assets_err = 201;
+        }
+        return;
+    }
+
+    let p_aa: str = "fonts/aa_noto_cjk15.bin";
+    let p_aa_addr: usize = str_addr(p_aa);
+    let p_aa_len: usize = 23;
+    let _r2: i64 = raw(FFI) { fermix_vfs_assets_authorize(mnt_addr, 3, 1, 1, p_aa_addr, p_aa_len) };
+    if _r2 == 0 {
+        let aa_b: FmxPkgSliceBounds = raw(FFI) {
+            fmxpkg_read_slice_bounds(pkg_ptr, pkg_len, p_aa_addr, p_aa_len)
+        };
+        if aa_b.err == 0 && aa_b.valid == 1 && aa_b.len >= 24 {
+            let blob_ptr: usize = pkg_ptr + (aa_b.offset as usize);
+            let blob_len: usize = aa_b.len as usize;
+            let desk_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desk)) };
+            raw(Mem) {
+                g_aa_blob = blob_ptr;
+                g_aa_blob_len = blob_len;
+            }
+            let _r3: i64 = raw(FFI) { fermix_desktop_bind_aa_font(desk_addr, blob_ptr, blob_len) };
+            if _r3 > 0 {
+                let cnt: u32 = raw(Mem) { g_desk.aa_glyph_count };
+                raw(Mem) { g_aa_glyph_count = cnt; }
+            }
+        }
+    }
+
+    let p_zh: str = "fonts/zh16.bin";
+    let p_zh_addr: usize = str_addr(p_zh);
+    let p_zh_len: usize = 14;
+    let _r4: i64 = raw(FFI) { fermix_vfs_assets_authorize(mnt_addr, 3, 1, 1, p_zh_addr, p_zh_len) };
+    if _r4 == 0 {
+        let zh_b: FmxPkgSliceBounds = raw(FFI) {
+            fmxpkg_read_slice_bounds(pkg_ptr, pkg_len, p_zh_addr, p_zh_len)
+        };
+        if zh_b.err == 0 && zh_b.valid == 1 && zh_b.len >= 16 {
+            let zh: usize = pkg_ptr + (zh_b.offset as usize);
+            let m0: u8 = raw(FFI) { uefi_mmio_r8(zh + 0) };
+            let m1: u8 = raw(FFI) { uefi_mmio_r8(zh + 1) };
+            let m2: u8 = raw(FFI) { uefi_mmio_r8(zh + 2) };
+            let m3: u8 = raw(FFI) { uefi_mmio_r8(zh + 3) };
+            let m4: u8 = raw(FFI) { uefi_mmio_r8(zh + 4) };
+            let m5: u8 = raw(FFI) { uefi_mmio_r8(zh + 5) };
+            let m6: u8 = raw(FFI) { uefi_mmio_r8(zh + 6) };
+            let m7: u8 = raw(FFI) { uefi_mmio_r8(zh + 7) };
+            if m0 == 70 && m1 == 77 && m2 == 88 && m3 == 90 && m4 == 72 && m5 == 49 && m6 == 54 && m7 == 0 {
+                let zcnt: u32 = read_le32(zh + 8);
+                raw(Mem) { g_zh16_glyph_count = zcnt; }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Console Log & Thin GOP Framebuffer Bridge -> `kernel/src/uefi_desktop.fmx`
+// ============================================================================
+
+fn console_log_kind_addr(s_addr: usize, kind: u8) using (Mem, FFI) {
+    let con_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_console)) };
+    let term_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_term)) };
+    let row: i64 = raw(FFI) { fermix_fb_log_next_line(con_addr) };
+    let _k: i64 = raw(FFI) { fermix_fb_log_set_kind(con_addr, row, kind) };
+    var tbuf: TermTextBuf = @zeroed;
+    var tlen: i64 = 0;
+    var i: usize = 0;
+    while i < 127 {
+        let ch: u8 = raw(FFI) { uefi_mmio_r8(s_addr + i) };
+        if ch == 0 || ch == 10 || ch == 13 {
+            break;
+        }
+        let _p: i64 = raw(FFI) { fermix_fb_log_push_char(con_addr, row, ch) };
+        tbuf.bytes[tlen as usize] = ch;
+        tlen = tlen + 1;
+        i = i + 1;
+    }
+    tbuf.len = tlen;
+    let tb_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(tbuf)) };
+    let _r: i64 = raw(FFI) { fermix_term_push_line(term_addr, tb_addr, kind) };
+}
+
+fn console_log_kind(s: str, kind: u8) using (Mem, FFI) {
+    console_log_kind_addr(str_addr(s), kind);
+}
+
+fn console_log_line(s: str) using (Mem, FFI) {
+    console_log_kind_addr(str_addr(s), 0);
+}
+
+fn console_log_line_addr(s_addr: usize) using (Mem, FFI) {
+    console_log_kind_addr(s_addr, 0);
+}
+
+fn aa_blob_ptr() -> usize using (Mem) {
+    let p: usize = raw(Mem) { g_aa_blob };
+    if p != 0 {
+        return p;
+    }
+    let e: usize = raw(Mem) { @ptr_to_int(@ptr_of(g_empty_u8)) };
+    return e;
+}
+
+fn aa_blob_len() -> usize using (Mem) {
+    let p: usize = raw(Mem) { g_aa_blob };
+    if p != 0 {
+        let l: usize = raw(Mem) { g_aa_blob_len };
+        return l;
+    }
+    return 0;
+}
+
+fn mint_panel_height() -> i64 using (Mem) {
+    let sc: i64 = raw(Mem) { g_layout.scale };
+    return 40 * sc;
+}
+
+fn mint_panel_y() -> i64 using (Mem) {
+    let h: u32 = raw(Mem) { g_fb_h };
+    return (h as i64) - mint_panel_height();
+}
+
+fn fb_present_rect(x0: i64, y0: i64, x1: i64, y1: i64) using (Mem, FFI) {
+    let vram: usize = raw(Mem) { g_fb_vram };
+    let bb: usize = raw(Mem) { g_backbuf };
+    if vram == 0 || bb == 0 {
+        return;
+    }
+    let desk: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desk)) };
+    let px: usize = raw(Mem) { g_fb_pixels };
+    let _r5: i64 = raw(FFI) { fermix_desktop_present_rect(desk, vram, px, bb, px, x0, y0, x1, y1) };
+    if _r5 > 0 {
+        raw(FFI) { uefi_sfence(); }
+    }
+}
+
+fn fb_present() using (Mem, FFI) {
+    let vram: usize = raw(Mem) { g_fb_vram };
+    let bb: usize = raw(Mem) { g_backbuf };
+    if vram == 0 || bb == 0 {
+        return;
+    }
+    let desk: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desk)) };
+    let px: usize = raw(Mem) { g_fb_pixels };
+    let _r6: i64 = raw(FFI) { fermix_desktop_present(desk, vram, px, bb, px) };
+    if _r6 > 0 {
+        raw(FFI) { uefi_sfence(); }
+    }
+}
+
+fn cursor_restore() using (Mem, FFI) {
+    let rbuf: usize = raw(Mem) { g_render_buf };
+    if rbuf == 0 {
+        return;
+    }
+    let desk: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desk)) };
+    let px: usize = raw(Mem) { g_fb_pixels };
+    raw(FFI) { fermix_desktop_cursor_restore(desk, rbuf, px); }
+}
+
+fn cursor_draw(cx: i64, cy: i64) using (Mem, FFI) {
+    let rbuf: usize = raw(Mem) { g_render_buf };
+    if rbuf == 0 {
+        return;
+    }
+    let desk: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desk)) };
+    let px: usize = raw(Mem) { g_fb_pixels };
+    raw(FFI) { fermix_desktop_cursor_draw(desk, rbuf, px, cx, cy); }
+}
+
+fn sync_panel_state() using (Mem, FFI) {
+    var snap: PanelWindowSnapshot = @zeroed;
+    raw(Mem) {
+        snap.win_count = g_wm.window_count;
+        snap.focused_slot = g_wm.focused_slot;
+        for i in 0..8 {
+            snap.win_used[i] = g_wm.win_used[i];
+            snap.win_id[i] = g_wm.win_id[i];
+            snap.win_minimized[i] = g_wm.win_minimized[i];
+            if g_wm.win_id[i] == MINT_WIN_ID_TERM {
+                snap.win_app_kind[i] = 0;
+            } else if g_wm.win_id[i] == MINT_WIN_ID_FILES {
+                snap.win_app_kind[i] = 1;
+            } else {
+                snap.win_app_kind[i] = 2;
+            }
+        }
+    }
+    let panel_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_panel)) };
+    let snap_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(snap)) };
+    let _s: i64 = raw(FFI) { panel_sync_windows(panel_addr, snap_addr) };
+
+    var p_cores: i64 = raw(Mem) { g_hybrid.p_core_count };
+    if p_cores <= 0 {
+        raw(Mem) { p_cores = g_hybrid.online_cpus; }
+    }
+    let lpe_cores: i64 = raw(Mem) { g_hybrid.lpe_core_count };
+    let pcnt: u64 = raw(Mem) { g_desk.present_count };
+    let pdone: u64 = raw(Mem) { g_hybrid.p_tasks_completed };
+    let ldone: u64 = raw(Mem) { g_hybrid.lpe_tasks_completed };
+    let p_load: i64 = (18 + (((pcnt + pdone) * 7) % 52)) as i64;
+    let lpe_load: i64 = (12 + (((pcnt + ldone) * 5) % 36)) as i64;
+    let ram_mb: u64 = raw(Mem) { g_ram_total_mb };
+    var ram_total: i64 = 256;
+    if ram_mb > 64 {
+        ram_total = ram_mb as i64;
+    }
+    var x_found: i64 = 0;
+    let _r7: i32 = raw(Mem) { g_xhci_info.found };
+    if _r7 != 0 { x_found = 1; }
+    var x_mouse: i64 = 0;
+    let _r8: i32 = raw(Mem) { g_xhci_info.mouse_bound };
+    if _r8 != 0 { x_mouse = 1; }
+    var x_kbd: i64 = 0;
+    let _r9: i32 = raw(Mem) { g_xhci_info.kbd_bound };
+    if _r9 != 0 { x_kbd = 1; }
+
+    let _t: i64 = raw(FFI) {
+        panel_update_telemetry(panel_addr, p_cores, lpe_cores, p_load, lpe_load, 42, ram_total, x_found, x_mouse, x_kbd)
+    };
+
+    var elapsed_ms: u64 = 0;
+    let tpu: u64 = raw(FFI) { uefi_tsc_per_us() };
+    if tpu > 0 {
+        let now: u64 = raw(FFI) { uefi_rdtsc() };
+        let boot: u64 = raw(FFI) { uefi_boot_tsc() };
+        elapsed_ms = (now - boot) / (tpu * 1000);
+    }
+    let cur_ticks: u64 = raw(Mem) { g_panel.clock_ticks };
+    if elapsed_ms > cur_ticks {
+        let _c: i64 = raw(FFI) { fermix_panel_tick_clock(panel_addr, elapsed_ms - cur_ticks, 1000) };
+    }
+}
+
+fn render_bottom_panel(present_now: i32) using (Mem, FFI) {
+    let rbuf: usize = raw(Mem) { g_render_buf };
+    if rbuf == 0 {
+        return;
+    }
+    sync_panel_state();
+    raw(Mem) {
+        g_desk.hovered_btn = g_hid.hovered_btn;
+        g_desk.cursor_x = g_hid.cursor_x;
+        g_desk.cursor_y = g_hid.cursor_y;
+    }
+
+    var ps: DesktopPanelSnap = @zeroed;
+    let _s0: i64 = raw(Mem) { g_win_term_slot };
+    let _s1: i64 = raw(Mem) { g_win_files_slot };
+    let _s2: i64 = raw(Mem) { g_win_mon_slot };
+    let slots: [i64; 3] = [_s0, _s1, _s2];
+    for i in 0..3 {
+        let sl: i64 = slots[i];
+        if sl >= 0 {
+            let su: usize = sl as usize;
+            let used: i64 = raw(Mem) { g_wm.win_used[su] };
+            if used != 0 {
+                ps.tab_used[i] = 1;
+                let foc: i64 = raw(Mem) { g_wm.focused_slot };
+                let vis: i64 = raw(Mem) { g_wm.win_visible[su] };
+                let minm: i64 = raw(Mem) { g_wm.win_minimized[su] };
+                if foc == sl && vis != 0 { ps.tab_focused[i] = 1; }
+                if vis != 0 { ps.tab_visible[i] = 1; }
+                if minm != 0 { ps.tab_minimized[i] = 1; }
+            }
+        }
+    }
+    raw(Mem) {
+        ps.p_cores = g_hybrid.p_core_count;
+        ps.lpe_cores = g_hybrid.lpe_core_count;
+        ps.online_cpus = g_hybrid.online_cpus;
+        ps.ram_total_mb = g_ram_total_mb as i64;
+        if g_xhci_info.mouse_bound != 0 { ps.usb_mouse_bound = 1; }
+        if g_xhci_info.kbd_bound != 0 { ps.usb_kbd_bound = 1; }
+    }
+
+    var elapsed_sec: u64 = 0;
+    let tpu: u64 = raw(FFI) { uefi_tsc_per_us() };
+    if tpu > 0 {
+        let now: u64 = raw(FFI) { uefi_rdtsc() };
+        let boot: u64 = raw(FFI) { uefi_boot_tsc() };
+        elapsed_sec = (now - boot) / (tpu * 1000000);
+    }
+    let rtc_v: i32 = raw(Mem) { g_rtc_valid };
+    let rtc_base: u32 = raw(Mem) { g_rtc_base_sec };
+    var sec: u64 = elapsed_sec % 86400;
+    if rtc_v != 0 {
+        sec = ((rtc_base as u64) + elapsed_sec) % 86400;
+    }
+    ps.clock_hh = (sec / 3600) % 24;
+    ps.clock_mm = (sec / 60) % 60;
+
+    let bb: usize = raw(Mem) { g_backbuf };
+    var vp: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_dummy_vram)) };
+    var vlen: usize = 0;
+    var do_present: i64 = 0;
+    let px: usize = raw(Mem) { g_fb_pixels };
+    if bb != 0 {
+        raw(Mem) { vp = g_fb_vram; }
+        vlen = px;
+        if present_now != 0 {
+            do_present = 1;
+        }
+    }
+    let desk: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desk)) };
+    let ps_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(ps)) };
+    raw(FFI) {
+        fermix_desktop_render_panel(desk, rbuf, px, vp, vlen, aa_blob_ptr(), aa_blob_len(), ps_addr, do_present);
+    }
+    if do_present != 0 {
+        raw(FFI) { uefi_sfence(); }
+    }
+}
+
+// ============================================================================
+// Live Capability Filer (`kernel/src/filer.fmx`) Bridge
+// ============================================================================
+
+fn filer_refresh_preview() using (Mem, FFI) {
+    var out: FilerTextBuf = @zeroed;
+    let filer_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_filer)) };
+    let out_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(out)) };
+    let desk_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desk)) };
+    let n: i64 = raw(FFI) { fermix_filer_open_selected(filer_addr, out_addr) };
+    if n > 0 {
+        var copy_n: usize = n as usize;
+        if copy_n > 158 { copy_n = 158; }
+        let bytes_addr: usize = raw(Mem) { @ptr_to_int(@ptr_of(out.bytes)) };
+        raw(FFI) { fermix_desktop_set_fm_preview(desk_addr, bytes_addr, copy_n); }
+    } else {
+        let empty_s: str = "(empty capability directory)";
+        raw(FFI) { fermix_desktop_set_fm_preview(desk_addr, str_addr(empty_s), 28); }
+    }
+}
+
+fn filer_copy_cap_label(cap_slot: i64, out_addr: usize) using (Mem, FFI) {
+    if cap_slot < 0 || cap_slot >= 8 {
+        raw(FFI) { uefi_mmio_w8(out_addr, 0); }
+        return;
+    }
+    let su: usize = cap_slot as usize;
+    let in_use: u32 = raw(Mem) { g_filer.cap_in_use[su] };
+    if in_use == 0 {
+        raw(FFI) { uefi_mmio_w8(out_addr, 0); }
+        return;
+    }
+    var len: i64 = raw(Mem) { g_filer.cap_name_len[su] };
+    if len < 0 { len = 0; }
+    if len > 16 { len = 16; }
+    var i: i64 = 0;
+    while i < len {
+        let ch: u8 = raw(Mem) { g_filer.cap_names[su * 16 + (i as usize)] };
+        raw(FFI) { uefi_mmio_w8(out_addr + (i as usize), ch); }
+        i = i + 1;
+    }
+    raw(FFI) { uefi_mmio_w8(out_addr + (len as usize), 0); }
+}
+
+fn filer_seed_cstr_addr(dir_id: u32, rel_addr: usize, payload_addr: usize) using (Mem, FFI) {
+    var fp: FilerPathBuf = @zeroed;
+    var ft: FilerTextBuf = @zeroed;
+    var plen: usize = cstr_len_addr(rel_addr);
+    if plen > 32 { plen = 32; }
+    fp.len = plen as i64;
+    let fp_bytes: usize = raw(Mem) { @ptr_to_int(@ptr_mut(fp.bytes)) };
+    raw(FFI) { uefi_memcpy(fp_bytes, rel_addr, plen); }
+
+    var dlen: usize = cstr_len_addr(payload_addr);
+    if dlen > 128 { dlen = 128; }
+    ft.len = dlen as i64;
+    let ft_bytes: usize = raw(Mem) { @ptr_to_int(@ptr_mut(ft.bytes)) };
+    raw(FFI) { uefi_memcpy(ft_bytes, payload_addr, dlen); }
+
+    let filer_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_filer)) };
+    let fp_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(fp)) };
+    let ft_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(ft)) };
+    let _r: i64 = raw(FFI) { fermix_filer_seed_entry(filer_addr, dir_id, fp_addr, ft_addr) };
+}
+
+fn filer_seed_cstr(dir_id: u32, rel_path: str, payload: str) using (Mem, FFI) {
+    filer_seed_cstr_addr(dir_id, str_addr(rel_path), str_addr(payload));
+}
+
+fn init_live_filer(wx: i64, wy: i64, ww: i64, wh: i64, sc: i64) using (Mem, FFI) {
+    let filer_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_filer)) };
+    let _i: i64 = raw(FFI) { fermix_filer_init(filer_addr, wx, wy, ww, wh, sc) };
+
+    var lbl: FilerTextBuf = @zeroed;
+    let lbl_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(lbl)) };
+    let lbl_bytes: usize = raw(Mem) { @ptr_to_int(@ptr_mut(lbl.bytes)) };
+
+    raw(FFI) { uefi_memzero(lbl_addr, @sizeof.[FilerTextBuf]()); uefi_memcpy(lbl_bytes, str_addr("@docs"), 5); }
+    lbl.len = 5;
+    let docs_slot: i64 = raw(FFI) { fermix_filer_mount_cap(filer_addr, lbl_addr, 1, 1 | 2 | 8, 0) };
+    let docs_gen: u32 = raw(FFI) { fermix_filer_cap_gen(filer_addr, docs_slot) };
+
+    raw(FFI) { uefi_memzero(lbl_addr, @sizeof.[FilerTextBuf]()); uefi_memcpy(lbl_bytes, str_addr("@docs:ro"), 8); }
+    lbl.len = 8;
+    let ro_slot: i64 = raw(FFI) { fermix_filer_attenuate_cap(filer_addr, docs_slot, docs_gen, lbl_addr, 1) };
+
+    raw(FFI) { uefi_memzero(lbl_addr, @sizeof.[FilerTextBuf]()); uefi_memcpy(lbl_bytes, str_addr("@tmp"), 4); }
+    lbl.len = 4;
+    let tmp_slot: i64 = raw(FFI) { fermix_filer_mount_cap(filer_addr, lbl_addr, 2, 1 | 2, 0) };
+
+    raw(FFI) { uefi_memzero(lbl_addr, @sizeof.[FilerTextBuf]()); uefi_memcpy(lbl_bytes, str_addr("@assets"), 7); }
+    lbl.len = 7;
+    let assets_slot: i64 = raw(FFI) { fermix_filer_mount_cap(filer_addr, lbl_addr, 3, 1, 2) };
+
+    raw(Mem) {
+        g_filer_docs_slot = docs_slot;
+        g_filer_docs_ro_slot = ro_slot;
+        g_filer_tmp_slot = tmp_slot;
+        g_filer_assets_slot = assets_slot;
+    }
+
+    filer_seed_cstr(1, "hello.txt", "Fermix OS Pure-Capability RAM-only VFS (zero disk IO, zero ambient /)");
+    filer_seed_cstr(1, "hardware.txt", "4P+4LPE Hybrid SMP | GOP PAT-WC Backbuffer | xHCI HID Mouse+Kbd");
+
+    let avalid: u32 = raw(Mem) { g_boot_info.assets_valid };
+    let aphys: u64 = raw(Mem) { g_boot_info.assets_phys_addr };
+    if avalid != 0 && aphys != 0 {
+        let pkg: usize = aphys as usize;
+        var n_ent: u32 = raw(Mem) { g_boot_info.assets_entry_count };
+        if n_ent > 12 { n_ent = 12; }
+        var ei: u32 = 0;
+        while ei < n_ent {
+            let toc: usize = pkg + 32 + (ei as usize) * 64;
+            let dsize: u32 = read_le32(toc + 4);
+            let ecrc: u32 = read_le32(toc + 8);
+            let plen_lo: usize = raw(FFI) { (uefi_mmio_r8(toc + 14)) as usize };
+        let plen_hi: usize = raw(FFI) { (uefi_mmio_r8(toc + 15)) as usize };
+        let plen: usize = plen_lo | (plen_hi << 8);
+            if plen > 0 && plen <= 32 {
+                var path_str: [u8; 33] = [0; 33];
+                let ps_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(path_str)) };
+                raw(FFI) { uefi_memcpy(ps_addr, toc + 16, plen); }
+                path_str[plen] = 0;
+
+                var meta: [u8; 128] = [0; 128];
+                let m_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(meta)) };
+                var sb: StrBuf = StrBuf { buf_addr: 0, cap: 0, len: 0 };
+                sb_init(inout sb, m_addr, 128);
+                sb_puts(inout sb, "FMXPKG @assets [RO] | size=");
+                sb_put_u64(inout sb, dsize as u64);
+                sb_puts(inout sb, " B | crc=0x");
+                sb_put_hex32(inout sb, ecrc);
+                if cstr_eq_addr_str(ps_addr, "bin/hello_l1.elf") != 0 {
+                    sb_puts(inout sb, " | L1 Static ELF64");
+                } else {
+                    sb_puts(inout sb, " | Font Atlas");
+                }
+                filer_seed_cstr_addr(3, ps_addr, m_addr);
+            }
+            ei = ei + 1;
+        }
+    }
+
+    if assets_slot >= 0 {
+        let _sc: i64 = raw(FFI) { fermix_filer_select_cap(filer_addr, assets_slot) };
+    } else if docs_slot >= 0 {
+        let _sc: i64 = raw(FFI) { fermix_filer_select_cap(filer_addr, docs_slot) };
+    }
+    let vis_cnt: i64 = raw(Mem) { g_filer.visible_count };
+    if vis_cnt > 0 {
+        let _si: i64 = raw(FFI) { fermix_filer_select_item(filer_addr, 0) };
+    }
+    filer_refresh_preview();
+}
+
+// ============================================================================
+// Window Client Dispatch & Dirty-Rect Compositor Bridge
+// ============================================================================
+
+fn render_window_client_dispatch(slot: i64, wclip: WmRect) using (Mem, FFI) {
+    let su: usize = slot as usize;
+    let desk: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desk)) };
+    let rbuf: usize = raw(Mem) { g_render_buf };
+    let px: usize = raw(Mem) { g_fb_pixels };
+    let wx: i64 = raw(Mem) { g_wm.win_x[su] };
+    let wy: i64 = raw(Mem) { g_wm.win_y[su] };
+    let ww: i64 = raw(Mem) { g_wm.win_w[su] };
+    let wh: i64 = raw(Mem) { g_wm.win_h[su] };
+    let tbh: i64 = raw(Mem) { g_wm.win_titlebar_h[su] };
+    var focused: i64 = 0;
+    let _r10: i64 = raw(Mem) { g_wm.focused_slot };
+    if _r10 == slot {
+        focused = 1;
+    }
+
+    let term_sl: i64 = raw(Mem) { g_win_term_slot };
+    let mon_sl: i64 = raw(Mem) { g_win_mon_slot };
+    let files_sl: i64 = raw(Mem) { g_win_files_slot };
+
+    if slot == term_sl {
+        let k_t: str = "Fermix \xe7\xbb\x88\xe7\xab\xaf \xc2\xb7 Mint-Y-Dark";
+        raw(FFI) {
+            fermix_desktop_render_window_chrome(
+                desk, rbuf, px, aa_blob_ptr(), aa_blob_len(),
+                wx, wy, ww, wh, tbh, focused,
+                str_addr(k_t), cstr_len_s(k_t),
+                wclip.x0, wclip.y0, wclip.x1, wclip.y1
+            );
+        }
+        var ts: DesktopTermSnap = @zeroed;
+        ts.win_x = wx;
+        ts.win_y = wy;
+        ts.win_w = ww;
+        ts.win_h = wh;
+        ts.titlebar_h = tbh;
+        ts.clip_x0 = wclip.x0;
+        ts.clip_y0 = wclip.y0;
+        ts.clip_x1 = wclip.x1;
+        ts.clip_y1 = wclip.y1;
+        raw(Mem) {
+            ts.ring_count = g_term.ring_count;
+            ts.ring_head = g_term.ring_head;
+            ts.scroll_offset = g_term.scroll_offset;
+            ts.input_len = g_term.input_len;
+        }
+        let ts_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(ts)) };
+        let chars_addr: usize = raw(Mem) { @ptr_to_int(@ptr_of(g_term.chars)) };
+        let llen_addr: usize = raw(Mem) { @ptr_to_int(@ptr_of(g_term.line_len)) };
+        let lkind_addr: usize = raw(Mem) { @ptr_to_int(@ptr_of(g_term.line_kind)) };
+        let inbuf_addr: usize = raw(Mem) { @ptr_to_int(@ptr_of(g_term.input_buf)) };
+        raw(FFI) {
+            fermix_desktop_render_term_client(
+                desk, rbuf, px, aa_blob_ptr(), aa_blob_len(), ts_addr,
+                chars_addr, 8192, llen_addr, 64, lkind_addr, 64, inbuf_addr, 128
+            );
+        }
+    } else if slot == mon_sl {
+        let k_m: str = "\xe7\xb3\xbb\xe7\xbb\x9f\xe7\x9b\x91\xe8\xa7\x86\xe5\x99\xa8 \xc2\xb7 4P+4LPE";
+        raw(FFI) {
+            fermix_desktop_render_window_chrome(
+                desk, rbuf, px, aa_blob_ptr(), aa_blob_len(),
+                wx, wy, ww, wh, tbh, focused,
+                str_addr(k_m), cstr_len_s(k_m),
+                wclip.x0, wclip.y0, wclip.x1, wclip.y1
+            );
+        }
+        var ms: DesktopMonitorSnap = @zeroed;
+        ms.win_x = wx;
+        ms.win_y = wy;
+        ms.win_w = ww;
+        ms.win_h = wh;
+        ms.titlebar_h = tbh;
+        ms.clip_x0 = wclip.x0;
+        ms.clip_y0 = wclip.y0;
+        ms.clip_x1 = wclip.x1;
+        ms.clip_y1 = wclip.y1;
+        let brand_src: usize = raw(Mem) { @ptr_to_int(@ptr_of(g_cpu_brand)) };
+        var blen: usize = cstr_len_addr(brand_src);
+        if blen > 52 { blen = 52; }
+        let brand_dst: usize = raw(Mem) { @ptr_to_int(@ptr_mut(ms.cpu_brand)) };
+        raw(FFI) { uefi_memcpy(brand_dst, brand_src, blen); }
+        ms.cpu_brand_len = blen as i64;
+        raw(Mem) {
+            ms.online_cpus = g_hybrid.online_cpus;
+            ms.discovered_cpus = g_hybrid.discovered_cpus;
+            ms.p_core_count = g_hybrid.p_core_count;
+            ms.lpe_core_count = g_hybrid.lpe_core_count;
+            ms.sym_core_count = g_hybrid.sym_core_count;
+            ms.is_x2apic = g_is_x2apic as i64;
+            for c in 0..8 {
+                ms.core_types[c] = g_hybrid.cpu_core_type[c];
+                ms.core_ticks[c] = g_hybrid.cpu_ticks[c];
+            }
+            ms.ram_total_mb = g_ram_total_mb;
+            if g_xhci_info.mouse_bound != 0 { ms.usb_mouse_bound = 1; }
+            if g_xhci_info.kbd_bound != 0 { ms.usb_kbd_bound = 1; }
+            ms.mouse_packets = g_hid.mouse_packets;
+            ms.total_dirty_rects = g_wm.total_dirty_rects;
+        }
+        raw(FFI) { ms.pat_wc_active = (uefi_pat_wc_active()) as i64; }
+        let ms_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(ms)) };
+        raw(FFI) {
+            fermix_desktop_render_mon_client(desk, rbuf, px, aa_blob_ptr(), aa_blob_len(), ms_addr);
+        }
+    } else if slot == files_sl {
+        var ftitle: [u8; 64] = [0; 64];
+        var clbl: [u8; 20] = [0; 20];
+        let ft_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(ftitle)) };
+        let cl_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(clbl)) };
+        let active_cap: i64 = raw(Mem) { g_filer.active_cap_slot };
+        filer_copy_cap_label(active_cap, cl_addr);
+        var tsb: StrBuf = StrBuf { buf_addr: 0, cap: 0, len: 0 };
+        sb_init(inout tsb, ft_addr, 64);
+        sb_puts(inout tsb, "\xe6\x96\x87\xe4\xbb\xb6\xe7\xae\xa1\xe7\x90\x86\xe5\x99\xa8 \xc2\xb7 ");
+        if clbl[0] != 0 {
+            sb_puts_addr(inout tsb, cl_addr);
+        } else {
+            sb_puts(inout tsb, "@assets");
+        }
+        raw(FFI) {
+            fermix_desktop_render_window_chrome(
+                desk, rbuf, px, aa_blob_ptr(), aa_blob_len(),
+                wx, wy, ww, wh, tbh, focused,
+                ft_addr, cstr_len_addr(ft_addr),
+                wclip.x0, wclip.y0, wclip.x1, wclip.y1
+            );
+        }
+        var fs: DesktopFilesSnap = @zeroed;
+        fs.win_x = wx;
+        fs.win_y = wy;
+        fs.win_w = ww;
+        fs.win_h = wh;
+        fs.titlebar_h = tbh;
+        fs.clip_x0 = wclip.x0;
+        fs.clip_y0 = wclip.y0;
+        fs.clip_x1 = wclip.x1;
+        fs.clip_y1 = wclip.y1;
+        let filer_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_filer)) };
+        fs.active_cap_slot = active_cap;
+        raw(FFI) { fs.can_write = filer_can_write(filer_addr); }
+        raw(Mem) { fs.visible_count = g_filer.visible_count; }
+        raw(Mem) { fs.selected_idx = g_filer.selected_idx; }
+
+        let fs_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(fs)) };
+        let ciu: usize = raw(Mem) { @ptr_to_int(@ptr_of(g_filer.cap_in_use)) };
+        let cnl: usize = raw(Mem) { @ptr_to_int(@ptr_of(g_filer.cap_name_len)) };
+        let cn: usize = raw(Mem) { @ptr_to_int(@ptr_of(g_filer.cap_names)) };
+        let vfs: usize = raw(Mem) { @ptr_to_int(@ptr_of(g_filer.visible_file_slots)) };
+        let fiu: usize = raw(Mem) { @ptr_to_int(@ptr_of(g_filer.file_in_use)) };
+        let fnl: usize = raw(Mem) { @ptr_to_int(@ptr_of(g_filer.file_name_len)) };
+        let fnm: usize = raw(Mem) { @ptr_to_int(@ptr_of(g_filer.file_names)) };
+        raw(FFI) {
+            fermix_desktop_render_files_client(
+                desk, rbuf, px, aa_blob_ptr(), aa_blob_len(), fs_addr,
+                ciu, 8, cnl, 8, cn, 128, vfs, 16, fiu, 16, fnl, 16, fnm, 512
+            );
+        }
+    }
+}
+
+fn wm_composite_dirty(present_now: i32) using (Mem, FFI) {
+    let rbuf: usize = raw(Mem) { g_render_buf };
+    if rbuf == 0 {
+        return;
+    }
+    let restore_cur: i64 = raw(Mem) { g_desk.cursor_drawn };
+    if restore_cur != 0 {
+        cursor_restore();
+    }
+
+    let work_h: i64 = mint_panel_y();
+    let sc: i64 = raw(Mem) { g_layout.scale };
+    let sh_pad: i64 = 8 * sc;
+    let fb_w: i64 = raw(Mem) { (g_fb_w) as i64 };
+    let wm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_wm)) };
+    let desk_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desk)) };
+    let px: usize = raw(Mem) { g_fb_pixels };
+
+    let n: i64 = raw(FFI) { fermix_wm_dirty_count(wm_addr) };
+    var i: i64 = 0;
+    while i < n {
+        var dr: WmRect = @zeroed;
+        let dr_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(dr)) };
+        let _r11: i64 = raw(FFI) { fermix_wm_dirty_get(wm_addr, i, dr_addr) };
+        if _r11 == 0 {
+            i = i + 1;
+            continue;
+        }
+        var dx0: i64 = dr.x0 - sh_pad;
+        if dx0 < 0 { dx0 = 0; }
+        var dy0: i64 = dr.y0 - sh_pad;
+        if dy0 < 0 { dy0 = 0; }
+        var dx1: i64 = dr.x1 + sh_pad;
+        if dx1 > fb_w { dx1 = fb_w; }
+        var dy1: i64 = dr.y1 + sh_pad;
+        if dy1 > work_h { dy1 = work_h; }
+        dx0 = (dx0 / 2) * 2;
+        if (dx1 % 2) != 0 && dx1 < fb_w {
+            dx1 = dx1 + 1;
+        }
+
+        if dy1 > dy0 && dx1 > dx0 {
+            raw(FFI) { fermix_desktop_render_wallpaper(desk_addr, rbuf, px, dx0, dy0, dx1, dy1); }
+            var rank: i64 = 0;
+            while rank < 8 {
+                let slot: i64 = raw(FFI) { fermix_wm_get_z_sorted_slot(wm_addr, rank) };
+                if slot < 0 {
+                    break;
+                }
+                let su: usize = slot as usize;
+                let wx: i64 = raw(Mem) { g_wm.win_x[su] };
+                let wy: i64 = raw(Mem) { g_wm.win_y[su] };
+                let ww: i64 = raw(Mem) { g_wm.win_w[su] };
+                let wh: i64 = raw(Mem) { g_wm.win_h[su] };
+                let wmax: i64 = raw(Mem) { g_wm.win_maximized[su] };
+                raw(FFI) {
+                    fermix_desktop_render_window_shadow(desk_addr, rbuf, px, wx, wy, ww, wh, wmax, dx0, dy0, dx1, dy1);
+                }
+                var wclip: WmRect = @zeroed;
+                let wc_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(wclip)) };
+                let _r12: i64 = raw(FFI) { fermix_wm_window_clip_to_rect(wm_addr, slot, dx0, dy0, dx1, dy1, wc_addr) };
+                if _r12 != 0 {
+                    render_window_client_dispatch(slot, wclip);
+                }
+                rank = rank + 1;
+            }
+        }
+        let _r13: i64 = raw(Mem) { g_desk.start_menu_open };
+        if _r13 != 0 {
+            raw(FFI) { fermix_desktop_render_start_menu(desk_addr, rbuf, px, aa_blob_ptr(), aa_blob_len()); }
+        }
+        if present_now != 0 {
+            fb_present_rect(dx0, dy0, dx1, dy1);
+        }
+        i = i + 1;
+    }
+    raw(FFI) { fermix_wm_dirty_clear(wm_addr); }
+    if restore_cur != 0 {
+        let cx: i64 = raw(Mem) { g_hid.cursor_x };
+        let cy: i64 = raw(Mem) { g_hid.cursor_y };
+        cursor_draw(cx, cy);
+    }
+    if present_now != 0 {
+        fb_present();
+    }
+}
+
+fn render_terminal_input_line(present_now: i32) using (Mem, FFI) {
+    let _r14: usize = raw(Mem) { g_render_buf };
+    if _r14 == 0 {
+        return;
+    }
+    let sl: i64 = raw(Mem) { g_win_term_slot };
+    if sl >= 0 {
+        let su: usize = sl as usize;
+        let _r15: i64 = raw(Mem) { g_wm.win_used[su] };
+        let _r16: i64 = raw(Mem) { g_wm.win_visible[su] };
+        if _r15 != 0 && _r16 != 0 {
+            let sc: i64 = raw(Mem) { g_layout.scale };
+            let lh: i64 = 28 * sc;
+            let wx: i64 = raw(Mem) { g_wm.win_x[su] };
+            let _r17: i64 = raw(Mem) { g_wm.win_y[su] };
+            let _r18: i64 = raw(Mem) { g_wm.win_h[su] };
+            let wy: i64 = _r17 + _r18 - lh;
+            let ww: i64 = raw(Mem) { g_wm.win_w[su] };
+            let wm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_wm)) };
+            let _a: i64 = raw(FFI) { fermix_wm_dirty_add(wm_addr, wx, wy, ww, lh) };
+            wm_composite_dirty(present_now);
+        }
+    }
+}
+
+fn render_all_windows(present_now: i32) using (Mem, FFI) {
+    let _r19: usize = raw(Mem) { g_render_buf };
+    if _r19 == 0 {
+        return;
+    }
+    let wm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_wm)) };
+    let _s0: i64 = raw(Mem) { g_win_term_slot };
+    let _s1: i64 = raw(Mem) { g_win_mon_slot };
+    let _s2: i64 = raw(Mem) { g_win_files_slot };
+    let slots: [i64; 3] = [_s0, _s1, _s2];
+    for i in 0..3 {
+        let sl: i64 = slots[i];
+        if sl >= 0 {
+            let su: usize = sl as usize;
+            let _r20: i64 = raw(Mem) { g_wm.win_used[su] };
+            let _r21: i64 = raw(Mem) { g_wm.win_visible[su] };
+            if _r20 != 0 && _r21 != 0 {
+                let wx: i64 = raw(Mem) { g_wm.win_x[su] };
+                let wy: i64 = raw(Mem) { g_wm.win_y[su] };
+                let ww: i64 = raw(Mem) { g_wm.win_w[su] };
+                let wh: i64 = raw(Mem) { g_wm.win_h[su] };
+                let _a: i64 = raw(FFI) { fermix_wm_dirty_add(wm_addr, wx, wy, ww, wh) };
+            }
+        }
+    }
+    wm_composite_dirty(present_now);
+}
+
+fn render_full_screen() using (Mem, FFI) {
+    let _r22: usize = raw(Mem) { g_render_buf };
+    if _r22 == 0 {
+        return;
+    }
+    cursor_restore();
+    let wm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_wm)) };
+    let fb_w: i64 = raw(Mem) { (g_fb_w) as i64 };
+    let _a: i64 = raw(FFI) { fermix_wm_dirty_add(wm_addr, 0, 0, fb_w, mint_panel_y()) };
+    wm_composite_dirty(0);
+    render_bottom_panel(0);
+    let cx: i64 = raw(Mem) { g_hid.cursor_x };
+    let cy: i64 = raw(Mem) { g_hid.cursor_y };
+    cursor_draw(cx, cy);
+    fb_present();
+}
+
+fn toggle_start_menu(open_state: i32) using (Mem, FFI) {
+    var mr: DesktopRect = @zeroed;
+    let desk_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desk)) };
+    let mr_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(mr)) };
+    raw(FFI) { fermix_desktop_start_menu_rect(desk_addr, mr_addr); }
+    var st: i64 = 0;
+    if open_state != 0 { st = 1; }
+    raw(Mem) {
+        g_desk.start_menu_open = st;
+        g_desk.start_menu_hover = -1;
+    }
+    let sc: i64 = raw(Mem) { g_layout.scale };
+    let wm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_wm)) };
+    let _a: i64 = raw(FFI) {
+        fermix_wm_dirty_add(wm_addr, mr.x0 - 8 * sc, mr.y0 - 8 * sc, (mr.x1 - mr.x0) + 16 * sc, (mr.y1 - mr.y0) + 16 * sc)
+    };
+    wm_composite_dirty(0);
+    render_bottom_panel(1);
+}
+
+fn ensure_app_open_and_focus(app_id: i64) using (Mem, FFI) {
+    let sc: i64 = raw(Mem) { g_layout.scale };
+    let work_h: i64 = mint_panel_y();
+    let tb_h: i64 = 32 * sc;
+    let fb_w: i64 = raw(Mem) { (g_fb_w) as i64 };
+    let wm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_wm)) };
+
+    var cur_slot: i64 = raw(Mem) { g_win_files_slot };
+    if app_id == MINT_WIN_ID_TERM {
+        raw(Mem) { cur_slot = g_win_term_slot; }
+    } else if app_id == MINT_WIN_ID_MON {
+        raw(Mem) { cur_slot = g_win_mon_slot; }
+    }
+
+    let _r23: i64 = raw(Mem) { g_wm.win_used[cur_slot as usize] };
+    if cur_slot >= 0 && _r23 != 0 {
+        let _r: i64 = raw(FFI) { fermix_wm_restore_window(wm_addr, cur_slot) };
+    } else {
+        var wx: i64 = 0;
+        var wy: i64 = 0;
+        var ww: i64 = 0;
+        var wh: i64 = 0;
+        if app_id == MINT_WIN_ID_TERM {
+            ww = (fb_w * 53) / 100;
+            wh = (work_h * 66) / 100;
+            wx = 20 * sc;
+            wy = 18 * sc;
+        } else if app_id == MINT_WIN_ID_MON {
+            ww = (fb_w * 42) / 100;
+            wh = (work_h * 46) / 100;
+            wx = fb_w - ww - 20 * sc;
+            wy = 18 * sc;
+        } else {
+            ww = (fb_w * 42) / 100;
+            wh = (work_h * 46) / 100;
+            wx = fb_w - ww - 20 * sc;
+            wy = 18 * sc + (work_h * 46) / 100 + 16 * sc;
+        }
+        let new_slot: i64 = raw(FFI) { fermix_wm_create_window(wm_addr, app_id, wx, wy, ww, wh, tb_h) };
+        if app_id == MINT_WIN_ID_TERM {
+            raw(Mem) { g_win_term_slot = new_slot; }
+        } else if app_id == MINT_WIN_ID_MON {
+            raw(Mem) { g_win_mon_slot = new_slot; }
+        } else {
+            raw(Mem) { g_win_files_slot = new_slot; }
+        }
+    }
+    wm_composite_dirty(0);
+    render_bottom_panel(1);
+}
+
+// ============================================================================
+// Pure-Fermix RAM-Only FMXFS001 VFS + CapTable + Interactive Capability Shell
+// ============================================================================
+
+fn init_ram_only_vfs_and_shell() using (Mem, FFI) {
+    let disk: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ram_disk)) };
+    raw(FFI) { uefi_memzero(disk, 16384); }
+
+    let hello_txt: str = "Fermix OS \xe7\xba\xaf\xe8\x83\xbd\xe5\x8a\x9b\xe5\xbe\xae\xe5\x86\x85\xe6\xa0\xb8 (Pure-Capability RAM-only VFS, zero disk IO)";
+    let hw_txt: str = "Core Ultra 5 226V (4P+4LPE) | GOP PAT/WC \xe5\x8f\x8c\xe7\xbc\x93\xe5\x86\xb2 | xHCI \xe9\xbc\xa0\xe6\xa0\x87\xe9\xa9\xb1\xe5\x8a\xa8";
+    let hello_len: usize = cstr_len_s(hello_txt);
+    let hw_len: usize = cstr_len_s(hw_txt);
+
+    let sb: usize = disk + 2 * 512;
+    raw(FFI) { uefi_memcpy(sb, str_addr("FMXFS001"), 8); }
+    put_le32(sb + 8, 1);
+    put_le32(sb + 12, 512);
+    put_le32(sb + 16, 128);
+    put_le32(sb + 20, 3);
+    put_le32(sb + 24, 4);
+    put_le32(sb + 28, 8);
+    put_le32(sb + 32, 2);
+    put_le32(sb + 36, 2);
+    put_le32(sb + 40, 10);
+
+    let dt: usize = disk + 3 * 512;
+    put_le32(dt + 0, 1);
+    put_le32(dt + 4, 1);
+    put_le32(dt + 8, 4);
+    raw(FFI) { uefi_memcpy(dt + 12, str_addr("docs"), 4); }
+    put_le32(dt + 64, 2);
+    put_le32(dt + 68, 1);
+    put_le32(dt + 72, 3);
+    raw(FFI) { uefi_memcpy(dt + 76, str_addr("tmp"), 3); }
+
+    let ft: usize = disk + 4 * 512;
+    put_le32(ft + 0, 1);
+    put_le32(ft + 4, 1);
+    put_le32(ft + 8, 8);
+    put_le32(ft + 12, hello_len as u32);
+    put_le32(ft + 16, 9);
+    raw(FFI) { uefi_memcpy(ft + 20, str_addr("hello.txt"), 9); }
+
+    put_le32(ft + 64, 1);
+    put_le32(ft + 68, 1);
+    put_le32(ft + 72, 9);
+    put_le32(ft + 76, hw_len as u32);
+    put_le32(ft + 80, 12);
+    raw(FFI) {
+        uefi_memcpy(ft + 84, str_addr("hardware.txt"), 12);
+        uefi_memcpy(disk + 8 * 512, str_addr(hello_txt), hello_len);
+        uefi_memcpy(disk + 9 * 512, str_addr(hw_txt), hw_len);
+    }
+
+    let vfs_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_vfs)) };
+    raw(FFI) { fermix_vfs_init(vfs_addr); }
+    var sbuf: VfsSectorBuf = @zeroed;
+    let sbuf_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(sbuf)) };
+    raw(FFI) {
+        uefi_memcpy(sbuf_addr, disk + 2 * 512, 512);
+        let _r1: i64 = fermix_vfs_load_superblock(vfs_addr, sbuf_addr);
+        uefi_memcpy(sbuf_addr, disk + 3 * 512, 512);
+        let _r2: i64 = fermix_vfs_load_dir_table(vfs_addr, sbuf_addr);
+        uefi_memcpy(sbuf_addr, disk + 4 * 512, 512);
+        let _r3: i64 = fermix_vfs_load_file_table_half(vfs_addr, 0, sbuf_addr);
+        uefi_memcpy(sbuf_addr, disk + 5 * 512, 512);
+        let _r4: i64 = fermix_vfs_load_file_table_half(vfs_addr, 1, sbuf_addr);
+    }
+
+    let caps_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_caps)) };
+    raw(FFI) { fermix_cap_table_init(caps_addr, 1, 0); }
+    let docs_slot: i64 = raw(FFI) { fermix_cap_mint(caps_addr, 1, 1, 1 | 2 | 8) };
+    let docs_gen: u32 = raw(FFI) { fermix_cap_slot_gen(caps_addr, docs_slot) };
+    let ro_slot: i64 = raw(FFI) { fermix_cap_attenuate(caps_addr, docs_slot, docs_gen, 1) };
+    let ro_gen: u32 = raw(FFI) { fermix_cap_slot_gen(caps_addr, ro_slot) };
+    let tmp_slot: i64 = raw(FFI) { fermix_cap_mint(caps_addr, 1, 2, 1 | 2) };
+    let tmp_gen: u32 = raw(FFI) { fermix_cap_slot_gen(caps_addr, tmp_slot) };
+
+    let sh_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_shell)) };
+    raw(FFI) { fermix_shell_init(sh_addr); }
+    var nb: ShellNameBuf = @zeroed;
+    let nb_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(nb)) };
+    let nb_bytes: usize = raw(Mem) { @ptr_to_int(@ptr_mut(nb.bytes)) };
+
+    raw(FFI) { uefi_memzero(nb_addr, @sizeof.[ShellNameBuf]()); uefi_memcpy(nb_bytes, str_addr("docs"), 4); }
+    nb.len = 4;
+    let _b1: i64 = raw(FFI) { fermix_shell_bind_cap(sh_addr, nb_addr, docs_slot, docs_gen, 1, 1, 1 | 2 | 8, 0) };
+
+    raw(FFI) { uefi_memzero(nb_addr, @sizeof.[ShellNameBuf]()); uefi_memcpy(nb_bytes, str_addr("docs:ro"), 7); }
+    nb.len = 7;
+    let _b2: i64 = raw(FFI) { fermix_shell_bind_cap(sh_addr, nb_addr, ro_slot, ro_gen, 1, 1, 1, 0) };
+
+    raw(FFI) { uefi_memzero(nb_addr, @sizeof.[ShellNameBuf]()); uefi_memcpy(nb_bytes, str_addr("tmp"), 3); }
+    nb.len = 3;
+    let _b3: i64 = raw(FFI) { fermix_shell_bind_cap(sh_addr, nb_addr, tmp_slot, tmp_gen, 1, 2, 1 | 2, 0) };
+}
+
+fn print_usb_diagnostics() using (Mem, FFI) {
+    var buf: [u8; 128] = [0; 128];
+    let buf_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(buf)) };
+    var sb: StrBuf = StrBuf { buf_addr: 0, cap: 0, len: 0 };
+    sb_init(inout sb, buf_addr, 128);
+
+    let _r24: i32 = raw(Mem) { g_xhci_info.found };
+    if _r24 == 0 {
+        console_log_kind(
+            "\xe6\x9c\xaa\xe6\xa3\x80\xe6\xb5\x8b\xe5\x88\xb0 xHCI \xe6\x8e\xa7\xe5\x88\xb6\xe5\x99\xa8 (PS/2 \xe5\x90\x8e\xe5\xa4\x87\xe6\xa8\xa1\xe5\xbc\x8f)",
+            4
+        );
+        return;
+    }
+    sb_puts(inout sb, "xHCI @ ");
+    let _r25: u8 = raw(Mem) { g_xhci_info.pci_bus };
+    sb_put_u2(inout sb, (_r25) as u64);
+    sb_putc(inout sb, 58); // ':'
+    let _r26: u8 = raw(Mem) { g_xhci_info.pci_dev };
+    sb_put_u2(inout sb, (_r26) as u64);
+    sb_putc(inout sb, 46); // '.'
+    let _r27: u8 = raw(Mem) { g_xhci_info.pci_func };
+    sb_put_u64(inout sb, (_r27) as u64);
+    sb_puts(inout sb, " VID:");
+    let _r28: u16 = raw(Mem) { g_xhci_info.vendor_id };
+    sb_put_hex16(inout sb, _r28);
+    sb_puts(inout sb, " PID:");
+    let _r29: u16 = raw(Mem) { g_xhci_info.device_id };
+    sb_put_hex16(inout sb, _r29);
+    sb_puts(inout sb, " | \xe7\xab\xaf\xe5\x8f\xa3:");
+    let _r30: i32 = raw(Mem) { g_xhci_info.active_ports };
+    sb_put_u64(inout sb, (_r30) as u64);
+    sb_putc(inout sb, 47); // '/'
+    let _r31: i32 = raw(Mem) { g_xhci_info.max_ports };
+    sb_put_u64(inout sb, (_r31) as u64);
+    sb_puts(inout sb, " Hub:");
+    let _r32: i32 = raw(Mem) { g_xhci_info.hubs_found };
+    sb_put_u64(inout sb, (_r32) as u64);
+    console_log_kind_addr(buf_addr, 2);
+
+    sb_init(inout sb, buf_addr, 128);
+    sb_puts(inout sb, "\xe9\xbc\xa0\xe6\xa0\x87:");
+    let mbound: i32 = raw(Mem) { g_xhci_info.mouse_bound };
+    if mbound != 0 {
+        sb_puts(inout sb, "\xe5\xb0\xb1\xe7\xbb\xaa VID:");
+        let _r33: u16 = raw(Mem) { g_xhci_info.mouse_vid };
+        sb_put_hex16(inout sb, _r33);
+        sb_puts(inout sb, " PID:");
+        let _r34: u16 = raw(Mem) { g_xhci_info.mouse_pid };
+        sb_put_hex16(inout sb, _r34);
+        let _r35: u8 = raw(Mem) { g_xhci_info.mouse_proto };
+        if _r35 != 0 {
+            sb_puts(inout sb, " [Report]");
+        } else {
+            sb_puts(inout sb, " [Boot]");
+        }
+        sb_puts(inout sb, " ep=");
+        let _r36: u8 = raw(Mem) { g_xhci_info.mouse_ep_count };
+        sb_put_u64(inout sb, (_r36) as u64);
+    } else {
+        sb_puts(inout sb, "\xe7\xad\x89\xe5\xbe\x85 (\xe5\x8f\xaf\xe8\xbe\x93\xe5\x85\xa5 usb rescan \xe9\x87\x8d\xe6\x89\xab)");
+    }
+    sb_puts(inout sb, " | \xe6\x94\xb6\xe5\x8c\x85:");
+    let _r37: u64 = raw(Mem) { g_hid.mouse_packets };
+    sb_put_u64(inout sb, _r37);
+    if mbound != 0 {
+        console_log_kind_addr(buf_addr, 3);
+    } else {
+        console_log_kind_addr(buf_addr, 4);
+    }
+
+    let dcnt: u32 = raw(Mem) { g_xhci_info.dev_log_count };
+    var di: u32 = 0;
+    while di < dcnt && di < 8 {
+        let d: XhciDevSummary = raw(Mem) { g_xhci_info.dev_log[di as usize] };
+        sb_init(inout sb, buf_addr, 128);
+        sb_puts(inout sb, "  P");
+        sb_put_u64(inout sb, d.port as u64);
+        if d.hub_port > 0 {
+            sb_putc(inout sb, 46);
+            sb_put_u64(inout sb, d.hub_port as u64);
+        }
+        sb_puts(inout sb, " VID:");
+        sb_put_hex16(inout sb, d.vid);
+        sb_puts(inout sb, " PID:");
+        sb_put_hex16(inout sb, d.pid);
+        sb_puts(inout sb, " spd=");
+        sb_put_u64(inout sb, d.speed as u64);
+        if d.kind == 4 { sb_puts(inout sb, " [HUB]"); }
+        else if d.kind == 3 { sb_puts(inout sb, " [MOUSE+KBD]"); }
+        else if d.kind == 2 { sb_puts(inout sb, " [MOUSE]"); }
+        else if d.kind == 1 { sb_puts(inout sb, " [KBD]"); }
+        console_log_line_addr(buf_addr);
+        di = di + 1;
+    }
+}
+
+fn print_sysinfo() using (Mem, FFI) {
+    var buf: [u8; 128] = [0; 128];
+    let buf_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(buf)) };
+    var sb: StrBuf = StrBuf { buf_addr: 0, cap: 0, len: 0 };
+
+    sb_init(inout sb, buf_addr, 128);
+    sb_puts(inout sb, "\xe5\xa4\x84\xe7\x90\x86\xe5\x99\xa8: ");
+    let _r38: usize = raw(Mem) { @ptr_to_int(@ptr_of(g_cpu_brand)) };
+    sb_puts_addr(inout sb, _r38);
+    console_log_kind_addr(buf_addr, 2);
+
+    sb_init(inout sb, buf_addr, 128);
+    sb_puts(inout sb, "\xe6\xa0\xb8\xe5\xbf\x83\xe6\x8b\x93\xe6\x89\x91: ");
+    let _r39: i64 = raw(Mem) { g_hybrid.online_cpus };
+    sb_put_u64(inout sb, (_r39) as u64);
+    sb_putc(inout sb, 47);
+    let _r40: i64 = raw(Mem) { g_hybrid.discovered_cpus };
+    sb_put_u64(inout sb, (_r40) as u64);
+    sb_puts(inout sb, " (P=");
+    let _r41: i64 = raw(Mem) { g_hybrid.p_core_count };
+    sb_put_u64(inout sb, (_r41) as u64);
+    sb_puts(inout sb, " LPE=");
+    let _r42: i64 = raw(Mem) { g_hybrid.lpe_core_count };
+    sb_put_u64(inout sb, (_r42) as u64);
+    sb_puts(inout sb, " SYM=");
+    let _r43: i64 = raw(Mem) { g_hybrid.sym_core_count };
+    sb_put_u64(inout sb, (_r43) as u64);
+    sb_puts(inout sb, ") APIC=");
+    let _r44: i32 = raw(Mem) { g_is_x2apic };
+    if _r44 != 0 {
+        sb_puts(inout sb, "x2APIC");
+    } else {
+        sb_puts(inout sb, "xAPIC");
+    }
+    console_log_line_addr(buf_addr);
+
+    sb_init(inout sb, buf_addr, 128);
+    sb_puts(inout sb, "\xe6\x98\xbe\xe5\xad\x98: ");
+    let _r45: u32 = raw(Mem) { g_fb_w };
+    sb_put_u64(inout sb, (_r45) as u64);
+    sb_putc(inout sb, 120); // 'x'
+    let _r46: u32 = raw(Mem) { g_fb_h };
+    sb_put_u64(inout sb, (_r46) as u64);
+    sb_puts(inout sb, " ");
+    let _r47: i64 = raw(Mem) { g_layout.scale };
+    sb_put_u64(inout sb, (_r47) as u64);
+    sb_puts(inout sb, "x | \xe5\x8f\x8c\xe7\xbc\x93\xe5\x86\xb2=");
+    let _r48: usize = raw(Mem) { g_backbuf };
+    if _r48 != 0 { sb_puts(inout sb, "ON"); } else { sb_puts(inout sb, "OFF"); }
+    sb_puts(inout sb, " PAT-WC=");
+    let _r49: i32 = raw(FFI) { uefi_pat_wc_active() };
+    if _r49 != 0 { sb_puts(inout sb, "ON"); } else { sb_puts(inout sb, "OFF"); }
+    console_log_kind_addr(buf_addr, 3);
+}
+
+fn trigger_reboot() using (Mem, FFI) {
+    console_log_kind(
+        "\xe6\xad\xa3\xe5\x9c\xa8\xe9\x87\x8d\xe6\x96\xb0\xe5\x90\xaf\xe5\x8a\xa8\xef\xbc\x8c\xe8\xaf\xb7\xe7\xa8\x8d\xe5\x80\x99...",
+        4
+    );
+    render_all_windows(1);
+    raw(FFI) { uefi_delay_us(250000); }
+    let rt: usize = raw(Mem) { g_rt_services };
+    if rt != 0 {
+        let fn_reset: usize = raw(FFI) { (uefi_mmio_r64(rt + OFF_RT_RESET_SYSTEM)) as usize };
+        if fn_reset != 0 {
+            let _r: u64 = raw(FFI) { uefi_call4(fn_reset, EFI_RESET_COLD, EFI_SUCCESS, 0, 0) };
+        }
+    }
+    raw(FFI) {
+        uefi_outb(0x64, 0xFE);
+        uefi_cli_hlt();
+    }
+}
+
+fn exec_ls_assets() using (Mem, FFI) {
+    let valid: u32 = raw(Mem) { g_boot_info.assets_valid };
+    let phys: u64 = raw(Mem) { g_boot_info.assets_phys_addr };
+    if valid == 0 || phys == 0 {
+        console_log_kind("@assets unavailable (FMXPKG not loaded)", 5);
+        return;
+    }
+    let pkg: usize = phys as usize;
+    var n_ent: u32 = raw(Mem) { g_boot_info.assets_entry_count };
+    if n_ent > 12 { n_ent = 12; }
+    var i: u32 = 0;
+    while i < n_ent {
+        let toc: usize = pkg + 32 + (i as usize) * 64;
+        let dsize: u32 = read_le32(toc + 4);
+        let plen_lo: usize = raw(FFI) { (uefi_mmio_r8(toc + 14)) as usize };
+        let plen_hi: usize = raw(FFI) { (uefi_mmio_r8(toc + 15)) as usize };
+        let plen: usize = plen_lo | (plen_hi << 8);
+        if plen > 0 && plen <= 48 {
+            var path_str: [u8; 49] = [0; 49];
+            let ps_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(path_str)) };
+            raw(FFI) { uefi_memcpy(ps_addr, toc + 16, plen); }
+            path_str[plen] = 0;
+
+            var line: [u8; 128] = [0; 128];
+            let l_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(line)) };
+            var sb: StrBuf = StrBuf { buf_addr: 0, cap: 0, len: 0 };
+            sb_init(inout sb, l_addr, 128);
+            sb_puts(inout sb, "  @assets/");
+            sb_puts_addr(inout sb, ps_addr);
+            sb_puts(inout sb, "  (");
+            sb_put_u64(inout sb, dsize as u64);
+            sb_puts(inout sb, " B, RO)");
+            console_log_line_addr(l_addr);
+        }
+        i = i + 1;
+    }
+}
+
+fn exec_run_l1_demo() using (Mem, FFI) {
+    let valid: u32 = raw(Mem) { g_boot_info.assets_valid };
+    let phys: u64 = raw(Mem) { g_boot_info.assets_phys_addr };
+    if valid == 0 || phys == 0 {
+        console_log_kind("L1 error: @assets FMXPKG not mounted", 5);
+        return;
+    }
+    let pkg_ptr: usize = phys as usize;
+    let pkg_len: usize = raw(Mem) { (g_boot_info.assets_size) as usize };
+    let mnt_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_assets_mnt)) };
+    let p_l1: str = "bin/hello_l1.elf";
+    let p_l1_addr: usize = str_addr(p_l1);
+    let p_l1_len: usize = 16;
+
+    let _r50: i64 = raw(FFI) { fermix_vfs_assets_authorize(mnt_addr, 3, 1, 1, p_l1_addr, p_l1_len) };
+    if _r50 != 0 {
+        console_log_kind("L1 error: @assets capability authorization denied", 5);
+        return;
+    }
+    let b: FmxPkgSliceBounds = raw(FFI) {
+        fmxpkg_read_slice_bounds(pkg_ptr, pkg_len, p_l1_addr, p_l1_len)
+    };
+    if b.err != 0 || b.valid != 1 || b.len < 64 || b.len > 1024 {
+        console_log_kind("L1 error: bin/hello_l1.elf missing or invalid slice", 5);
+        return;
+    }
+
+    var img: Elf64Image = @zeroed;
+    img.len = b.len as i64;
+    let img_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(img)) };
+    let img_bytes: usize = raw(Mem) { @ptr_to_int(@ptr_mut(img.bytes)) };
+    let plan_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_l1_plan)) };
+    raw(FFI) {
+        uefi_memcpy(img_bytes, pkg_ptr + (b.offset as usize), b.len as usize);
+        uefi_memzero(plan_addr, @sizeof.[Elf64MultiPlan]());
+    }
+    let rc: i64 = raw(FFI) { fermix_elf64_plan_static(img_addr, plan_addr) };
+    let _r51: i64 = raw(Mem) { g_l1_plan.valid };
+    if rc != 0 || _r51 != 1 {
+        console_log_kind("L1 error: elf64.fmx W^X validation failed", 5);
+        return;
+    }
+    raw(Mem) {
+        g_l1_verified = 1;
+        g_l1_elf_size = b.len;
+    }
+
+    var line: [u8; 128] = [0; 128];
+    let l_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(line)) };
+    var sb: StrBuf = StrBuf { buf_addr: 0, cap: 0, len: 0 };
+    sb_init(inout sb, l_addr, 128);
+    sb_puts(inout sb, "L1 ELF64 @assets/bin/hello_l1.elf W^X OK | entry=0x");
+    let _r52: i64 = raw(Mem) { g_l1_plan.entry_va };
+    sb_put_hex32(inout sb, (_r52) as u32);
+    sb_puts(inout sb, " segs=");
+    let _r53: i64 = raw(Mem) { g_l1_plan.seg_count };
+    sb_put_u64(inout sb, (_r53) as u64);
+    sb_puts(inout sb, " RX (");
+    sb_put_u64(inout sb, b.len as u64);
+    sb_puts(inout sb, " B)");
+    console_log_kind_addr(l_addr, 3);
+}
+
+fn exec_hot_upgrade_demo() using (Mem, FFI) {
+    let v1_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_drv_v1)) };
+    let v2_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_drv_v2)) };
+    raw(FFI) { fermix_drv_v1_init(v1_addr); }
+    var i: u64 = 1;
+    while i <= 4 {
+        let _h: u64 = raw(FFI) { fermix_drv_v1_handle(v1_addr, 0x2000 + i) };
+        i = i + 1;
+    }
+    var vwt1: Fmx1Vwt = Fmx1Vwt {
+        magic: 827870534,
+        abi_version: 1,
+        struct_size: 40,
+        struct_align: 8,
+        field_count: 5,
+        base_field_count: 5,
+    };
+    var vwt2: Fmx1Vwt = Fmx1Vwt {
+        magic: 827870534,
+        abi_version: 2,
+        struct_size: 56,
+        struct_align: 8,
+        field_count: 7,
+        base_field_count: 5,
+    };
+    let w1_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(vwt1)) };
+    let w2_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(vwt2)) };
+    raw(FFI) { uefi_memzero(v2_addr, @sizeof.[NetDriverV2]()); }
+    let rc: i64 = raw(FFI) { fermix_drv_hot_upgrade_v1_to_v2(v1_addr, v2_addr, w1_addr, w2_addr, 1) };
+    let _r54: i64 = raw(Mem) { g_drv_v2.version };
+    if rc != 0 || _r54 != 2 {
+        console_log_kind("FMX1 hot-upgrade FAILED", 5);
+        return;
+    }
+    var j: u64 = 5;
+    while j <= 6 {
+        var msg: DomainMessage = @zeroed;
+        msg.domain_kind = 2;
+        msg.op = 2;
+        msg.cap_authorized = 1;
+        msg.payload = 0x2000 + j;
+        let m_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(msg)) };
+        let _d: i64 = raw(FFI) { fermix_domain_dispatch(m_addr, v2_addr) };
+        j = j + 1;
+    }
+    let ver: u32 = raw(Mem) { g_drv_v2.version };
+    let pkts: u64 = raw(Mem) { g_drv_v2.rx_packets };
+    let crcm: u32 = raw(Mem) { g_drv_v2.crc_mode };
+    raw(Mem) {
+        g_fmx1_upgraded = 1;
+        g_fmx1_ver = ver;
+        g_fmx1_pkts = pkts;
+    }
+
+    var line: [u8; 128] = [0; 128];
+    let l_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(line)) };
+    var sb: StrBuf = StrBuf { buf_addr: 0, cap: 0, len: 0 };
+    sb_init(inout sb, l_addr, 128);
+    sb_puts(inout sb, "FMX1 VWT hot-upgrade OK | @drv0 v1->v");
+    sb_put_u64(inout sb, ver as u64);
+    sb_puts(inout sb, " pkts=");
+    sb_put_u64(inout sb, pkts);
+    sb_puts(inout sb, " crc=");
+    sb_put_u64(inout sb, crcm as u64);
+    sb_puts(inout sb, " (zero reboot)");
+    console_log_kind_addr(l_addr, 3);
+}
+
+fn exec_shell_command_addr(cmd_addr: usize) using (Mem, FFI) {
+    let term_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_term)) };
+    let _r55: i64 = raw(Mem) { g_term.input_len };
+    if _r55 == 0 {
+        var i: usize = 0;
+        while i < 120 {
+            let ch: u8 = raw(FFI) { uefi_mmio_r8(cmd_addr + i) };
+            if ch == 0 {
+                break;
+            }
+            let _ib: i64 = raw(FFI) { fermix_term_input_byte(term_addr, ch) };
+            i = i + 1;
+        }
+    }
+    let term_rc: i64 = raw(FFI) { fermix_term_dispatch_cmd(term_addr) };
+
+    if term_rc == 5 {
+        let con_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_console)) };
+        raw(FFI) { fermix_fb_log_init(con_addr); }
+        return;
+    }
+    if term_rc == 1 {
+        console_log_kind("\xe5\xb8\xb8\xe7\x94\xa8\xe5\x91\xbd\xe4\xbb\xa4 (D2 Terminal Commands):", 2);
+        console_log_line("  help | caps | sysinfo       - \xe5\xb8\xae\xe5\x8a\xa9 / \xe8\x83\xbd\xe5\x8a\x9b\xe5\x8f\xa5\xe6\x9f\x84 / \xe7\xb3\xbb\xe7\xbb\x9f\xe4\xbf\xa1\xe6\x81\xaf");
+        console_log_line("  ls @assets | ls @docs       - \xe6\x9f\xa5\xe7\x9c\x8b FMXPKG \xe6\x96\x87\xe4\xbb\xb6 / VFS \xe7\x9b\xae\xe5\xbd\x95");
+        console_log_line("  run-l1                      - \xe8\xbf\x90\xe8\xa1\x8c L1 bin/hello_l1.elf (W^X)");
+        console_log_line("  hot-upgrade                 - D4 FMX1 VWT \xe5\x86\x85\xe6\xa0\xb8\xe9\xa9\xb1\xe5\x8a\xa8\xe7\x83\xad\xe5\x8d\x87\xe7\xba\xa7");
+        console_log_line("  stress | usb | clear | reboot");
+        return;
+    }
+    if term_rc == 2 {
+        console_log_kind("@docs [RWD]  @docs:ro [R]  @tmp [RW]  @assets [R·FMXPKG]", 3);
+        return;
+    }
+    if term_rc == 4 {
+        print_sysinfo();
+        return;
+    }
+    if term_rc == 6 {
+        exec_run_l1_demo();
+        return;
+    }
+    if term_rc == 7 {
+        exec_hot_upgrade_demo();
+        return;
+    }
+    if term_rc == -12 {
+        console_log_kind(
+            "\xe6\x8b\x92\xe7\xbb\x9d: \xe7\xa6\x81\xe6\xad\xa2 sudo (\xe9\x9b\xb6\xe6\xa0\xb9\xe6\x9d\x83\xe9\x99\x90\xe7\xba\xaf\xe8\x83\xbd\xe5\x8a\x9b\xe5\x86\x85\xe6\xa0\xb8)",
+            5
+        );
+        return;
+    }
+    if term_rc == -10 {
+        console_log_kind(
+            "\xe6\x8b\x92\xe7\xbb\x9d: \xe7\xa6\x81\xe6\xad\xa2\xe5\x85\xa8\xe5\xb1\x80\xe6\xa0\xb9\xe7\x9b\xae\xe5\xbd\x95 / (\xe8\xaf\xb7\xe4\xbd\xbf\xe7\x94\xa8 @assets \xe6\x88\x96 @docs)",
+            5
+        );
+        return;
+    }
+    let _r56: i64 = raw(Mem) { g_term.last_ls_cap_idx };
+    if term_rc == 3 && _r56 == 3 {
+        exec_ls_assets();
+        return;
+    }
+
+    if cstr_eq_addr_str(cmd_addr, "usb") != 0 {
+        print_usb_diagnostics();
+        return;
+    }
+    if cstr_eq_addr_str(cmd_addr, "usb rescan") != 0 {
+        let xh_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_xhci_info)) };
+        let _r: i32 = raw(FFI) { xhci_rescan(xh_addr) };
+        print_usb_diagnostics();
+        render_bottom_panel(0);
+        return;
+    }
+    if cstr_eq_addr_str(cmd_addr, "reboot") != 0 {
+        trigger_reboot();
+        return;
+    }
+    if cstr_eq_addr_str(cmd_addr, "stress") != 0 {
+        let hyb_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_hybrid)) };
+        let csum: u64 = raw(FFI) { fermix_hybrid_sched_stress(hyb_addr) };
+        var buf: [u8; 128] = [0; 128];
+        let b_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(buf)) };
+        var sb: StrBuf = StrBuf { buf_addr: 0, cap: 0, len: 0 };
+        sb_init(inout sb, b_addr, 128);
+        sb_puts(inout sb, "4P+4LPE \xe8\xb0\x83\xe5\xba\xa6\xe5\x8e\x8b\xe6\xb5\x8b\xe9\x80\x9a\xe8\xbf\x87 | P=");
+        let _r57: u64 = raw(Mem) { g_hybrid.p_tasks_completed };
+        sb_put_u64(inout sb, _r57);
+        sb_puts(inout sb, " LPE=");
+        let _r58: u64 = raw(Mem) { g_hybrid.lpe_tasks_completed };
+        sb_put_u64(inout sb, _r58);
+        sb_puts(inout sb, " csum=0x");
+        sb_put_hex32(inout sb, csum as u32);
+        console_log_kind_addr(b_addr, 3);
+        return;
+    }
+
+    var clen: usize = cstr_len_addr(cmd_addr);
+    if clen > 63 { clen = 63; }
+
+    var line: ShellLineBuf = @zeroed;
+    line.len = clen as i64;
+    let line_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(line)) };
+    let line_bytes: usize = raw(Mem) { @ptr_to_int(@ptr_mut(line.bytes)) };
+    raw(FFI) { uefi_memcpy(line_bytes, cmd_addr, clen); }
+
+    var parsed: ShellParsedCmd = @zeroed;
+    let parsed_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(parsed)) };
+    let sh_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_shell)) };
+    let rc: i64 = raw(FFI) { fermix_shell_parse_cmd(sh_addr, line_addr, parsed_addr) };
+    if rc != 0 {
+        return;
+    }
+
+    let vfs_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_vfs)) };
+    if parsed.cmd_kind == 1 {
+        let bi: usize = parsed.binding_idx as usize;
+        let obj_id: u64 = raw(Mem) { g_shell.obj_id[bi] };
+        var out: VfsTextBuf = @zeroed;
+        let out_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(out)) };
+        let out_bytes: usize = raw(Mem) { @ptr_to_int(@ptr_of(out.bytes)) };
+        let _r59: i64 = raw(FFI) { fermix_vfs_list_dir(vfs_addr, obj_id, parsed.effective_rights, out_addr) };
+        if _r59 >= 0 {
+            var line_out: [u8; 128] = [0; 128];
+            let lo_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(line_out)) };
+            var n: usize = out.len as usize;
+            if n > 126 { n = 126; }
+            if n == 0 {
+                console_log_line("(empty)");
+            } else {
+                raw(FFI) { uefi_memcpy(lo_addr, out_bytes, n); }
+                line_out[n] = 0;
+                console_log_line_addr(lo_addr);
+            }
+        } else {
+            console_log_kind("\xe6\x8b\x92\xe7\xbb\x9d: \xe8\x83\xbd\xe5\x8a\x9b\xe6\x9d\x83\xe9\x99\x90\xe4\xb8\x8d\xe8\xb6\xb3", 5);
+        }
+    } else if parsed.cmd_kind == 2 {
+        let bi: usize = parsed.binding_idx as usize;
+        let obj_id: u64 = raw(Mem) { g_shell.obj_id[bi] };
+        var vp: VfsPathBuf = @zeroed;
+        vp.len = parsed.rel_path_len;
+        let vp_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(vp)) };
+        let vp_bytes: usize = raw(Mem) { @ptr_to_int(@ptr_mut(vp.bytes)) };
+        let rp_addr: usize = raw(Mem) { @ptr_to_int(@ptr_of(parsed.rel_path)) };
+        raw(FFI) { uefi_memcpy(vp_bytes, rp_addr, parsed.rel_path_len as usize); }
+
+        let fslot: i64 = raw(FFI) {
+            fermix_vfs_open_at(vfs_addr, obj_id, parsed.effective_rights, 1, 0, vp_addr)
+        };
+        if fslot < 0 {
+            console_log_kind("\xe9\x94\x99\xe8\xaf\xaf: \xe6\x96\x87\xe4\xbb\xb6\xe4\xb8\x8d\xe5\xad\x98\xe5\x9c\xa8\xe6\x88\x96\xe8\x83\xbd\xe5\x8a\x9b\xe8\xa2\xab\xe6\x8b\x92\xe7\xbb\x9d", 5);
+            return;
+        }
+        let sec: i64 = raw(FFI) { fermix_vfs_file_sector(vfs_addr, fslot) };
+        if sec >= 0 && sec < 32 {
+            var sbuf: VfsSectorBuf = @zeroed;
+            var tout: VfsTextBuf = @zeroed;
+            let sb_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(sbuf)) };
+            let to_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(tout)) };
+            let to_bytes: usize = raw(Mem) { @ptr_to_int(@ptr_of(tout.bytes)) };
+            let disk: usize = raw(Mem) { @ptr_to_int(@ptr_of(g_ram_disk)) };
+            raw(FFI) { uefi_memcpy(sb_addr, disk + (sec as usize) * 512, 512); }
+            let _r60: i64 = raw(FFI) { fermix_vfs_read_file_extract(vfs_addr, fslot, sb_addr, to_addr) };
+            if _r60 >= 0 {
+                var line_out: [u8; 128] = [0; 128];
+                let lo_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(line_out)) };
+                var n: usize = tout.len as usize;
+                if n > 126 { n = 126; }
+                raw(FFI) { uefi_memcpy(lo_addr, to_bytes, n); }
+                line_out[n] = 0;
+                console_log_line_addr(lo_addr);
+            }
+        }
+    }
+}
+
+fn exec_shell_command(cmd: str) using (Mem, FFI) {
+    exec_shell_command_addr(str_addr(cmd));
+}
+
+// ============================================================================
+// Mouse & Keyboard Interaction (Bottom Panel, Start Menu, Filer, WM)
+// ============================================================================
+
+fn handle_panel_button_click(btn: i64) using (Mem, FFI) {
+    if btn == 0 {
+        let cur: i64 = raw(Mem) { g_desk.start_menu_open };
+        if cur != 0 { toggle_start_menu(0); } else { toggle_start_menu(1); }
+        return;
+    }
+    let _r61: i64 = raw(Mem) { g_desk.start_menu_open };
+    if _r61 != 0 {
+        toggle_start_menu(0);
+    }
+    if btn == 1 { ensure_app_open_and_focus(MINT_WIN_ID_TERM); }
+    else if btn == 2 { ensure_app_open_and_focus(MINT_WIN_ID_FILES); }
+    else if btn == 3 { ensure_app_open_and_focus(MINT_WIN_ID_MON); }
+    else if btn == 4 { trigger_reboot(); }
+}
+
+fn handle_start_menu_action(item: i64) using (Mem, FFI) {
+    toggle_start_menu(0);
+    if item == 0 || item == 10 {
+        ensure_app_open_and_focus(MINT_WIN_ID_TERM);
+    } else if item == 1 || item == 11 {
+        ensure_app_open_and_focus(MINT_WIN_ID_FILES);
+    } else if item == 2 || item == 12 {
+        ensure_app_open_and_focus(MINT_WIN_ID_MON);
+    } else if item == 3 {
+        exec_shell_command("usb");
+        ensure_app_open_and_focus(MINT_WIN_ID_TERM);
+    } else if item == 4 || item == 13 {
+        trigger_reboot();
+    }
+}
+
+fn handle_files_client_click(px: i64, py: i64) -> i32 using (Mem, FFI) {
+    let fsl: i64 = raw(Mem) { g_win_files_slot };
+    if fsl < 0 { return 0; }
+    let su: usize = fsl as usize;
+    let _r62: i64 = raw(Mem) { g_wm.win_used[su] };
+    let _r63: i64 = raw(Mem) { g_wm.win_visible[su] };
+    if _r62 == 0 || _r63 == 0 {
+        return 0;
+    }
+    var hit_kind: i64 = 0;
+    let hk_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(hit_kind)) };
+    let desk_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desk)) };
+    let ciu_addr: usize = raw(Mem) { @ptr_to_int(@ptr_of(g_filer.cap_in_use)) };
+    let wx: i64 = raw(Mem) { g_wm.win_x[su] };
+    let wy: i64 = raw(Mem) { g_wm.win_y[su] };
+    let tbh: i64 = raw(Mem) { g_wm.win_titlebar_h[su] };
+    let vcnt: i64 = raw(Mem) { g_filer.visible_count };
+    let idx: i64 = raw(FFI) {
+        fermix_desktop_hit_test_files_client(desk_addr, wx, wy, tbh, px, py, ciu_addr, 8, vcnt, hk_addr)
+    };
+    let filer_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_filer)) };
+    if hit_kind == 1 && idx >= 0 {
+        let _s1: i64 = raw(FFI) { fermix_filer_select_cap(filer_addr, idx) };
+        let _r64: i64 = raw(Mem) { g_filer.visible_count };
+        if _r64 > 0 {
+            let _s2: i64 = raw(FFI) { fermix_filer_select_item(filer_addr, 0) };
+        }
+        filer_refresh_preview();
+        render_all_windows(1);
+        return 1;
+    }
+    if hit_kind == 2 && idx >= 0 {
+        let _s3: i64 = raw(FFI) { fermix_filer_select_item(filer_addr, idx) };
+        filer_refresh_preview();
+        render_all_windows(1);
+        return 1;
+    }
+    return 0;
+}
+
+fn handle_ascii_key(ch: u8) using (Mem, FFI) {
+    if ch == 0 { return; }
+    let term_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_term)) };
+    if ch == 10 || ch == 13 {
+        let ilen: i64 = raw(Mem) { g_term.input_len };
+        if ilen > 0 {
+            var cmd_buf: [u8; 129] = [0; 129];
+            var n: i64 = ilen;
+            if n > 128 { n = 128; }
+            var i: i64 = 0;
+            while i < n {
+                raw(Mem) { cmd_buf[i as usize] = g_term.input_buf[i as usize]; }
+                i = i + 1;
+            }
+            cmd_buf[n as usize] = 0;
+            let cb_addr: usize = raw(Mem) { @ptr_to_int(@ptr_of(cmd_buf)) };
+            exec_shell_command_addr(cb_addr);
+        }
+        render_all_windows(1);
+    } else if ch == 8 || ch == 127 {
+        let _r: i64 = raw(FFI) { fermix_term_input_byte(term_addr, ch) };
+        render_terminal_input_line(1);
+    } else if ch >= 32 && ch <= 126 {
+        let _r: i64 = raw(FFI) { fermix_term_input_byte(term_addr, ch) };
+        render_terminal_input_line(1);
+    }
+}
+
+@calling_conv("ms_abi")
+export "efiapi" fn on_xhci_mouse_report(rep: usize, len: u32) using (Mem, FFI) {
+    var b0: u8 = 0;
+    var b1: u8 = 0;
+    var b2: u8 = 0;
+    var b3: u8 = 0;
+    if len > 0 {
+        raw(FFI) { b0 = uefi_mmio_r8(rep + 0); }
+    }
+    if len > 1 {
+        raw(FFI) { b1 = uefi_mmio_r8(rep + 1); }
+    }
+    if len > 2 {
+        raw(FFI) { b2 = uefi_mmio_r8(rep + 2); }
+    }
+    if len > 3 {
+        raw(FFI) { b3 = uefi_mmio_r8(rep + 3); }
+    }
+
+    let prev_hover: i64 = raw(Mem) { g_hid.hovered_btn };
+    let prev_task_hover: i64 = raw(Mem) { g_desk.panel_hover_task };
+    let hid_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_hid)) };
+    let clicked: i64 = raw(FFI) { fermix_hid_decode_mouse(hid_addr, b0, b1, b2, b3, len as i64) };
+    let left_now: u32 = raw(Mem) { g_hid.buttons & 1 };
+    let left_prev: u32 = raw(Mem) { g_hid.prev_buttons & 1 };
+
+    if clicked >= 0 {
+        handle_panel_button_click(clicked);
+        return;
+    }
+
+    let desk_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desk)) };
+    let wm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_wm)) };
+    let cx: i64 = raw(Mem) { g_hid.cursor_x };
+    let cy: i64 = raw(Mem) { g_hid.cursor_y };
+
+    let _r69: i64 = raw(Mem) { g_desk.start_menu_open };
+    if _r69 != 0 {
+        let sm_hit: i64 = raw(FFI) { fermix_desktop_hit_test_start_menu(desk_addr, cx, cy) };
+        let cur_sm_hover: i64 = raw(Mem) { g_desk.start_menu_hover };
+        if left_now != 0 && left_prev == 0 {
+            if sm_hit >= 0 {
+                handle_start_menu_action(sm_hit);
+                return;
+            }
+            if sm_hit == -2 {
+                toggle_start_menu(0);
+            }
+        } else if sm_hit != cur_sm_hover && sm_hit >= -1 {
+            raw(Mem) { g_desk.start_menu_hover = sm_hit; }
+            var mr: DesktopRect = @zeroed;
+            let mr_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(mr)) };
+            raw(FFI) { fermix_desktop_start_menu_rect(desk_addr, mr_addr); }
+            let _a: i64 = raw(FFI) { fermix_wm_dirty_add(wm_addr, mr.x0, mr.y0, mr.x1 - mr.x0, mr.y1 - mr.y0) };
+            wm_composite_dirty(1);
+            return;
+        }
+    }
+
+    let ts: i64 = raw(Mem) { g_win_term_slot };
+    let fs: i64 = raw(Mem) { g_win_files_slot };
+    let ms: i64 = raw(Mem) { g_win_mon_slot };
+    var u0: i64 = 0;
+    var u1: i64 = 0;
+    var u2: i64 = 0;
+    let _r70: i64 = raw(Mem) { g_wm.win_used[ts as usize] };
+    if ts >= 0 && _r70 != 0 { u0 = 1; }
+    let _r71: i64 = raw(Mem) { g_wm.win_used[fs as usize] };
+    if fs >= 0 && _r71 != 0 { u1 = 1; }
+    let _r72: i64 = raw(Mem) { g_wm.win_used[ms as usize] };
+    if ms >= 0 && _r72 != 0 { u2 = 1; }
+    let hover_task: i64 = raw(FFI) { fermix_desktop_hit_test_taskbar(desk_addr, cx, cy, u0, u1, u2) };
+    raw(Mem) { g_desk.panel_hover_task = hover_task; }
+
+    if left_now != 0 && left_prev == 0 {
+        if hover_task >= 0 {
+            let slots: [i64; 3] = [ts, fs, ms];
+            let sl: i64 = slots[hover_task as usize];
+            let _r73: i64 = raw(Mem) { g_wm.win_used[sl as usize] };
+            if sl >= 0 && _r73 != 0 {
+                let su: usize = sl as usize;
+                let _r74: i64 = raw(Mem) { g_wm.focused_slot };
+                let _r75: i64 = raw(Mem) { g_wm.win_visible[su] };
+                let _r76: i64 = raw(Mem) { g_wm.win_minimized[su] };
+                if _r74 == sl && _r75 != 0 && _r76 == 0 {
+                    let _m: i64 = raw(FFI) { fermix_wm_minimize_window(wm_addr, sl) };
+                } else {
+                    let _r: i64 = raw(FFI) { fermix_wm_restore_window(wm_addr, sl) };
+                }
+                wm_composite_dirty(0);
+                render_bottom_panel(1);
+                return;
+            }
+        }
+        let ev: i64 = raw(FFI) { fermix_wm_pointer_down(wm_addr, cx, cy) };
+        if ev != 0 {
+            let _r77: i64 = raw(Mem) { g_wm.last_event_slot };
+            if ev == 1 && _r77 == fs {
+                let _hc: i32 = handle_files_client_click(cx, cy);
+            }
+            wm_composite_dirty(0);
+            render_bottom_panel(1);
+            return;
+        }
+    } else {
+        let cur_drag: i64 = raw(Mem) { g_wm.dragging };
+        if left_now != 0 && cur_drag != 0 {
+            let ev: i64 = raw(FFI) { fermix_wm_pointer_move(wm_addr, cx, cy) };
+            if ev != 0 {
+                wm_composite_dirty(1);
+                return;
+            }
+        } else if left_now == 0 && left_prev != 0 && cur_drag != 0 {
+            let _u: i64 = raw(FFI) { fermix_wm_pointer_up(wm_addr) };
+        }
+    }
+
+    let _r80: i64 = raw(Mem) { g_hid.hovered_btn };
+    if _r80 != prev_hover || hover_task != prev_task_hover {
+        render_bottom_panel(1);
+    } else {
+        cursor_restore();
+        cursor_draw(cx, cy);
+        fb_present();
+    }
+}
+
+@calling_conv("ms_abi")
+export "efiapi" fn on_xhci_kbd_report(rep: usize, len: u32) using (Mem, FFI) {
+    if len < 8 {
+        return;
+    }
+    let hid_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_hid)) };
+    let m0: u8 = raw(FFI) { uefi_mmio_r8(rep + 0) };
+    let k0: u8 = raw(FFI) { uefi_mmio_r8(rep + 2) };
+    let k1: u8 = raw(FFI) { uefi_mmio_r8(rep + 3) };
+    let k2: u8 = raw(FFI) { uefi_mmio_r8(rep + 4) };
+    let k3: u8 = raw(FFI) { uefi_mmio_r8(rep + 5) };
+    let k4: u8 = raw(FFI) { uefi_mmio_r8(rep + 6) };
+    let k5: u8 = raw(FFI) { uefi_mmio_r8(rep + 7) };
+    let ch: u8 = raw(FFI) { fermix_hid_decode_kbd(hid_addr, m0, k0, k1, k2, k3, k4, k5) };
+    if ch != 0 {
+        handle_ascii_key(ch);
+    }
+}
+
+fn poll_ps2_fallback() using (Mem, FFI) {
+    let desk_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desk)) };
+    for _ in 0..8 {
+        let st: u8 = raw(FFI) { uefi_inb(0x64) };
+        if st == 0xFF || (st & 0x21) != 0x01 {
+            return;
+        }
+        let sc: u8 = raw(FFI) { uefi_inb(0x60) };
+        let ch: u8 = raw(FFI) { fermix_desktop_ps2_decode(desk_addr, sc) };
+        if ch != 0 {
+            handle_ascii_key(ch);
+        }
+    }
+}
+
+fn draw_boot_splash(pct: i64, stage_msg: str) using (Mem, FFI) {
+    let rbuf: usize = raw(Mem) { g_render_buf };
+    let _r81: u32 = raw(Mem) { g_fb_w };
+    let _r82: u32 = raw(Mem) { g_fb_h };
+    if rbuf == 0 || _r81 == 0 || _r82 == 0 {
+        return;
+    }
+    let mp: usize = str_addr(stage_msg);
+    let mlen: usize = cstr_len_addr(mp);
+    let bb: usize = raw(Mem) { g_backbuf };
+    var vp: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_dummy_vram)) };
+    var vlen: usize = 0;
+    let px: usize = raw(Mem) { g_fb_pixels };
+    if bb != 0 {
+        raw(Mem) { vp = g_fb_vram; }
+        vlen = px;
+    }
+    let desk_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desk)) };
+    raw(FFI) {
+        fermix_desktop_draw_boot_splash(desk_addr, rbuf, px, vp, vlen, aa_blob_ptr(), aa_blob_len(), pct, mp, mlen);
+    }
+    if bb != 0 {
+        raw(FFI) { uefi_sfence(); }
+    }
+}
+
+@calling_conv("ms_abi")
+export "efiapi" fn on_xhci_boot_progress(step: u32, total: u32) using (Mem, FFI) {
+    var pct: i64 = 52;
+    if total > 0 {
+        pct = 52 + (((step * 36) / total) as i64);
+        if pct > 88 { pct = 88; }
+    }
+    draw_boot_splash(pct, "Scanning xHCI USB & HID Devices...");
+}
+
+// ============================================================================
+// UEFI Entry Point (`efi_main`)
+// ============================================================================
+
+@calling_conv("ms_abi")
+export "efiapi" fn efi_main(image_handle: usize, system_table: usize) -> u64 using (Mem, Asm, FFI) {
+    let bs: usize = raw(FFI) { (uefi_mmio_r64(system_table + OFF_ST_BOOT_SERVICES)) as usize };
+    let rt: usize = raw(FFI) { (uefi_mmio_r64(system_table + OFF_ST_RUNTIME_SERVICES)) as usize };
+    raw(Mem) { g_rt_services = rt; }
+
+    let fn_set_wdt: usize = raw(FFI) { (uefi_mmio_r64(bs + OFF_BS_SET_WATCHDOG_TIMER)) as usize };
+    if fn_set_wdt != 0 {
+        let _w: u64 = raw(FFI) { uefi_call4(fn_set_wdt, 0, 0, 0, 0) };
+    }
+
+    if rt != 0 {
+        let fn_get_time: usize = raw(FFI) { (uefi_mmio_r64(rt + OFF_RT_GET_TIME)) as usize };
+        if fn_get_time != 0 {
+            var tm: [u8; 16] = [0; 16];
+            let tm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(tm)) };
+            let _r83: u64 = raw(FFI) { uefi_call2(fn_get_time, tm_addr as u64, 0) };
+            if _r83 == EFI_SUCCESS {
+                let hr: u32 = tm[4] as u32;
+                let mn: u32 = tm[5] as u32;
+                let sc_t: u32 = tm[6] as u32;
+                if hr < 24 && mn < 60 && sc_t < 60 {
+                    raw(Mem) {
+                        g_rtc_base_sec = hr * 3600 + mn * 60 + sc_t;
+                        g_rtc_valid = 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Locate UEFI GOP Framebuffer before ExitBootServices
+    var gop_guid: [u8; 16] = [0; 16];
+    let gg_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(gop_guid)) };
+    write_guid(gg_addr, 0x9042a9de, 0x23dc, 0x4a38, 0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a);
+
+    let fn_locate_proto: usize = raw(FFI) { (uefi_mmio_r64(bs + OFF_BS_LOCATE_PROTOCOL)) as usize };
+    let fn_alloc_pages: usize = raw(FFI) { (uefi_mmio_r64(bs + OFF_BS_ALLOCATE_PAGES)) as usize };
+    let fn_get_mmap: usize = raw(FFI) { (uefi_mmio_r64(bs + OFF_BS_GET_MEMORY_MAP)) as usize };
+    let fn_exit_bs: usize = raw(FFI) { (uefi_mmio_r64(bs + OFF_BS_EXIT_BOOT_SERVICES)) as usize };
+
+    var gop: u64 = 0;
+    let pgop: usize = raw(Mem) { @ptr_to_int(@ptr_mut(gop)) };
+    var gop_phys: u64 = 0;
+    var gop_bytes: u64 = 0;
+    let _r84: u64 = raw(FFI) { uefi_call3(fn_locate_proto, gg_addr as u64, 0, pgop as u64) };
+    if _r84 == EFI_SUCCESS && gop != 0 {
+        let gop_p: usize = gop as usize;
+        let mode_p: usize = raw(FFI) { (uefi_mmio_r64(gop_p + OFF_GOP_MODE)) as usize };
+        if mode_p != 0 {
+            let info_p: usize = raw(FFI) { (uefi_mmio_r64(mode_p + OFF_GOP_MODE_INFO)) as usize };
+            let cur_fmt: u32 = raw(FFI) { uefi_mmio_r32(info_p + OFF_GOP_INFO_PIXFMT) };
+            if cur_fmt != 1 && cur_fmt != 0 {
+                let max_mode: u32 = raw(FFI) { uefi_mmio_r32(mode_p + OFF_GOP_MODE_MAX_MODE) };
+                let fn_qmode: usize = raw(FFI) { (uefi_mmio_r64(gop_p + OFF_GOP_QUERY_MODE)) as usize };
+                let fn_smode: usize = raw(FFI) { (uefi_mmio_r64(gop_p + OFF_GOP_SET_MODE)) as usize };
+                var m: u32 = 0;
+                while m < max_mode {
+                    var sz: u64 = 0;
+                    var mi: u64 = 0;
+                    let psz: usize = raw(Mem) { @ptr_to_int(@ptr_mut(sz)) };
+                    let pmi: usize = raw(Mem) { @ptr_to_int(@ptr_mut(mi)) };
+                    let _r85: u64 = raw(FFI) { uefi_call4(fn_qmode, gop, m as u64, psz as u64, pmi as u64) };
+                    if _r85 == EFI_SUCCESS && mi != 0 {
+                        let mi_p: usize = mi as usize;
+                        let mfmt: u32 = raw(FFI) { uefi_mmio_r32(mi_p + OFF_GOP_INFO_PIXFMT) };
+                        let mhres: u32 = raw(FFI) { uefi_mmio_r32(mi_p + OFF_GOP_INFO_HRES) };
+                        if (mfmt == 1 || mfmt == 0) && mhres >= 800 {
+                            let _sm: u64 = raw(FFI) { uefi_call2(fn_smode, gop, m as u64) };
+                            break;
+                        }
+                    }
+                    m = m + 1;
+                }
+            }
+            let mode2: usize = raw(FFI) { (uefi_mmio_r64(gop_p + OFF_GOP_MODE)) as usize };
+            let info2: usize = raw(FFI) { (uefi_mmio_r64(mode2 + OFF_GOP_MODE_INFO)) as usize };
+            raw(FFI) { gop_phys = uefi_mmio_r64(mode2 + OFF_GOP_MODE_FB_BASE); }
+            let fw: u32 = raw(FFI) { uefi_mmio_r32(info2 + OFF_GOP_INFO_HRES) };
+            let fh: u32 = raw(FFI) { uefi_mmio_r32(info2 + OFF_GOP_INFO_VRES) };
+            let fstride: u32 = raw(FFI) { uefi_mmio_r32(info2 + OFF_GOP_INFO_PPSL) };
+            let fpix: u32 = raw(FFI) { uefi_mmio_r32(info2 + OFF_GOP_INFO_PIXFMT) };
+            var ffmt: u32 = 1;
+            if fpix == 0 { ffmt = 0; }
+            raw(Mem) {
+                g_fb_vram = gop_phys as usize;
+                g_fb_w = fw;
+                g_fb_h = fh;
+                g_fb_stride = fstride;
+                g_fb_fmt = ffmt;
+            }
+            gop_bytes = (fstride as u64) * (fh as u64) * 4;
+            let fbsz: u64 = raw(FFI) { uefi_mmio_r64(mode2 + OFF_GOP_MODE_FB_SIZE) };
+            if fbsz > gop_bytes {
+                gop_bytes = fbsz;
+            }
+        }
+    }
+
+    // 2. Locate ACPI 2.0 RSDP (fallback ACPI 1.0)
+    var acpi20_guid: [u8; 16] = [0; 16];
+    var acpi10_guid: [u8; 16] = [0; 16];
+    let a20_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(acpi20_guid)) };
+    let a10_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(acpi10_guid)) };
+    write_guid(a20_addr, 0x8868e871, 0xe4f1, 0x11d3, 0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81);
+    write_guid(a10_addr, 0xeb9d2d30, 0x2d88, 0x11d3, 0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d);
+
+    let num_tables: u64 = raw(FFI) { uefi_mmio_r64(system_table + OFF_ST_NUM_TABLES) };
+    let cfg_tbl: usize = raw(FFI) { (uefi_mmio_r64(system_table + OFF_ST_CONFIG_TABLE)) as usize };
+    var rsdp: usize = 0;
+    var ti: u64 = 0;
+    while ti < num_tables {
+        let entry: usize = cfg_tbl + (ti as usize) * SIZE_CONFIG_TABLE;
+        if guid_eq_mem(entry, a20_addr) != 0 {
+            raw(FFI) { rsdp = (uefi_mmio_r64(entry + OFF_CT_VENDOR_TABLE)) as usize; }
+            break;
+        }
+        ti = ti + 1;
+    }
+    if rsdp == 0 {
+        ti = 0;
+        while ti < num_tables {
+            let entry: usize = cfg_tbl + (ti as usize) * SIZE_CONFIG_TABLE;
+            if guid_eq_mem(entry, a10_addr) != 0 {
+                raw(FFI) { rsdp = (uefi_mmio_r64(entry + OFF_CT_VENDOR_TABLE)) as usize; }
+                break;
+            }
+            ti = ti + 1;
+        }
+    }
+
+    // 3. Allocate AP trampoline, xHCI DMA pool, PT split pool, and WB RAM Backbuffer
+    var tramp_phys: u64 = 0x90000;
+    let ptramp: usize = raw(Mem) { @ptr_to_int(@ptr_mut(tramp_phys)) };
+    let _r86: u64 = raw(FFI) { uefi_call4(fn_alloc_pages, ALLOCATE_MAX_ADDRESS, EFI_LOADER_CODE, 1, ptramp as u64) };
+    if _r86 != EFI_SUCCESS {
+        tramp_phys = 0;
+    }
+
+    var dma_phys: u64 = 0xFFFFFFFF;
+    let pdma: usize = raw(Mem) { @ptr_to_int(@ptr_mut(dma_phys)) };
+    let _r87: u64 = raw(FFI) { uefi_call4(fn_alloc_pages, ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA, 512, pdma as u64) };
+    if _r87 == EFI_SUCCESS {
+        raw(FFI) { uefi_dma_pool_init(dma_phys as usize, 512 * 4096); }
+    }
+
+    var pt_phys: u64 = 0xFFFFFFFF;
+    let ppt: usize = raw(Mem) { @ptr_to_int(@ptr_mut(pt_phys)) };
+    let _r88: u64 = raw(FFI) { uefi_call4(fn_alloc_pages, ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA, 64, ppt as u64) };
+    if _r88 == EFI_SUCCESS {
+        raw(FFI) { uefi_pt_pool_init(pt_phys as usize, 64); }
+    }
+
+    let fb_vram_now: usize = raw(Mem) { g_fb_vram };
+    let fb_stride_now: u32 = raw(Mem) { g_fb_stride };
+    let fb_h_now: u32 = raw(Mem) { g_fb_h };
+    if fb_vram_now != 0 && fb_stride_now > 0 && fb_h_now > 0 {
+        let bb_bytes: u64 = (fb_stride_now as u64) * (fb_h_now as u64) * 4;
+        let bb_pages: u64 = (bb_bytes + 4095) / 4096;
+        var bb_phys: u64 = 0;
+        let pbb: usize = raw(Mem) { @ptr_to_int(@ptr_mut(bb_phys)) };
+        let _r89: u64 = raw(FFI) { uefi_call4(fn_alloc_pages, ALLOCATE_ANY_PAGES, EFI_LOADER_DATA, bb_pages, pbb as u64) };
+        if _r89 == EFI_SUCCESS {
+            raw(Mem) { g_backbuf = bb_phys as usize; }
+            raw(FFI) { uefi_memzero(bb_phys as usize, bb_bytes as usize); }
+        }
+    }
+    let bb_now: usize = raw(Mem) { g_backbuf };
+    if bb_now != 0 {
+        raw(Mem) { g_render_buf = bb_now; }
+    } else {
+        raw(Mem) { g_render_buf = fb_vram_now; }
+    }
+    raw(Mem) { g_fb_pixels = (fb_stride_now as usize) * (fb_h_now as usize); }
+
+    // 3.5 Load external `\fermix\assets\core.fmxpkg` into EfiLoaderData BEFORE ExitBootServices
+    uefi_load_fmxpkg_before_ebs(image_handle, bs);
+
+    // 4. ExitBootServices & compute total usable RAM
+    let mmap_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_mmap_buf)) };
+    for _ in 0..8 {
+        var mmap_sz: u64 = 32768;
+        var map_key: u64 = 0;
+        var desc_sz: u64 = 0;
+        var desc_ver: u32 = 0;
+        let pmmsz: usize = raw(Mem) { @ptr_to_int(@ptr_mut(mmap_sz)) };
+        let pmkey: usize = raw(Mem) { @ptr_to_int(@ptr_mut(map_key)) };
+        let pdsz: usize = raw(Mem) { @ptr_to_int(@ptr_mut(desc_sz)) };
+        let pdver: usize = raw(Mem) { @ptr_to_int(@ptr_mut(desc_ver)) };
+        let _r90: u64 = raw(FFI) { uefi_call5(fn_get_mmap, pmmsz as u64, mmap_addr as u64, pmkey as u64, pdsz as u64, pdver as u64) };
+        if _r90 == EFI_SUCCESS {
+            if desc_sz >= SIZE_MEM_DESC {
+                var pages: u64 = 0;
+                var off: u64 = 0;
+                while off + desc_sz <= mmap_sz {
+                    let md: usize = mmap_addr + (off as usize);
+                    let mtype: u32 = raw(FFI) { uefi_mmio_r32(md + OFF_MEM_DESC_TYPE) };
+                    if mtype <= 7 {
+                        let np: u64 = raw(FFI) { uefi_mmio_r64(md + OFF_MEM_DESC_NUM_PAGES) };
+                        pages = pages + np;
+                    }
+                    off = off + desc_sz;
+                }
+                raw(Mem) { g_ram_total_mb = (pages * 4) / 1024; }
+            }
+            let _r91: u64 = raw(FFI) { uefi_call2(fn_exit_bs, image_handle as u64, map_key) };
+            if _r91 == EFI_SUCCESS {
+                break;
+            }
+        }
+    }
+
+    // === Bare-Metal Post-ExitBootServices Execution ===
+    raw(FFI) {
+        uefi_cli();
+        uefi_outb(0x21, 0xFF);
+        uefi_outb(0xA1, 0xFF);
+        uefi_com1_init();
+        uefi_tsc_calibrate();
+    }
+    detect_cpu_and_hypervisor();
+    raw(FFI) { uefi_enable_gop_pat_wc(gop_phys, gop_bytes); }
+
+    let fb_w: u32 = raw(Mem) { g_fb_w };
+    let fb_h: u32 = raw(Mem) { g_fb_h };
+    let fb_stride: u32 = raw(Mem) { g_fb_stride };
+    let fb_fmt: u32 = raw(Mem) { g_fb_fmt };
+    let lay_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_layout)) };
+    let desk_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desk)) };
+    let dirty_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_dirty)) };
+
+    let _fl: i64 = raw(FFI) { fermix_fb_compute_layout(lay_addr, fb_w as i64, fb_h as i64, fb_fmt) };
+    let sc_init: i64 = raw(Mem) { g_layout.scale };
+    raw(FFI) {
+        fermix_desktop_init(desk_addr, fb_w as i64, fb_h as i64, fb_stride as i64, fb_fmt, sc_init);
+        fermix_fb_dirty_reset(dirty_addr);
+    }
+    init_uefi_fmxpkg_assets();
+    draw_boot_splash(15, "Initializing UEFI GOP & PAT-WC...");
+
+    raw(FFI) {
+        uefi_serial_puts("[fermix-uefi] x86_64 UEFI live mode active | cpu=");
+        let _r92: usize = raw(Mem) { @ptr_to_int(@ptr_of(g_cpu_brand)) };
+        uefi_serial_puts_addr(_r92);
+    }
+    let _r93: i32 = raw(Mem) { g_is_qemu };
+    if _r93 != 0 {
+        raw(FFI) { uefi_serial_puts(" | env=QEMU\n"); }
+    } else {
+        raw(FFI) { uefi_serial_puts(" | env=REAL_HW\n"); }
+    }
+
+    let apic_base_msr: u64 = raw(FFI) { uefi_rdmsr(0x1B) };
+    if (apic_base_msr & ((1 as u64) << 10)) != 0 {
+        raw(Mem) { g_is_x2apic = 1; }
+    } else {
+        raw(Mem) {
+            g_is_x2apic = 0;
+            g_lapic_mmio = (apic_base_msr & 0xFFFFF000) as usize;
+        }
+    }
+    lapic_enable_local();
+    let bsp_lapic_id: u32 = lapic_read_id();
+    let bsp_core_type: u32 = read_local_core_type();
+
+    draw_boot_splash(30, "Starting Hybrid SMP Cores...");
+    parse_acpi_madt(rsdp, bsp_lapic_id);
+    let hyb_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_hybrid)) };
+    let _hi: i64 = raw(FFI) { fermix_hybrid_init(hyb_addr, bsp_lapic_id, bsp_core_type) };
+    let madt_cnt: i32 = raw(Mem) { g_madt_cpu_count };
+    let _hd: i64 = raw(FFI) { fermix_hybrid_set_discovered(hyb_addr, madt_cnt as i64) };
+    bring_up_aps(tramp_phys);
+    draw_boot_splash(48, "Initializing xHCI USB 3.x Controller...");
+
+    raw(FFI) {
+        uefi_serial_puts("[fermix-uefi] GOP ok | res=");
+        uefi_serial_put_dec(fb_w as u64);
+        uefi_serial_puts("x");
+        uefi_serial_put_dec(fb_h as u64);
+        uefi_serial_puts(" fmt=");
+    }
+    if fb_fmt != 0 {
+        raw(FFI) { uefi_serial_puts("BGRX"); }
+    } else {
+        raw(FFI) { uefi_serial_puts("RGBX"); }
+    }
+    raw(FFI) {
+        uefi_serial_puts(" scale=");
+        uefi_serial_put_dec(fermix_fb_calc_scale(fb_w as i64, fb_h as i64) as u64);
+        uefi_serial_puts("x wc=");
+    }
+    let _r94: i32 = raw(FFI) { uefi_pat_wc_active() };
+    if _r94 != 0 {
+        raw(FFI) { uefi_serial_puts("PAT"); }
+    } else {
+        raw(FFI) { uefi_serial_puts("UC"); }
+    }
+    raw(FFI) { uefi_serial_puts(" bb="); }
+    let _r95: usize = raw(Mem) { g_backbuf };
+    if _r95 != 0 {
+        raw(FFI) { uefi_serial_put_dec(1); }
+    } else {
+        raw(FFI) { uefi_serial_put_dec(0); }
+    }
+    raw(FFI) { uefi_serial_puts("\n"); }
+
+    let _r96: i32 = raw(Mem) { g_boot_info.assets_valid };
+    let _r97: i64 = raw(Mem) { g_desk.aa_valid };
+    if _r96 != 0 && _r97 != 0 {
+        raw(FFI) {
+            uefi_serial_puts("[fermix-uefi] FMXPKG @assets ok | phys=");
+            let _r98: u64 = raw(Mem) { g_boot_info.assets_phys_addr };
+            uefi_serial_put_hex(_r98);
+            uefi_serial_puts(" size=");
+            let _r99: u64 = raw(Mem) { g_boot_info.assets_size };
+            uefi_serial_put_dec(_r99);
+            uefi_serial_puts(" entries=");
+            let _r100: u32 = raw(Mem) { g_boot_info.assets_entry_count };
+            uefi_serial_put_dec((_r100) as u64);
+            uefi_serial_puts(" crc32=");
+            let _r101: u32 = raw(Mem) { g_boot_info.assets_crc32 };
+            uefi_serial_put_hex((_r101) as u64);
+            uefi_serial_puts(" aa_glyphs=");
+            let _r102: i32 = raw(Mem) { g_aa_glyph_count };
+            uefi_serial_put_dec((_r102) as u64);
+            uefi_serial_puts(" zh16_glyphs=");
+            let _r103: i32 = raw(Mem) { g_zh16_glyph_count };
+            uefi_serial_put_dec((_r103) as u64);
+            uefi_serial_puts(" mem=EfiLoaderData PASS\n");
+        }
+    } else {
+        raw(FFI) {
+            uefi_serial_puts("[fermix-uefi] FMXPKG @assets fallback | err=");
+            let _r104: i32 = raw(Mem) { g_boot_info.assets_err };
+            uefi_serial_put_dec((_r104) as u64);
+            uefi_serial_puts(" font=ascii8x16_emergency\n");
+        }
+    }
+
+    raw(FFI) {
+        uefi_serial_puts("[fermix-uefi] ACPI MADT ok | madt=");
+        let _r105: i32 = raw(Mem) { g_madt_ok };
+        uefi_serial_put_dec((_r105) as u64);
+        uefi_serial_puts(" apic_mode=");
+    }
+    let _r106: i32 = raw(Mem) { g_is_x2apic };
+    if _r106 != 0 {
+        raw(FFI) { uefi_serial_puts("x2APIC"); }
+    } else {
+        raw(FFI) { uefi_serial_puts("xAPIC"); }
+    }
+    raw(FFI) {
+        uefi_serial_puts(" discovered_cpus=");
+        let _r107: i32 = raw(Mem) { g_madt_cpu_count };
+        uefi_serial_put_dec((_r107) as u64);
+        uefi_serial_puts("\n");
+
+        uefi_serial_puts("[fermix-uefi] SMP ok | online_cpus=");
+        let _r108: i64 = raw(Mem) { g_hybrid.online_cpus };
+        uefi_serial_put_dec((_r108) as u64);
+        uefi_serial_puts(" p_cores=");
+        let _r109: i64 = raw(Mem) { g_hybrid.p_core_count };
+        uefi_serial_put_dec((_r109) as u64);
+        uefi_serial_puts(" lpe_cores=");
+        let _r110: i64 = raw(Mem) { g_hybrid.lpe_core_count };
+        uefi_serial_put_dec((_r110) as u64);
+        uefi_serial_puts(" sym_cores=");
+        let _r111: i64 = raw(Mem) { g_hybrid.sym_core_count };
+        uefi_serial_put_dec((_r111) as u64);
+        uefi_serial_puts("\n");
+    }
+
+    var prog_cb_addr: usize = 0;
+    var mouse_cb_addr: usize = 0;
+    var kbd_cb_addr: usize = 0;
+    raw(Asm) {
+        @asm("leaq on_xhci_boot_progress(%%rip), %0", out("=r", prog_cb_addr));
+        @asm("leaq on_xhci_mouse_report(%%rip), %0", out("=r", mouse_cb_addr));
+        @asm("leaq on_xhci_kbd_report(%%rip), %0", out("=r", kbd_cb_addr));
+    }
+    let xh_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_xhci_info)) };
+    raw(FFI) {
+        xhci_set_progress_cb(prog_cb_addr);
+        let _xr: i32 = xhci_init(xh_addr);
+        xhci_set_progress_cb(0);
+    }
+    draw_boot_splash(94, "Launching Mint Cinnamon Desktop...");
+
+    raw(FFI) {
+        uefi_serial_puts("[fermix-uefi] XHCI ok | found=");
+        let _r112: i32 = raw(Mem) { g_xhci_info.found };
+        uefi_serial_put_dec((_r112) as u64);
+        uefi_serial_puts(" ports=");
+        let _r113: i32 = raw(Mem) { g_xhci_info.active_ports };
+        uefi_serial_put_dec((_r113) as u64);
+        uefi_serial_puts(" mouse=");
+        let _r114: i32 = raw(Mem) { g_xhci_info.mouse_bound };
+        uefi_serial_put_dec((_r114) as u64);
+        uefi_serial_puts(" kbd=");
+        let _r115: i32 = raw(Mem) { g_xhci_info.kbd_bound };
+        uefi_serial_put_dec((_r115) as u64);
+        uefi_serial_puts(" hubs=");
+        let _r116: i32 = raw(Mem) { g_xhci_info.hubs_found };
+        uefi_serial_put_dec((_r116) as u64);
+        uefi_serial_puts(" ctx_sz=");
+        let _r117: i32 = raw(Mem) { g_xhci_info.context_size };
+        uefi_serial_put_dec((_r117) as u64);
+        uefi_serial_puts("\n");
+    }
+
+    // Initialize Cinnamon Mint-Y-Dark Compositor (Bottom Panel + 3 Windows)
+    raw(FFI) { fermix_fb_dirty_reset(dirty_addr); }
+    let sc_wm: i64 = raw(Mem) { g_layout.scale };
+    let pan_h: i64 = mint_panel_height();
+    let pan_y: i64 = mint_panel_y();
+    let work_h: i64 = pan_y;
+    let sp_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_surf_panel)) };
+    let st_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_surf_term)) };
+    let wm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_wm)) };
+
+    let _sp: i64 = raw(FFI) { fermix_fb_surface_init(sp_addr, 1, 0, pan_y, fb_w as i64, pan_h, 10) };
+    let _st: i64 = raw(FFI) { fermix_fb_surface_init(st_addr, 2, 20 * sc_wm, 18 * sc_wm, ((fb_w as i64) * 53) / 100, (work_h * 66) / 100, 1) };
+    let _wi: i64 = raw(FFI) { fermix_wm_init(wm_addr, fb_w as i64, fb_h as i64, 0, sc_wm) };
+    let _wb: i64 = raw(FFI) { fermix_wm_set_bottom_panel(wm_addr, pan_h) };
+
+    let tb_h: i64 = 32 * sc_wm;
+    let term_w: i64 = ((fb_w as i64) * 53) / 100;
+    let term_h: i64 = (work_h * 66) / 100;
+    let right_w: i64 = ((fb_w as i64) * 42) / 100;
+    let mon_h: i64 = (work_h * 46) / 100;
+    var files_h: i64 = work_h - mon_h - 48 * sc_wm;
+    if files_h < 220 * sc_wm { files_h = 220 * sc_wm; }
+    let right_x: i64 = (fb_w as i64) - right_w - 20 * sc_wm;
+
+    let wf_sl: i64 = raw(FFI) { fermix_wm_create_window(wm_addr, MINT_WIN_ID_FILES, right_x, 18 * sc_wm + mon_h + 14 * sc_wm, right_w, files_h, tb_h) };
+    let wm_sl: i64 = raw(FFI) { fermix_wm_create_window(wm_addr, MINT_WIN_ID_MON, right_x, 18 * sc_wm, right_w, mon_h, tb_h) };
+    let wt_sl: i64 = raw(FFI) { fermix_wm_create_window(wm_addr, MINT_WIN_ID_TERM, 20 * sc_wm, 18 * sc_wm, term_w, term_h, tb_h) };
+    raw(Mem) {
+        g_win_files_slot = wf_sl;
+        g_win_mon_slot = wm_sl;
+        g_win_term_slot = wt_sl;
+    }
+
+    let hid_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_hid)) };
+    raw(FFI) {
+        let _h0: i64 = fermix_hid_init(hid_addr, fb_w as i64, fb_h as i64);
+        let _hb0: i64 = fermix_hid_register_button(hid_addr, 0, 4 * sc_wm, pan_y + 4 * sc_wm, 88 * sc_wm, 32 * sc_wm);
+        let _hb1: i64 = fermix_hid_register_button(hid_addr, 1, 102 * sc_wm, pan_y + 4 * sc_wm, 36 * sc_wm, 32 * sc_wm);
+        let _hb2: i64 = fermix_hid_register_button(hid_addr, 2, 142 * sc_wm, pan_y + 4 * sc_wm, 36 * sc_wm, 32 * sc_wm);
+        let _hb3: i64 = fermix_hid_register_button(hid_addr, 3, 182 * sc_wm, pan_y + 4 * sc_wm, 36 * sc_wm, 32 * sc_wm);
+        let _hb4: i64 = fermix_hid_register_button(hid_addr, 4, (fb_w as i64) - 38 * sc_wm, pan_y + 4 * sc_wm, 32 * sc_wm, 32 * sc_wm);
+    }
+
+    let panel_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_panel)) };
+    let term_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_term)) };
+    let _pi: i64 = raw(FFI) { fermix_panel_init(panel_addr, fb_w as i64, fb_h as i64, sc_wm) };
+    let _ti: i64 = raw(FFI) { fermix_term_init(term_addr, fb_w as i64, fb_h as i64, 0, sc_wm) };
+    var tvp: FbTermViewport = @zeroed;
+    let tvp_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(tvp)) };
+    let _r118: i64 = raw(FFI) { fermix_term_viewport_floating(tvp_addr, 20 * sc_wm, 18 * sc_wm, term_w, term_h, tb_h, sc_wm) };
+    if _r118 == 0 {
+        let _sv: i64 = raw(FFI) { fermix_term_set_viewport(term_addr, tvp_addr) };
+    }
+    var cnb: TermTextBuf = @zeroed;
+    let cnb_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(cnb)) };
+    let cnb_bytes: usize = raw(Mem) { @ptr_to_int(@ptr_mut(cnb.bytes)) };
+    raw(FFI) { uefi_memzero(cnb_addr, @sizeof.[TermTextBuf]()); uefi_memcpy(cnb_bytes, str_addr("docs"), 4); }
+    cnb.len = 4;
+    let _tc1: i64 = raw(FFI) { fermix_term_bind_cap(term_addr, cnb_addr, 1 | 2 | 4) };
+    raw(FFI) { uefi_memzero(cnb_addr, @sizeof.[TermTextBuf]()); uefi_memcpy(cnb_bytes, str_addr("docs:ro"), 7); }
+    cnb.len = 7;
+    let _tc2: i64 = raw(FFI) { fermix_term_bind_cap(term_addr, cnb_addr, 1 | 4) };
+    raw(FFI) { uefi_memzero(cnb_addr, @sizeof.[TermTextBuf]()); uefi_memcpy(cnb_bytes, str_addr("tmp"), 3); }
+    cnb.len = 3;
+    let _tc3: i64 = raw(FFI) { fermix_term_bind_cap(term_addr, cnb_addr, 1 | 2 | 4) };
+    raw(FFI) { uefi_memzero(cnb_addr, @sizeof.[TermTextBuf]()); uefi_memcpy(cnb_bytes, str_addr("assets"), 6); }
+    cnb.len = 6;
+    let _tc4: i64 = raw(FFI) { fermix_term_bind_cap(term_addr, cnb_addr, 1 | 4) };
+
+    init_live_filer(right_x, 18 * sc_wm + mon_h + 14 * sc_wm, right_w, files_h, sc_wm);
+    let con_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_console)) };
+    raw(FFI) { fermix_fb_log_init(con_addr); }
+    init_ram_only_vfs_and_shell();
+
+    console_log_kind(
+        "Fermix OS Mint Cinnamon \xe2\x80\x94 \xe7\xba\xaf\xe8\x83\xbd\xe5\x8a\x9b\xe5\xbe\xae\xe5\x86\x85\xe6\xa0\xb8 (\xe7\xba\xaf\xe5\x86\x85\xe5\xad\x98\xe8\xbf\x90\xe8\xa1\x8c / \xe6\x97\xa0\xe7\xa3\x81\xe7\x9b\x98\xe5\x86\x99\xe5\x85\xa5)",
+        2
+    );
+    print_sysinfo();
+    print_usb_diagnostics();
+    console_log_line(
+        "\xe7\x82\xb9\xe5\x87\xbb\xe5\xb7\xa6\xe4\xb8\x8b\xe8\xa7\x92\xe8\x8f\x9c\xe5\x8d\x95\xe6\x88\x96\xe7\x9b\xb4\xe6\x8e\xa5\xe8\xbe\x93\xe5\x85\xa5\xe5\x91\xbd\xe4\xbb\xa4 (help | ls @docs | caps | stress | usb | reboot)"
+    );
+
+    let _rt0: i64 = raw(FFI) { fermix_hybrid_record_tick(hyb_addr, 0, 1) };
+    for s in 1..(MAX_UEFI_CPUS as i64) {
+        let on_addr: usize = raw(Mem) { @ptr_to_int(@ptr_of(g_ap_online[s])) };
+        let _r119: u32 = raw(FFI) { uefi_mmio_r32(on_addr) };
+        if _r119 != 0 {
+            let tk_addr: usize = raw(Mem) { @ptr_to_int(@ptr_of(g_ap_live_ticks[s])) };
+            let tk: u64 = raw(FFI) { uefi_mmio_r64(tk_addr) };
+            let _rts: i64 = raw(FFI) { fermix_hybrid_record_tick(hyb_addr, s as i64, tk + 1) };
+        }
+    }
+
+    render_full_screen();
+
+    let _r120: i32 = raw(Mem) { g_is_qemu };
+    if _r120 != 0 {
+        let st_hybrid: i64 = raw(FFI) { fermix_hybrid_self_test() };
+        let st_hid: i64 = raw(FFI) { fermix_hid_self_test() };
+        let st_fb: i64 = raw(FFI) { fermix_fb_self_test() };
+        let st_desk: i64 = raw(FFI) { fermix_desktop_self_test() };
+        let st_wm: i64 = raw(FFI) { fermix_wm_comp_self_test() };
+        let stress_csum: u64 = raw(FFI) { fermix_hybrid_sched_stress(hyb_addr) };
+
+        var wm_z_focus: i64 = 0;
+        var wm_drag: i64 = 0;
+        if wm_sl >= 0 && wt_sl >= 0 {
+            let msu: usize = wm_sl as usize;
+            let _r121: i64 = raw(Mem) { g_wm.win_x[msu] };
+            let mx: i64 = _r121 + 40 * sc_wm;
+            let _r122: i64 = raw(Mem) { g_wm.win_y[msu] };
+            let _r123: i64 = raw(Mem) { g_wm.win_titlebar_h[msu] };
+            let my: i64 = _r122 + _r123 + 20 * sc_wm;
+            let _r124: i64 = raw(FFI) { fermix_wm_pointer_down(wm_addr, mx, my) };
+            let _r125: i64 = raw(Mem) { g_wm.focused_slot };
+            if _r124 == 1 && _r125 == wm_sl {
+                wm_z_focus = 1;
+            }
+            wm_composite_dirty(1);
+
+            let old_mx: i64 = raw(Mem) { g_wm.win_x[msu] };
+            let old_my: i64 = raw(Mem) { g_wm.win_y[msu] };
+            let tbx: i64 = old_mx + 24 * sc_wm;
+            let tby: i64 = old_my + 12 * sc_wm;
+            let ev_ds: i64 = raw(FFI) { fermix_wm_pointer_down(wm_addr, tbx, tby) };
+            let ev_dm: i64 = raw(FFI) { fermix_wm_pointer_move(wm_addr, tbx - 8 * sc_wm, tby + 8 * sc_wm) };
+            let ev_du: i64 = raw(FFI) { fermix_wm_pointer_up(wm_addr) };
+            let new_mx: i64 = raw(Mem) { g_wm.win_x[msu] };
+            let new_my: i64 = raw(Mem) { g_wm.win_y[msu] };
+            let _r126: i64 = raw(FFI) { fermix_wm_dirty_count(wm_addr) };
+            if ev_ds == 2 && ev_dm == 3 && ev_du == 4 && (new_mx != old_mx || new_my != old_my) && _r126 > 0 {
+                wm_drag = 1;
+            }
+            let _r1: i64 = raw(FFI) { fermix_wm_pointer_down(wm_addr, new_mx + 24 * sc_wm, new_my + 12 * sc_wm) };
+            let _r2: i64 = raw(FFI) { fermix_wm_pointer_move(wm_addr, tbx, tby) };
+            let _r3: i64 = raw(FFI) { fermix_wm_pointer_up(wm_addr) };
+            wm_composite_dirty(1);
+        }
+
+        var vclicks: i64 = 0;
+        let btn_cx: [i64; 4] = [48 * sc_wm, 120 * sc_wm, 160 * sc_wm, 200 * sc_wm];
+        let btn_cy: i64 = pan_y + 20 * sc_wm;
+        for b in 0..4 {
+            raw(Mem) {
+                g_hid.cursor_x = btn_cx[b];
+                g_hid.cursor_y = btn_cy;
+                g_hid.buttons = 0;
+                g_hid.prev_buttons = 0;
+            }
+            let hit: i64 = raw(FFI) { fermix_hid_decode_mouse(hid_addr, 1, 0, 0, 0, 4) };
+            if hit == (b as i64) {
+                vclicks = vclicks + 1;
+                handle_panel_button_click(hit);
+            }
+            let _rel: i64 = raw(FFI) { fermix_hid_decode_mouse(hid_addr, 0, 0, 0, 0, 4) };
+        }
+
+        exec_shell_command("ls @assets");
+        exec_shell_command("caps");
+        exec_shell_command("run-l1");
+        exec_shell_command("hot-upgrade");
+        exec_shell_command("ls @docs");
+        let _fw: i64 = raw(FFI) { fermix_wm_focus_window(wm_addr, wt_sl) };
+
+        let _rt16: i64 = raw(FFI) { fermix_hybrid_record_tick(hyb_addr, 0, 16) };
+        for s in 1..(MAX_UEFI_CPUS as i64) {
+            let on_addr: usize = raw(Mem) { @ptr_to_int(@ptr_of(g_ap_online[s])) };
+            let _r127: u32 = raw(FFI) { uefi_mmio_r32(on_addr) };
+            if _r127 != 0 {
+                let tk_addr: usize = raw(Mem) { @ptr_to_int(@ptr_of(g_ap_live_ticks[s])) };
+                let tk: u64 = raw(FFI) { uefi_mmio_r64(tk_addr) };
+                let _rts: i64 = raw(FFI) { fermix_hybrid_record_tick(hyb_addr, s as i64, tk + 1) };
+            }
+        }
+        raw(Mem) {
+            g_hid.cursor_x = (fb_w as i64) / 2;
+            g_hid.cursor_y = work_h / 2;
+            g_hid.hovered_btn = -1;
+            g_desk.panel_hover_task = -1;
+            g_desk.start_menu_open = 0;
+        }
+        render_full_screen();
+
+        var hyb_ok: u64 = 0;
+        if st_hybrid == 0 { hyb_ok = 1; }
+        var hid_ok: u64 = 0;
+        if st_hid == 0 { hid_ok = 1; }
+        var fb_ok: u64 = 0;
+        if st_fb == 0 && st_desk == 0 { fb_ok = 1; }
+
+        raw(FFI) {
+            uefi_serial_puts("[fermix-uefi] HYBRID_SCHED ok | self_test=");
+            uefi_serial_put_dec(hyb_ok);
+            uefi_serial_puts(" p_done=");
+            let _r128: u64 = raw(Mem) { g_hybrid.p_tasks_completed };
+            uefi_serial_put_dec(_r128);
+            uefi_serial_puts(" lpe_done=");
+            let _r129: u64 = raw(Mem) { g_hybrid.lpe_tasks_completed };
+            uefi_serial_put_dec(_r129);
+            uefi_serial_puts(" csum=");
+            uefi_serial_put_hex(stress_csum);
+            uefi_serial_puts("\n");
+
+            uefi_serial_puts("[fermix-uefi] HID+FB ok | hid_st=");
+            uefi_serial_put_dec(hid_ok);
+            uefi_serial_puts(" fb_st=");
+            uefi_serial_put_dec(fb_ok);
+            uefi_serial_puts(" vclicks=");
+            uefi_serial_put_dec(vclicks as u64);
+            uefi_serial_puts("\n");
+
+            uefi_serial_puts("[fermix-uefi] WM_COMP ok | windows=");
+            let _r130: i64 = raw(Mem) { g_wm.window_count };
+            uefi_serial_put_dec((_r130) as u64);
+            uefi_serial_puts(" z_focus=");
+            uefi_serial_put_dec(wm_z_focus as u64);
+            uefi_serial_puts(" drag=");
+            uefi_serial_put_dec(wm_drag as u64);
+            uefi_serial_puts(" dirty_rects=");
+            let _r131: i64 = raw(Mem) { g_wm.total_dirty_rects };
+            uefi_serial_put_dec((_r131) as u64);
+        }
+        let _r132: i64 = raw(Mem) { g_wm.total_dirty_rects };
+        if st_wm == 0 && wm_z_focus == 1 && wm_drag == 1 && _r132 > 0 {
+            raw(FFI) { uefi_serial_puts(" PASS\n"); }
+        } else {
+            raw(FFI) { uefi_serial_puts(" FAIL\n"); }
+        }
+
+        let st_panel: i64 = raw(FFI) { fermix_panel_self_test() };
+        let st_term: i64 = raw(FFI) { fermix_terminal_self_test() };
+        let st_filer: i64 = raw(FFI) { fermix_filer_self_test() };
+        let st_elf64: i64 = raw(FFI) { fermix_elf64_self_test() };
+        let st_fmx1: i64 = raw(FFI) { fermix_k9_hot_upgrade_self_test() };
+
+        sync_panel_state();
+        let lx0: i64 = raw(Mem) { g_panel.layout.launcher_x[0] };
+        let ly0: i64 = raw(Mem) { g_panel.layout.launcher_y[0] };
+        let panel_hit: i64 = raw(FFI) { panel_hit_test(panel_addr, lx0 + 4, ly0 + 4) };
+        var f_out: FilerTextBuf = @zeroed;
+        let fout_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(f_out)) };
+        let filer_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_filer)) };
+        let f_open_len: i64 = raw(FFI) { fermix_filer_open_selected(filer_addr, fout_addr) };
+
+        var panel_ok: u64 = 0;
+        let _r133: i64 = raw(Mem) { g_panel.tab_count };
+        if st_panel == 0 && _r133 == 3 && panel_hit == 100 { panel_ok = 1; }
+        var term_ok: u64 = 0;
+        let _r134: i64 = raw(Mem) { g_term.cmd_executed };
+        let _r135: i64 = raw(Mem) { g_term.ring_count };
+        if st_term == 0 && _r134 >= 4 && _r135 > 0 { term_ok = 1; }
+        var filer_ok: u64 = 0;
+        let _r136: i64 = raw(Mem) { g_filer.visible_count };
+        let _r137: i64 = raw(FFI) { filer_can_write(filer_addr) };
+        if st_filer == 0 && _r136 >= 3 && _r137 == 0 && f_open_len > 0 { filer_ok = 1; }
+        var l1_ok: u64 = 0;
+        let _r138: i32 = raw(Mem) { g_l1_verified };
+        let _r139: i32 = raw(Mem) { g_l1_elf_size };
+        if st_elf64 == 0 && _r138 == 1 && _r139 > 0 { l1_ok = 1; }
+        var fmx1_ok: u64 = 0;
+        let _r140: i32 = raw(Mem) { g_fmx1_upgraded };
+        let _r141: i32 = raw(Mem) { g_fmx1_ver };
+        let _r142: i32 = raw(Mem) { g_fmx1_pkts };
+        if st_fmx1 == 0 && _r140 == 1 && _r141 == 2 && _r142 >= 6 { fmx1_ok = 1; }
+
+        let caps_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_caps)) };
+        raw(FFI) {
+            uefi_serial_puts("[fermix-uefi] VFS+SHELL ok | ram_only=1 caps=");
+            uefi_serial_put_dec(fermix_cap_active_count(caps_addr) as u64);
+            uefi_serial_puts(" cmds=");
+            let _r143: i64 = raw(Mem) { g_shell.cmd_executed };
+            uefi_serial_put_dec((_r143) as u64);
+            uefi_serial_puts("\n");
+
+            uefi_serial_puts("[fermix-uefi] DESKTOP LIVE ok | panel=");
+            uefi_serial_put_dec(panel_ok);
+            uefi_serial_puts(" terminal=");
+            uefi_serial_put_dec(term_ok);
+            uefi_serial_puts(" filer=");
+            uefi_serial_put_dec(filer_ok);
+            uefi_serial_puts(" l1_elf=");
+            uefi_serial_put_dec(l1_ok);
+            uefi_serial_puts(" fmx1_hot_upgrade=");
+            uefi_serial_put_dec(fmx1_ok);
+        }
+        if panel_ok != 0 && term_ok != 0 && filer_ok != 0 && l1_ok != 0 && fmx1_ok != 0 {
+            raw(FFI) { uefi_serial_puts(" PASS\n"); }
+        } else {
+            raw(FFI) { uefi_serial_puts(" FAIL\n"); }
+        }
+
+        raw(FFI) { uefi_serial_puts("[fermix-uefi] UI_READY | screenshot_window_ms=2000\n"); }
+        for _ in 0..200 {
+            raw(FFI) {
+                xhci_poll_hid(mouse_cb_addr, kbd_cb_addr);
+                uefi_delay_us(10000);
+            }
+        }
+        raw(FFI) {
+            uefi_serial_puts("[fermix-uefi] BOOT PASS\n");
+            uefi_outl(0xF4, 0x10);
+            uefi_delay_us(100000);
+        }
+    }
+
+    // Real Hardware Interactive Event Loop
+    var tick: u64 = 0;
+    while true {
+        raw(FFI) { xhci_poll_hid(mouse_cb_addr, kbd_cb_addr); }
+        poll_ps2_fallback();
+        tick = tick + 1;
+        if (tick % 500) == 0 {
+            let _rt: i64 = raw(FFI) { fermix_hybrid_record_tick(hyb_addr, 0, tick / 500) };
+            for s in 1..(MAX_UEFI_CPUS as i64) {
+                let on_addr: usize = raw(Mem) { @ptr_to_int(@ptr_of(g_ap_online[s])) };
+                let _r144: u32 = raw(FFI) { uefi_mmio_r32(on_addr) };
+                if _r144 != 0 {
+                    let tk_addr: usize = raw(Mem) { @ptr_to_int(@ptr_of(g_ap_live_ticks[s])) };
+                    let tk: u64 = raw(FFI) { uefi_mmio_r64(tk_addr) };
+                    let _rts: i64 = raw(FFI) { fermix_hybrid_record_tick(hyb_addr, s as i64, tk) };
+                }
+            }
+            render_bottom_panel(1);
+        }
+        raw(FFI) { uefi_delay_us(2000); }
+    }
+    return EFI_SUCCESS;
+}

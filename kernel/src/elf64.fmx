@@ -8,7 +8,7 @@ module fermix_os_elf64;
 // virtual address bounds (rejecting any kernel-half overlap), enforces non-overlapping
 // PT_LOAD segments, and enforces strict W^X (rejecting PF_W | PF_X).
 
-const ELF_MAX_BYTES: i64 = 512;
+const ELF_MAX_BYTES: i64 = 1024;
 const ELF_HDR_SIZE: i64 = 64;
 const ELF_PHDR_SIZE: i64 = 56;
 const ELF_MAX_PHDRS: i64 = 4;
@@ -51,7 +51,7 @@ const ELF_ERR_KERNEL_OVERLAP: i64 = -14;
 const ELF_ERR_SEG_OVERLAP: i64 = -15;
 
 pub resilient struct Elf64Image {
-    bytes: [u8; 512],
+    bytes: [u8; 1024],
     len: i64,
 }
 
@@ -365,7 +365,7 @@ fn init_test_elf_header(
     total_len: i64
 ) {
     var k: i64 = 0;
-    loop(max = 512) {
+    loop(max = 1024) {
         if k >= ELF_MAX_BYTES {
             break;
         }

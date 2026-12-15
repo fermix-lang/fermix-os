@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
+import struct
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -11,6 +13,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import build_and_boot_qemu as qemu_build  # noqa: E402
+import pack_fmxpkg as fmxpkg  # noqa: E402
 import verify_governance as gov  # noqa: E402
 
 
@@ -97,6 +100,42 @@ class CompatBridgeTests(unittest.TestCase):
         self.assertIn("fermix_host_bridge_self_test()", hal_src)
         self.assertIn("[fermix-os] L1 ELF64 ok |", hal_src)
         self.assertIn("[fermix-os] L3 HOST_BRIDGE ok |", hal_src)
+        self.assertIn("init_and_verify_l1_elf64_exec()", hal_src)
+        self.assertIn("fermix_elf64_plan_static(", hal_src)
+        self.assertIn("bin/hello_l1.elf", hal_src)
+        self.assertIn(
+            "[fermix-os] L1 EXEC ok | bin=bin/hello_l1.elf wx=1 ring3=1 exit=",
+            hal_src,
+        )
+
+    def test_l1_hello_elf_built_packed_in_core_fmxpkg_and_passes_wx_validation(self) -> None:
+        self.assertTrue((ROOT / "user" / "hello_l1.S").is_file())
+        self.assertTrue((ROOT / "user" / "hello_l1.ld").is_file())
+        self.assertIn(
+            "[fermix-os] L1 EXEC ok | bin=bin/hello_l1.elf wx=1 ring3=1 exit=0 PASS",
+            qemu_build.EXPECTED_SERIAL_LINES,
+        )
+
+        with tempfile.TemporaryDirectory() as td:
+            out_pkg = Path(td) / "core.fmxpkg"
+            pkg_blob = fmxpkg.build_core_fmxpkg(out_pkg)
+            entries = fmxpkg.verify_package_bytes(pkg_blob)
+            paths = [e.path for e in entries]
+            self.assertIn(fmxpkg.L1_HELLO_ASSET_PATH, paths)
+
+            elf_bytes = fmxpkg.read_entry_bytes(pkg_blob, fmxpkg.L1_HELLO_ASSET_PATH)
+            meta = fmxpkg.validate_static_elf64_wx(elf_bytes)
+            self.assertEqual(meta["e_type"], 2)  # ET_EXEC
+            self.assertGreaterEqual(meta["load_count"], 1)
+            self.assertGreaterEqual(meta["e_entry"], 0x40000000)
+            self.assertLessEqual(meta["size"], fmxpkg.ELF64_MAX_BYTES)
+
+            # Negative W^X check: mutating PT_LOAD p_flags to PF_R|PF_W|PF_X (7) MUST fail.
+            mutated = bytearray(elf_bytes)
+            e_phoff = struct.unpack_from("<Q", mutated, 32)[0]
+            struct.pack_into("<I", mutated, e_phoff + 4, 7)
+            with self.assertRaisesRegex(ValueError, r"W\^X"):
+                fmxpkg.validate_static_elf64_wx(bytes(mutated))
 
 
 if __name__ == "__main__":

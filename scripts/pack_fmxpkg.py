@@ -25,8 +25,11 @@ from __future__ import annotations
 
 import argparse
 import re
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 import zlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -34,6 +37,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_ASSETS_DIR = ROOT / "assets"
+DEFAULT_USER_DIR = ROOT / "user"
+L1_HELLO_ASSET_PATH = "bin/hello_l1.elf"
+ELF64_MAX_BYTES = 1024
 
 FMXPKG_MAGIC = b"FMXPKG1\x00"
 FMXPKG_VERSION = 1
@@ -423,9 +429,122 @@ def pack_directory(input_dir: Path, output_path: Path) -> bytes:
     return blob
 
 
-def build_core_fmxpkg(output_path: Path, assets_dir: Path = DEFAULT_ASSETS_DIR) -> bytes:
-    """Pack canonical `assets/` into `core.fmxpkg` and verify IEEE CRC-32 + alignment."""
-    blob = pack_directory(assets_dir, output_path)
+def validate_static_elf64_wx(data: bytes) -> dict[str, int]:
+    """Validate a static x86_64 ELF64 binary against Fermix OS L1 W^X and user VA bounds."""
+    if len(data) < 64 or len(data) > ELF64_MAX_BYTES:
+        raise ValueError(f"ELF64 size {len(data)} outside [64, {ELF64_MAX_BYTES}]")
+    if data[:4] != b"\x7fELF":
+        raise ValueError("Invalid ELF magic")
+    if data[4] != 2 or data[5] != 1 or data[6] != 1:
+        raise ValueError("Expected ELF64 little-endian v1")
+    e_type, e_machine = struct.unpack_from("<HH", data, 16)
+    if e_type not in (2, 3) or e_machine != 62:
+        raise ValueError(f"Expected ET_EXEC/ET_DYN x86_64, got type={e_type} machine={e_machine}")
+    e_entry, e_phoff = struct.unpack_from("<QQ", data, 24)
+    e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
+    if e_phentsize != 56 or e_phnum == 0 or e_phnum > 4:
+        raise ValueError(f"Invalid PHDR metadata: entsize={e_phentsize} phnum={e_phnum}")
+    if e_phoff < 64 or e_phoff + e_phnum * 56 > len(data):
+        raise ValueError("PHDR table out of bounds")
+
+    load_count = 0
+    entry_in_exec = False
+    for i in range(e_phnum):
+        off = e_phoff + i * 56
+        p_type, p_flags, p_offset, p_vaddr, _, p_filesz, p_memsz, _ = struct.unpack_from(
+            "<IIQQQQQQ", data, off
+        )
+        if p_type != 1:  # PT_LOAD
+            continue
+        if (p_flags & 2) and (p_flags & 1):  # PF_W | PF_X
+            raise ValueError(f"W^X violation in PT_LOAD[{i}]: p_flags={p_flags:#x}")
+        if p_filesz > p_memsz or p_memsz == 0 or p_memsz > 65536:
+            raise ValueError(f"Invalid PT_LOAD[{i}] sizes: filesz={p_filesz} memsz={p_memsz}")
+        if p_offset + p_filesz > len(data):
+            raise ValueError(f"PT_LOAD[{i}] file slice out of bounds")
+        if (p_vaddr & 0xFFF) != 0 or p_vaddr < 0x1000 or p_vaddr + p_memsz > 0x00007FFFFFFFE000:
+            raise ValueError(f"PT_LOAD[{i}] invalid canonical user VA {p_vaddr:#x}")
+        if p_vaddr <= e_entry < p_vaddr + p_memsz and (p_flags & 1):
+            entry_in_exec = True
+        load_count += 1
+
+    if load_count == 0 or not entry_in_exec:
+        raise ValueError("ELF64 has no executable PT_LOAD segment containing e_entry")
+    return {"e_type": e_type, "e_entry": e_entry, "load_count": load_count, "size": len(data)}
+
+
+def build_l1_hello_elf(
+    output_path: Path | None = None,
+    *,
+    cc: str | None = None,
+    user_dir: Path = DEFAULT_USER_DIR,
+) -> bytes:
+    """Compile `user/hello_l1.S` into a real static W^X x86_64 ELF64 userland binary."""
+    src_asm = user_dir / "hello_l1.S"
+    linker_ld = user_dir / "hello_l1.ld"
+    if not src_asm.is_file() or not linker_ld.is_file():
+        raise FileNotFoundError(f"Missing L1 userland sources in {user_dir}")
+
+    compiler = cc or shutil.which("gcc")
+    if not compiler:
+        raise RuntimeError("`gcc` is required to build static ELF64 userland binary hello_l1.elf")
+
+    with tempfile.TemporaryDirectory(prefix="fermix-l1-elf-") as td:
+        out_elf = Path(td) / "hello_l1.elf"
+        cmd = [
+            compiler,
+            "-m64",
+            "-nostdlib",
+            "-static",
+            "-fno-pie",
+            "-no-pie",
+            "-Wl,--build-id=none",
+            "-Wl,-z,max-page-size=0x1000",
+            "-Wl,-T",
+            str(linker_ld),
+            "-s",
+            str(src_asm),
+            "-o",
+            str(out_elf),
+        ]
+        res = subprocess.run(cmd, check=False, capture_output=True, text=True)
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"Failed to compile {src_asm} ({res.returncode}):\n"
+                f"STDOUT:\n{res.stdout}\nSTDERR:\n{res.stderr}"
+            )
+        elf_bytes = out_elf.read_bytes()
+
+    validate_static_elf64_wx(elf_bytes)
+    if output_path is not None:
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_bytes(elf_bytes)
+    return elf_bytes
+
+
+def build_core_fmxpkg(
+    output_path: Path,
+    assets_dir: Path = DEFAULT_ASSETS_DIR,
+    *,
+    include_user_bins: bool = True,
+    extra_entries: Mapping[str, bytes] | None = None,
+    cc: str | None = None,
+) -> bytes:
+    """Pack canonical `assets/` (+ L1 userland ELF64) into `core.fmxpkg` and verify CRC-32."""
+    if not assets_dir.is_dir():
+        raise FileNotFoundError(f"Input directory does not exist: {assets_dir}")
+    entries: dict[str, bytes] = {}
+    for file_path in sorted(fp for fp in assets_dir.rglob("*") if fp.is_file()):
+        rel = file_path.relative_to(assets_dir).as_posix()
+        entries[rel] = file_path.read_bytes()
+    if include_user_bins and (DEFAULT_USER_DIR / "hello_l1.S").is_file():
+        entries[L1_HELLO_ASSET_PATH] = build_l1_hello_elf(cc=cc)
+    if extra_entries:
+        for rel, payload in extra_entries.items():
+            entries[rel] = bytes(payload)
+    blob = pack_entries(entries)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_bytes(blob)
     verify_package_bytes(blob)
     return blob
 

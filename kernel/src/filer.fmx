@@ -277,26 +277,45 @@ export "C" fn fermix_filer_path_is_confined(inout p: FilerPathBuf) -> i64 {
     if p.bytes[0] == 47 {
         return FILER_ERR_NO_AMBIENT_ROOT;
     }
-    if len == 1 && p.bytes[0] == 46 {
+    // Trailing '/' is forbidden
+    if p.bytes[len - 1] == 47 {
         return FILER_ERR_PATH_ESCAPE;
     }
-    if len == 2 && p.bytes[0] == 46 && p.bytes[1] == 46 {
-        return FILER_ERR_PATH_ESCAPE;
-    }
+    var seg_start: i64 = 0;
     var i: i64 = 0;
     loop(max = 32) {
         if i >= len {
             break;
         }
         let ch: u8 = p.bytes[i];
-        if ch < 32 || ch == 47 || ch == 92 {
-            // Control chars, '/' or '\' forbidden in flat confined directory entry
+        if ch < 32 || ch == 92 {
+            // Control chars and '\' forbidden in confined POSIX relative path
             return FILER_ERR_PATH_ESCAPE;
         }
-        if ch == 46 && i + 1 < len && p.bytes[i + 1] == 46 {
-            return FILER_ERR_PATH_ESCAPE;
+        if ch == 47 {
+            let seg_len: i64 = i - seg_start;
+            if seg_len == 0 {
+                return FILER_ERR_PATH_ESCAPE;
+            }
+            if seg_len == 1 && p.bytes[seg_start] == 46 {
+                return FILER_ERR_PATH_ESCAPE;
+            }
+            if seg_len == 2 && p.bytes[seg_start] == 46 && p.bytes[seg_start + 1] == 46 {
+                return FILER_ERR_PATH_ESCAPE;
+            }
+            seg_start = i + 1;
         }
         i = i + 1;
+    }
+    let final_len: i64 = len - seg_start;
+    if final_len == 0 {
+        return FILER_ERR_PATH_ESCAPE;
+    }
+    if final_len == 1 && p.bytes[seg_start] == 46 {
+        return FILER_ERR_PATH_ESCAPE;
+    }
+    if final_len == 2 && p.bytes[seg_start] == 46 && p.bytes[seg_start + 1] == 46 {
+        return FILER_ERR_PATH_ESCAPE;
     }
     return FILER_OK;
 }

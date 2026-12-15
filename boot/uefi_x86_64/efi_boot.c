@@ -14,10 +14,15 @@
 #include "xhci.h"
 
 #include "cap.h"
+#include "domain_drv.h"
+#include "elf64.h"
 #include "fb.h"
+#include "filer.h"
 #include "hid.h"
 #include "hybrid_sched.h"
+#include "panel.h"
 #include "shell.h"
+#include "terminal.h"
 #include "vfs.h"
 #include "wm_comp.h"
 
@@ -1045,6 +1050,21 @@ static FbDirtyRect g_dirty;
 static FbSurfaceDesc g_surf_panel;
 static FbSurfaceDesc g_surf_term;
 static WmCompositor g_wm;
+static PanelState g_panel;
+static TerminalState g_term;
+static FilerState g_filer;
+static int64_t g_filer_docs_slot = -1;
+static int64_t g_filer_docs_ro_slot = -1;
+static int64_t g_filer_tmp_slot = -1;
+static int64_t g_filer_assets_slot = -1;
+static Elf64MultiPlan g_l1_plan;
+static int g_l1_verified = 0;
+static uint32_t g_l1_elf_size = 0;
+static NetDriverV1 g_drv_v1;
+static NetDriverV2 g_drv_v2;
+static int g_fmx1_upgraded = 0;
+static uint32_t g_fmx1_ver = 1;
+static uint64_t g_fmx1_pkts = 0;
 static int64_t g_win_term_slot = -1;
 static int64_t g_win_mon_slot = -1;
 static int64_t g_win_files_slot = -1;
@@ -1059,8 +1079,6 @@ static uint32_t g_rtc_base_sec = 0; /* Seconds since midnight at boot */
 static int g_start_menu_open = 0;
 static int g_start_menu_hover = -1; /* 0..4 app rows, 10..13 left fav rail */
 static int g_panel_hover_task = -1; /* 0..2 taskbar window slots */
-static int g_fm_section = 1;        /* 0=Home, 1=@docs, 2=Caps */
-static int g_fm_selected_file = 0;  /* selected index in current file list */
 static char g_fm_preview[160];
 
 /* Window IDs managed by wm_comp.fmx */
@@ -1102,11 +1120,17 @@ static void put_le32(uint8_t *p, uint32_t v) {
 static void console_log_kind(const char *s, uint8_t kind) {
     int64_t row = fermix_fb_log_next_line(&g_console);
     (void)fermix_fb_log_set_kind(&g_console, row, kind);
+    TermTextBuf tbuf;
+    uefi_memzero(&tbuf, sizeof(tbuf));
+    int64_t tlen = 0;
     for (size_t i = 0; s[i] && i < 127; i++) {
         uint8_t ch = (uint8_t)s[i];
         if (ch == '\n' || ch == '\r') break;
         (void)fermix_fb_log_push_char(&g_console, row, ch);
+        tbuf.bytes[tlen++] = ch;
     }
+    tbuf.len = tlen;
+    (void)fermix_term_push_line(&g_term, &tbuf, kind);
 }
 
 static void console_log_line(const char *s) {
@@ -1765,9 +1789,6 @@ static void draw_icon_power(int64_t x, int64_t y, int64_t sz, uint32_t col) {
 /* =========================================================================
  * Bottom Panel (40px * sc), Taskbar & System Tray (Mint-Y-Dark 1:1)
  * ========================================================================= */
-static char g_input_line[80];
-static size_t g_input_len = 0;
-
 static void format_clock_hm(char out[12]) {
     uint64_t elapsed_sec = 0;
     if (g_tsc_per_us > 0) {
@@ -1793,8 +1814,42 @@ static int64_t taskbar_item_w(void) {
     return 148 * g_layout.scale;
 }
 
+static void sync_panel_state(void) {
+    PanelWindowSnapshot snap;
+    uefi_memzero(&snap, sizeof(snap));
+    snap.win_count = g_wm.window_count;
+    snap.focused_slot = g_wm.focused_slot;
+    for (int i = 0; i < 8; i++) {
+        snap.win_used[i] = g_wm.win_used[i];
+        snap.win_id[i] = g_wm.win_id[i];
+        snap.win_minimized[i] = g_wm.win_minimized[i];
+        if (g_wm.win_id[i] == MINT_WIN_ID_TERM) snap.win_app_kind[i] = 0;
+        else if (g_wm.win_id[i] == MINT_WIN_ID_FILES) snap.win_app_kind[i] = 1;
+        else snap.win_app_kind[i] = 2;
+    }
+    (void)panel_sync_windows(&g_panel, &snap);
+
+    int64_t p_cores = (g_hybrid.p_core_count > 0) ? g_hybrid.p_core_count : g_hybrid.online_cpus;
+    int64_t lpe_cores = g_hybrid.lpe_core_count;
+    int64_t p_load = (int64_t)(18ULL + ((g_present_count + g_hybrid.p_tasks_completed) * 7ULL) % 52ULL);
+    int64_t lpe_load = (int64_t)(12ULL + ((g_present_count + g_hybrid.lpe_tasks_completed) * 5ULL) % 36ULL);
+    int64_t ram_total = (g_ram_total_mb > 64ULL) ? (int64_t)g_ram_total_mb : 256;
+    (void)panel_update_telemetry(&g_panel, p_cores, lpe_cores, p_load, lpe_load, 42, ram_total,
+                                 g_xhci_info.found ? 1 : 0, g_xhci_info.mouse_bound ? 1 : 0,
+                                 g_xhci_info.kbd_bound ? 1 : 0);
+
+    uint64_t elapsed_ms = 0;
+    if (g_tsc_per_us > 0) {
+        elapsed_ms = (rdtsc_now() - g_boot_tsc) / (g_tsc_per_us * 1000ULL);
+    }
+    if (elapsed_ms > g_panel.clock_ticks) {
+        (void)fermix_panel_tick_clock(&g_panel, elapsed_ms - g_panel.clock_ticks, 1000ULL);
+    }
+}
+
 static void render_bottom_panel(int present_now) {
     if (!g_render_buf) return;
+    sync_panel_state();
     int restore_cur = g_cursor_drawn;
     if (restore_cur) cursor_restore();
 
@@ -1852,9 +1907,9 @@ static void render_bottom_panel(int present_now) {
     };
     for (int i = 0; i < 3; i++) {
         int64_t sl = slots[i];
-        if (sl < 0 || !g_wm.win_used[sl]) continue;
-        int focused = (g_wm.focused_slot == sl && g_wm.win_visible[sl] && !g_wm.win_minimized[sl]);
-        int minimized = (g_wm.win_minimized[sl] != 0);
+        if (sl < 0 || sl >= 8 || !g_panel.tab_used[sl]) continue;
+        int focused = (g_panel.tab_focused[sl] != 0 && g_wm.win_visible[sl]);
+        int minimized = (g_panel.tab_minimized[sl] != 0);
         int hovered = (g_panel_hover_task == i);
         uint32_t bg = focused ? 0x333333U : (hovered ? 0x2E2E2EU : (minimized ? MINT_PANEL_BG : 0x282828U));
         uint32_t fg = focused ? MINT_TEXT_PRIMARY : (minimized ? MINT_TEXT_MUTED : MINT_TEXT_SECONDARY);
@@ -1900,18 +1955,18 @@ static void render_bottom_panel(int present_now) {
     char stat_buf[48];
     StrBuf ssb;
     sb_init(&ssb, stat_buf, sizeof(stat_buf));
-    if (g_hybrid.p_core_count > 0 || g_hybrid.lpe_core_count > 0) {
-        sb_put_u64(&ssb, (uint64_t)g_hybrid.p_core_count);
+    if (g_panel.p_cores > 0 || g_panel.lpe_cores > 0) {
+        sb_put_u64(&ssb, (uint64_t)g_panel.p_cores);
         sb_puts(&ssb, "P+");
-        sb_put_u64(&ssb, (uint64_t)g_hybrid.lpe_core_count);
+        sb_put_u64(&ssb, (uint64_t)g_panel.lpe_cores);
         sb_puts(&ssb, "LPE");
     } else {
         sb_put_u64(&ssb, (uint64_t)g_hybrid.online_cpus);
         sb_puts(&ssb, "\xe6\xa0\xb8"); /* 核 */
     }
     sb_puts(&ssb, " \xc2\xb7 "); /* · */
-    if (g_ram_total_mb > 0) {
-        sb_put_u64(&ssb, g_ram_total_mb);
+    if (g_panel.ram_total_mb > 0) {
+        sb_put_u64(&ssb, (uint64_t)g_panel.ram_total_mb);
         sb_puts(&ssb, "MB");
     } else {
         sb_puts(&ssb, "RAM");
@@ -2130,6 +2185,14 @@ static void render_terminal_window_client(int64_t slot, const WmRect *wclip) {
                                   &cclip)) {
         return;
     }
+    FbTermViewport vp;
+    uefi_memzero(&vp, sizeof(vp));
+    if (fermix_term_viewport_floating(&vp, g_wm.win_x[slot], g_wm.win_y[slot],
+                                      g_wm.win_w[slot], g_wm.win_h[slot],
+                                      g_wm.win_titlebar_h[slot], sc) == 0) {
+        (void)fermix_term_set_viewport(&g_term, &vp);
+    }
+
     fb_set_clip(cclip.x0, cclip.y0, cclip.x1, cclip.y1);
     fb_fill_rect(cx0, cy0, cx1 - cx0, cy1 - cy0, MINT_WIN_BG_TERM);
 
@@ -2142,25 +2205,34 @@ static void render_terminal_window_client(int64_t slot, const WmRect *wclip) {
     if (max_lines > 32) max_lines = 32;
     if (max_lines < 1) max_lines = 1;
 
-    int64_t start_line =
-        (g_console.line_count > max_lines) ? (g_console.line_count - max_lines) : 0;
+    int64_t total_lines = g_term.ring_count;
+    int64_t end_line = total_lines - g_term.scroll_offset;
+    if (end_line < 0) end_line = 0;
+    int64_t start_line = (end_line > max_lines) ? (end_line - max_lines) : 0;
     int64_t ty = cy0 + pad_y;
-    for (int64_t li = start_line; li < g_console.line_count; li++) {
+    for (int64_t li = start_line; li < end_line; li++) {
+        int64_t rslot = fermix_term_ring_slot_at(&g_term, li);
+        if (rslot < 0 || rslot >= 64) continue;
         char lbuf[129];
-        int64_t llen = g_console.line_len[li];
+        int64_t llen = g_term.line_len[rslot];
         if (llen > 128) llen = 128;
         for (int64_t c = 0; c < llen; c++) {
-            lbuf[c] = (char)g_console.chars[li * 128 + c];
+            lbuf[c] = (char)g_term.chars[rslot * 128 + c];
         }
         lbuf[llen] = '\0';
-        fb_draw_utf8(cx0 + pad_x, ty, lbuf, term_kind_color(g_console.line_kind[li]), sc);
+        fb_draw_utf8(cx0 + pad_x, ty, lbuf, term_kind_color(g_term.line_kind[rslot]), sc);
         ty += line_h;
     }
 
     int64_t py = cy1 - line_h - 6 * sc;
-    int64_t px = fb_draw_utf8(cx0 + pad_x, py, "fermix@live:~$ ", MINT_ACCENT_BRIGHT, sc);
-    g_input_line[g_input_len] = '\0';
-    px = fb_draw_utf8(px, py, g_input_line, 0xFFFFFFU, sc);
+    int64_t px = fb_draw_utf8(cx0 + pad_x, py, "fermix@cap:~$ ", MINT_ACCENT_BRIGHT, sc);
+    char in_line[129];
+    int64_t ilen = g_term.input_len;
+    if (ilen < 0) ilen = 0;
+    if (ilen > 128) ilen = 128;
+    for (int64_t c = 0; c < ilen; c++) in_line[c] = (char)g_term.input_buf[c];
+    in_line[ilen] = '\0';
+    px = fb_draw_utf8(px, py, in_line, 0xFFFFFFU, sc);
     fb_fill_rect(px + 2 * sc, py + 2 * sc, 7 * sc, 15 * sc, MINT_ACCENT_GREEN);
 }
 
@@ -2292,31 +2364,119 @@ static void render_monitor_window_client(int64_t slot, const WmRect *wclip) {
     fb_draw_utf8(tx + 10 * sc, ty + 30 * sc, buf, MINT_TEXT_SECONDARY, sc);
 }
 
-/* Nemo-style File Manager backed by pure-Fermix vfs.fmx & cap.fmx */
-static void fm_load_preview_for_docs(int file_idx) {
-    const char *fname = (file_idx == 0) ? "hello.txt" : "hardware.txt";
-    VfsPathBuf vp;
-    uefi_memzero(&vp, sizeof(vp));
-    size_t flen = cstr_len(fname);
-    vp.len = (int64_t)flen;
-    uefi_memcpy(vp.bytes, fname, flen);
-    int64_t fslot = fermix_vfs_open_at(&g_vfs, 1, 1U, 1U, 0, &vp);
-    if (fslot >= 0) {
-        int64_t sec = fermix_vfs_file_sector(&g_vfs, fslot);
-        if (sec >= 0 && sec < 32) {
-            VfsSectorBuf sbuf;
-            VfsTextBuf tout;
-            uefi_memzero(&tout, sizeof(tout));
-            uefi_memcpy(sbuf.bytes, &g_ram_disk[sec * 512], 512);
-            if (fermix_vfs_read_file_extract(&g_vfs, fslot, &sbuf, &tout) >= 0) {
-                size_t n = (tout.len > 158) ? 158U : (size_t)tout.len;
-                uefi_memcpy(g_fm_preview, tout.bytes, n);
-                g_fm_preview[n] = '\0';
-                return;
+/* Capability File Manager backed live by pure-Fermix D3 `filer.fmx` + `@assets` FMXPKG */
+static void filer_refresh_preview(void) {
+    FilerTextBuf out;
+    uefi_memzero(&out, sizeof(out));
+    int64_t n = fermix_filer_open_selected(&g_filer, &out);
+    if (n > 0) {
+        size_t copy_n = (n > 158) ? 158U : (size_t)n;
+        uefi_memcpy(g_fm_preview, out.bytes, copy_n);
+        g_fm_preview[copy_n] = '\0';
+    } else {
+        uefi_memcpy(g_fm_preview, "(empty capability directory)", 29);
+    }
+}
+
+static void filer_copy_cap_label(int64_t cap_slot, char out[20]) {
+    if (cap_slot < 0 || cap_slot >= 8 || !g_filer.cap_in_use[cap_slot]) {
+        out[0] = '\0';
+        return;
+    }
+    int64_t len = g_filer.cap_name_len[cap_slot];
+    if (len < 0) len = 0;
+    if (len > 16) len = 16;
+    for (int64_t i = 0; i < len; i++) {
+        out[i] = (char)g_filer.cap_names[cap_slot * 16 + i];
+    }
+    out[len] = '\0';
+}
+
+static void filer_seed_cstr(uint32_t dir_id, const char *rel_path, const char *payload) {
+    FilerPathBuf fp;
+    FilerTextBuf ft;
+    uefi_memzero(&fp, sizeof(fp));
+    uefi_memzero(&ft, sizeof(ft));
+    size_t plen = cstr_len(rel_path);
+    if (plen > 32U) plen = 32U;
+    fp.len = (int64_t)plen;
+    uefi_memcpy(fp.bytes, rel_path, plen);
+
+    size_t dlen = cstr_len(payload);
+    if (dlen > 128U) dlen = 128U;
+    ft.len = (int64_t)dlen;
+    uefi_memcpy(ft.bytes, payload, dlen);
+    (void)fermix_filer_seed_entry(&g_filer, dir_id, &fp, &ft);
+}
+
+static void init_live_filer(int64_t wx, int64_t wy, int64_t ww, int64_t wh, int64_t sc) {
+    (void)fermix_filer_init(&g_filer, wx, wy, ww, wh, sc);
+
+    FilerTextBuf lbl;
+    uefi_memzero(&lbl, sizeof(lbl));
+    uefi_memcpy(lbl.bytes, "@docs", 5); lbl.len = 5;
+    g_filer_docs_slot = fermix_filer_mount_cap(&g_filer, &lbl, 1U, 1U | 2U | 8U, 0U);
+    uint32_t docs_gen = fermix_filer_cap_gen(&g_filer, g_filer_docs_slot);
+
+    uefi_memzero(&lbl, sizeof(lbl));
+    uefi_memcpy(lbl.bytes, "@docs:ro", 8); lbl.len = 8;
+    g_filer_docs_ro_slot =
+        fermix_filer_attenuate_cap(&g_filer, g_filer_docs_slot, docs_gen, &lbl, 1U);
+
+    uefi_memzero(&lbl, sizeof(lbl));
+    uefi_memcpy(lbl.bytes, "@tmp", 4); lbl.len = 4;
+    g_filer_tmp_slot = fermix_filer_mount_cap(&g_filer, &lbl, 2U, 1U | 2U, 0U);
+
+    uefi_memzero(&lbl, sizeof(lbl));
+    uefi_memcpy(lbl.bytes, "@assets", 7); lbl.len = 7;
+    g_filer_assets_slot = fermix_filer_mount_cap(&g_filer, &lbl, 3U, 1U, 2U);
+
+    filer_seed_cstr(1U, "hello.txt",
+                    "Fermix OS Pure-Capability RAM-only VFS (zero disk IO, zero ambient /)");
+    filer_seed_cstr(1U, "hardware.txt",
+                    "4P+4LPE Hybrid SMP | GOP PAT-WC Backbuffer | xHCI HID Mouse+Kbd");
+
+    /* Seed real core.fmxpkg entries into immutable @assets (zero ambient /) */
+    if (g_boot_info.assets_valid && g_boot_info.assets_phys_addr != 0ULL) {
+        const uint8_t *pkg = (const uint8_t *)(uintptr_t)g_boot_info.assets_phys_addr;
+        uint32_t n_ent = g_boot_info.assets_entry_count;
+        if (n_ent > 12U) n_ent = 12U;
+        for (uint32_t i = 0; i < n_ent; i++) {
+            const uint8_t *toc = pkg + 32U + i * 64U;
+            uint32_t dsize = uefi_read_le32(toc + 4U);
+            uint32_t ecrc = uefi_read_le32(toc + 8U);
+            uint16_t plen = (uint16_t)toc[14] | ((uint16_t)toc[15] << 8);
+            if (plen == 0U || plen > 32U) continue;
+            char path_str[33];
+            uefi_memcpy(path_str, toc + 16U, plen);
+            path_str[plen] = '\0';
+
+            char meta[128];
+            StrBuf sb;
+            sb_init(&sb, meta, sizeof(meta));
+            sb_puts(&sb, "FMXPKG @assets [RO] | size=");
+            sb_put_u64(&sb, dsize);
+            sb_puts(&sb, " B | crc=0x");
+            sb_put_hex32(&sb, ecrc);
+            if (cstr_eq(path_str, "bin/hello_l1.elf")) {
+                sb_puts(&sb, " | L1 Static ELF64");
+            } else {
+                sb_puts(&sb, " | Font Atlas");
             }
+            filer_seed_cstr(3U, path_str, meta);
         }
     }
-    uefi_memcpy(g_fm_preview, "(vfs preview unavailable)", 26);
+
+    /* Default showcase view: browse immutable @assets (`core.fmxpkg`) */
+    if (g_filer_assets_slot >= 0) {
+        (void)fermix_filer_select_cap(&g_filer, g_filer_assets_slot);
+    } else if (g_filer_docs_slot >= 0) {
+        (void)fermix_filer_select_cap(&g_filer, g_filer_docs_slot);
+    }
+    if (g_filer.visible_count > 0) {
+        (void)fermix_filer_select_item(&g_filer, 0);
+    }
+    filer_refresh_preview();
 }
 
 static void render_files_window_client(int64_t slot, const WmRect *wclip) {
@@ -2333,116 +2493,98 @@ static void render_files_window_client(int64_t slot, const WmRect *wclip) {
     fb_set_clip(cclip.x0, cclip.y0, cclip.x1, cclip.y1);
     fb_fill_rect(cx0, cy0, cx1 - cx0, cy1 - cy0, MINT_WIN_BG_APP);
 
-    /* Top Nemo Pathbar */
+    /* Top Capability Pathbar + Dual-Layer RO/RW Badge (from filer.fmx) */
     int64_t bar_h = 30 * sc;
     fb_fill_rect(cx0, cy0, cx1 - cx0, bar_h, 0x2B2B2BU);
     fb_fill_rect(cx0, cy0 + bar_h - sc, cx1 - cx0, sc, MINT_PANEL_BORDER);
-    const char *path_lbl = (g_fm_section == 0)
-                               ? "\xe4\xb8\xbb\xe7\x9b\xae\xe5\xbd\x95 / Home"
-                               : ((g_fm_section == 1)
-                                      ? "@docs (FMXFS001 RAM-Only VFS)"
-                                      : "\xe8\x83\xbd\xe5\x8a\x9b\xe8\xa7\x86\xe5\x9b\xbe (CapTable)");
-    fb_fill_rounded_rect(cx0 + 8 * sc, cy0 + 4 * sc, 260 * sc, 22 * sc, 3 * sc, 0x1E1E1EU);
-    fb_draw_utf8(cx0 + 16 * sc, cy0 + 6 * sc, path_lbl, MINT_TEXT_PRIMARY, sc);
 
-    /* Left Sidebar (主目录, @docs, 能力视图) */
+    char active_cap[20];
+    filer_copy_cap_label(g_filer.active_cap_slot, active_cap);
+    int64_t can_w = filer_can_write(&g_filer);
+    char path_lbl[64];
+    StrBuf psb;
+    sb_init(&psb, path_lbl, sizeof(path_lbl));
+    sb_puts(&psb, active_cap[0] ? active_cap : "@assets");
+    sb_puts(&psb, can_w ? "  [RW · CapVFS]" : "  [RO · Immutable]");
+    fb_fill_rounded_rect(cx0 + 8 * sc, cy0 + 4 * sc, 250 * sc, 22 * sc, 3 * sc, 0x1E1E1EU);
+    fb_draw_utf8(cx0 + 16 * sc, cy0 + 6 * sc, path_lbl,
+                 can_w ? MINT_ACCENT_BRIGHT : MINT_WARN_AMBER, sc);
+
+    /* Left Capability Sidebar (zero ambient `/`) */
     int64_t side_w = 114 * sc;
     int64_t body_y = cy0 + bar_h;
     int64_t body_h = cy1 - body_y;
     fb_fill_rect(cx0, body_y, side_w, body_h, MINT_SIDEBAR_BG);
     fb_fill_rect(cx0 + side_w, body_y, sc, body_h, MINT_PANEL_BORDER);
 
-    fb_draw_utf8(cx0 + 10 * sc, body_y + 8 * sc, "\xe4\xbd\x8d\xe7\xbd\xae", MINT_TEXT_MUTED, sc); /* 位置 */
-    static const char *SIDE_ITEMS[3] = {
-        "\xe4\xb8\xbb\xe7\x9b\xae\xe5\xbd\x95",             /* 主目录 */
-        "@docs",
-        "\xe8\x83\xbd\xe5\x8a\x9b\xe8\xa7\x86\xe5\x9b\xbe", /* 能力视图 */
-    };
-    for (int i = 0; i < 3; i++) {
-        int64_t sy = body_y + 30 * sc + (int64_t)i * 30 * sc;
-        if (g_fm_section == i) {
-            fb_fill_rect(cx0 + 4 * sc, sy, side_w - 8 * sc, 26 * sc, 0x324034U);
-            fb_fill_rect(cx0 + 4 * sc, sy, 3 * sc, 26 * sc, MINT_ACCENT_BRIGHT);
+    fb_draw_utf8(cx0 + 10 * sc, body_y + 8 * sc, "\xe8\x83\xbd\xe5\x8a\x9b\xe5\x8f\xa5\xe6\x9f\x84", MINT_TEXT_MUTED, sc); /* 能力句柄 */
+    int64_t srow = 0;
+    for (int64_t c = 0; c < 8; c++) {
+        if (!g_filer.cap_in_use[c]) continue;
+        char clbl[20];
+        filer_copy_cap_label(c, clbl);
+        int64_t sy = body_y + 30 * sc + srow * 28 * sc;
+        if (g_filer.active_cap_slot == c) {
+            fb_fill_rect(cx0 + 4 * sc, sy, side_w - 8 * sc, 24 * sc, 0x324034U);
+            fb_fill_rect(cx0 + 4 * sc, sy, 3 * sc, 24 * sc, MINT_ACCENT_BRIGHT);
         }
-        fb_draw_utf8(cx0 + 14 * sc, sy + 4 * sc, SIDE_ITEMS[i],
-                     (g_fm_section == i) ? MINT_TEXT_PRIMARY : MINT_TEXT_SECONDARY, sc);
+        fb_draw_utf8(cx0 + 14 * sc, sy + 3 * sc, clbl,
+                     (g_filer.active_cap_slot == c) ? MINT_TEXT_PRIMARY : MINT_TEXT_SECONDARY, sc);
+        srow++;
     }
 
-    /* Right File List + Bottom File Preview Pane */
+    /* Right Confined File List + Bottom File Preview Pane */
     int64_t rx = cx0 + side_w + 10 * sc;
     int64_t rw = (cx1 - rx) - 10 * sc;
     int64_t ry = body_y + 8 * sc;
 
-    if (g_fm_section == 0) {
-        /* Home: capability root directories */
-        static const char *DIRS[2] = {"@docs  (\xe7\x9b\xae\xe5\xbd\x95 \xc2\xb7 RWD)",
-                                      "@tmp   (\xe7\x9b\xae\xe5\xbd\x95 \xc2\xb7 RW)"};
-        for (int i = 0; i < 2; i++) {
-            int64_t iy = ry + (int64_t)i * 34 * sc;
-            if (g_fm_selected_file == i) {
-                fb_fill_rounded_rect(rx, iy, rw, 30 * sc, 3 * sc, 0x324034U);
-            }
-            draw_icon_files(rx + 8 * sc, iy + 6 * sc, 18 * sc);
-            fb_draw_utf8(rx + 34 * sc, iy + 6 * sc, DIRS[i], MINT_TEXT_PRIMARY, sc);
+    for (int64_t i = 0; i < g_filer.visible_count && i < 6; i++) {
+        int64_t fslot = g_filer.visible_file_slots[i];
+        if (fslot < 0 || fslot >= 16 || !g_filer.file_in_use[fslot]) continue;
+        char fname[33];
+        int64_t nlen = g_filer.file_name_len[fslot];
+        if (nlen > 32) nlen = 32;
+        for (int64_t k = 0; k < nlen; k++) {
+            fname[k] = (char)g_filer.file_names[fslot * 32 + k];
         }
-    } else if (g_fm_section == 1) {
-        /* @docs: live files backed by pure-Fermix vfs.fmx */
-        static const char *FILES[2] = {"hello.txt", "hardware.txt"};
-        static const char *SIZES[2] = {"76 B", "72 B"};
-        for (int i = 0; i < 2; i++) {
-            int64_t iy = ry + (int64_t)i * 34 * sc;
-            if (g_fm_selected_file == i) {
-                fb_fill_rounded_rect(rx, iy, rw, 30 * sc, 3 * sc, 0x324034U);
-            }
-            /* Mini document icon */
-            fb_fill_rect(rx + 10 * sc, iy + 7 * sc, 14 * sc, 16 * sc, 0x3B4248U);
-            fb_fill_rect(rx + 13 * sc, iy + 11 * sc, 8 * sc, 2 * sc, MINT_ACCENT_GREEN);
-            fb_fill_rect(rx + 13 * sc, iy + 15 * sc, 6 * sc, 2 * sc, MINT_TEXT_SECONDARY);
-            fb_draw_utf8(rx + 32 * sc, iy + 6 * sc, FILES[i], MINT_TEXT_PRIMARY, sc);
-            int64_t sw = fb_measure_utf8(SIZES[i], sc);
-            fb_draw_utf8(rx + rw - sw - 8 * sc, iy + 6 * sc, SIZES[i], MINT_TEXT_MUTED, sc);
+        fname[nlen] = '\0';
+
+        int64_t iy = ry + i * 28 * sc;
+        if (g_filer.selected_idx == i) {
+            fb_fill_rounded_rect(rx, iy, rw, 25 * sc, 3 * sc, 0x324034U);
         }
-    } else {
-        /* Capability View backed by fermix_shell_format_caps */
-        ShellOutBuf out;
-        uefi_memzero(&out, sizeof(out));
-        (void)fermix_shell_format_caps(&g_shell, &out);
-        char cap_line[128];
-        size_t n = (out.len > 126) ? 126U : (size_t)out.len;
-        uefi_memcpy(cap_line, out.bytes, n);
-        cap_line[n] = '\0';
-        fb_draw_utf8(rx + 4 * sc, ry + 4 * sc,
-                     "\xe6\xb4\xbb\xe8\xb7\x83\xe8\x83\xbd\xe5\x8a\x9b\xe5\x8f\xa5\xe6\x9f\x84 (CapTable):",
-                     MINT_ACCENT_BRIGHT, sc);
-        fb_draw_utf8(rx + 4 * sc, ry + 28 * sc, cap_line, MINT_TEXT_PRIMARY, sc);
+        fb_fill_rect(rx + 8 * sc, iy + 5 * sc, 13 * sc, 15 * sc, 0x3B4248U);
+        fb_fill_rect(rx + 11 * sc, iy + 9 * sc, 7 * sc, 2 * sc,
+                     can_w ? MINT_ACCENT_GREEN : MINT_WARN_AMBER);
+        fb_fill_rect(rx + 11 * sc, iy + 13 * sc, 5 * sc, 2 * sc, MINT_TEXT_SECONDARY);
+        fb_draw_utf8(rx + 28 * sc, iy + 4 * sc, fname, MINT_TEXT_PRIMARY, sc);
     }
 
     /* Bottom File Preview Pane */
-    int64_t prev_h = 88 * sc;
+    int64_t prev_h = 74 * sc;
     int64_t prev_y = cy1 - prev_h - 8 * sc;
-    if (prev_y > ry + 72 * sc) {
+    if (prev_y > ry + 78 * sc) {
         fb_fill_rounded_rect(rx, prev_y, rw, prev_h, 4 * sc, 0x1B1F1DU);
-        fb_draw_utf8(rx + 10 * sc, prev_y + 8 * sc,
-                     "\xe5\x86\x85\xe5\xae\xb9\xe9\xa2\x84\xe8\xa7\x88 (VFS):",
+        fb_draw_utf8(rx + 10 * sc, prev_y + 6 * sc,
+                     "D3 Filer \xe9\xa2\x84\xe8\xa7\x88 (CapTable):",
                      MINT_ACCENT_GREEN, sc);
-        /* Wrap preview nicely across 2 lines */
         char line1[65];
         size_t plen = cstr_len(g_fm_preview);
         size_t split = plen;
-        if (split > 50) {
-            split = 50;
+        if (split > 48) {
+            split = 48;
             while (split > 0 && (((uint8_t)g_fm_preview[split]) & 0xC0U) == 0x80U) split--;
             size_t sp = split;
-            while (sp > 28 && g_fm_preview[sp] != ' ') sp--;
+            while (sp > 24 && g_fm_preview[sp] != ' ') sp--;
             if (g_fm_preview[sp] == ' ') split = sp;
         }
         uefi_memcpy(line1, g_fm_preview, split);
         line1[split] = '\0';
-        fb_draw_utf8(rx + 10 * sc, prev_y + 30 * sc, line1, MINT_TEXT_PRIMARY, sc);
+        fb_draw_utf8(rx + 10 * sc, prev_y + 26 * sc, line1, MINT_TEXT_PRIMARY, sc);
         if (split < plen) {
-            const char *l2 = g_fm_preview + split; while (*l2 == ' ') l2++;
-            fb_draw_utf8(rx + 10 * sc, prev_y + 52 * sc, l2,
-                         MINT_TEXT_SECONDARY, sc);
+            const char *l2 = g_fm_preview + split;
+            while (*l2 == ' ') l2++;
+            fb_draw_utf8(rx + 10 * sc, prev_y + 46 * sc, l2, MINT_TEXT_SECONDARY, sc);
         }
     }
 }
@@ -2492,8 +2634,14 @@ static void wm_composite_dirty(int present_now) {
                         slot, "\xe7\xb3\xbb\xe7\xbb\x9f\xe7\x9b\x91\xe8\xa7\x86\xe5\x99\xa8 \xc2\xb7 4P+4LPE");
                     render_monitor_window_client(slot, &wclip);
                 } else if (slot == g_win_files_slot) {
-                    render_window_chrome(
-                        slot, "\xe6\x96\x87\xe4\xbb\xb6\xe7\xae\xa1\xe7\x90\x86\xe5\x99\xa8 \xc2\xb7 @docs");
+                    char ftitle[64];
+                    char clbl[20];
+                    filer_copy_cap_label(g_filer.active_cap_slot, clbl);
+                    StrBuf tsb;
+                    sb_init(&tsb, ftitle, sizeof(ftitle));
+                    sb_puts(&tsb, "\xe6\x96\x87\xe4\xbb\xb6\xe7\xae\xa1\xe7\x90\x86\xe5\x99\xa8 \xc2\xb7 ");
+                    sb_puts(&tsb, clbl[0] ? clbl : "@assets");
+                    render_window_chrome(slot, ftitle);
                     render_files_window_client(slot, &wclip);
                 }
             }
@@ -2668,7 +2816,6 @@ static void init_ram_only_vfs_and_shell(void) {
     uefi_memcpy(nb.bytes, "tmp", 3); nb.len = 3;
     (void)fermix_shell_bind_cap(&g_shell, &nb, tmp_slot, tmp_gen, 1, 2, 1 | 2, 0);
 
-    fm_load_preview_for_docs(0);
 }
 
 static void print_usb_diagnostics(void) {
@@ -2790,32 +2937,190 @@ static void trigger_reboot(void) {
     for (;;) __asm__ volatile("cli; hlt");
 }
 
-static void exec_shell_command(const char *cmd) {
-    char prompt_line[128];
-    StrBuf psb;
-    sb_init(&psb, prompt_line, sizeof(psb));
-    sb_puts(&psb, "$ ");
-    sb_puts(&psb, cmd);
-    console_log_kind(prompt_line, 1U);
+static void exec_ls_assets(void) {
+    if (!g_boot_info.assets_valid || g_boot_info.assets_phys_addr == 0ULL) {
+        console_log_kind("@assets unavailable (FMXPKG not loaded)", 5U);
+        return;
+    }
+    const uint8_t *pkg = (const uint8_t *)(uintptr_t)g_boot_info.assets_phys_addr;
+    uint32_t n_ent = g_boot_info.assets_entry_count;
+    if (n_ent > 12U) n_ent = 12U;
+    for (uint32_t i = 0; i < n_ent; i++) {
+        const uint8_t *toc = pkg + 32U + i * 64U;
+        uint32_t dsize = uefi_read_le32(toc + 4U);
+        uint16_t plen = (uint16_t)toc[14] | ((uint16_t)toc[15] << 8);
+        if (plen == 0U || plen > 48U) continue;
+        char path_str[49];
+        uefi_memcpy(path_str, toc + 16U, plen);
+        path_str[plen] = '\0';
 
-    if (cstr_eq(cmd, "clear")) {
+        char line[128];
+        StrBuf sb;
+        sb_init(&sb, line, sizeof(line));
+        sb_puts(&sb, "  @assets/");
+        sb_puts(&sb, path_str);
+        sb_puts(&sb, "  (");
+        sb_put_u64(&sb, dsize);
+        sb_puts(&sb, " B, RO)");
+        console_log_line(line);
+    }
+}
+
+static void exec_run_l1_demo(void) {
+    if (!g_boot_info.assets_valid || g_boot_info.assets_phys_addr == 0ULL) {
+        console_log_kind("L1 error: @assets FMXPKG not mounted", 5U);
+        return;
+    }
+    const uint8_t *pkg_ptr = (const uint8_t *)(uintptr_t)g_boot_info.assets_phys_addr;
+    size_t pkg_len = (size_t)g_boot_info.assets_size;
+    static const uint8_t k_path_l1[] = "bin/hello_l1.elf";
+    if (fermix_vfs_assets_authorize(&g_assets_mnt, 3U, 1U, 1U, k_path_l1,
+                                    sizeof(k_path_l1) - 1U) != 0) {
+        console_log_kind("L1 error: @assets capability authorization denied", 5U);
+        return;
+    }
+    FmxPkgSliceBounds b =
+        fmxpkg_read_slice_bounds(pkg_ptr, pkg_len, k_path_l1, sizeof(k_path_l1) - 1U);
+    if (b.err != FmxPkgError_Ok || b.valid != 1 || b.len < 64U || b.len > 1024U) {
+        console_log_kind("L1 error: bin/hello_l1.elf missing or invalid slice", 5U);
+        return;
+    }
+    Elf64Image img;
+    uefi_memzero(&img, sizeof(img));
+    img.len = (int64_t)b.len;
+    uefi_memcpy(img.bytes, pkg_ptr + b.offset, (size_t)b.len);
+    uefi_memzero(&g_l1_plan, sizeof(g_l1_plan));
+    int64_t rc = fermix_elf64_plan_static(&img, &g_l1_plan);
+    if (rc != 0 || g_l1_plan.valid != 1) {
+        console_log_kind("L1 error: elf64.fmx W^X validation failed", 5U);
+        return;
+    }
+    g_l1_verified = 1;
+    g_l1_elf_size = b.len;
+
+    char line[128];
+    StrBuf sb;
+    sb_init(&sb, line, sizeof(line));
+    sb_puts(&sb, "L1 ELF64 @assets/bin/hello_l1.elf W^X OK | entry=0x");
+    sb_put_hex32(&sb, (uint32_t)g_l1_plan.entry_va);
+    sb_puts(&sb, " segs=");
+    sb_put_u64(&sb, (uint64_t)g_l1_plan.seg_count);
+    sb_puts(&sb, " RX (");
+    sb_put_u64(&sb, b.len);
+    sb_puts(&sb, " B)");
+    console_log_kind(line, 3U);
+}
+
+static void exec_hot_upgrade_demo(void) {
+    fermix_drv_v1_init(&g_drv_v1);
+    for (uint64_t i = 1; i <= 4; i++) {
+        (void)fermix_drv_v1_handle(&g_drv_v1, 0x2000ULL + i);
+    }
+    Fmx1Vwt vwt1;
+    Fmx1Vwt vwt2;
+    uefi_memzero(&vwt1, sizeof(vwt1));
+    uefi_memzero(&vwt2, sizeof(vwt2));
+    vwt1.magic = 827870534U; /* "FMX1" LE */
+    vwt1.abi_version = 1U;
+    vwt1.struct_size = 40U;
+    vwt1.struct_align = 8U;
+    vwt1.field_count = 5U;
+    vwt1.base_field_count = 5U;
+
+    vwt2.magic = 827870534U; /* "FMX1" LE */
+    vwt2.abi_version = 2U;
+    vwt2.struct_size = 56U;
+    vwt2.struct_align = 8U;
+    vwt2.field_count = 7U;
+    vwt2.base_field_count = 5U;
+
+    uefi_memzero(&g_drv_v2, sizeof(g_drv_v2));
+    int64_t rc = fermix_drv_hot_upgrade_v1_to_v2(&g_drv_v1, &g_drv_v2, &vwt1, &vwt2, 1);
+    if (rc != 0 || g_drv_v2.version != 2U) {
+        console_log_kind("FMX1 hot-upgrade FAILED", 5U);
+        return;
+    }
+    for (uint64_t j = 5; j <= 6; j++) {
+        DomainMessage msg;
+        uefi_memzero(&msg, sizeof(msg));
+        msg.domain_kind = 2; /* LanguageDomain */
+        msg.op = 2;          /* SVC_OP_PROCESS_PKT */
+        msg.cap_authorized = 1;
+        msg.payload = 0x2000ULL + j;
+        (void)fermix_domain_dispatch(&msg, &g_drv_v2);
+    }
+    g_fmx1_upgraded = 1;
+    g_fmx1_ver = g_drv_v2.version;
+    g_fmx1_pkts = g_drv_v2.rx_packets;
+
+    char line[128];
+    StrBuf sb;
+    sb_init(&sb, line, sizeof(line));
+    sb_puts(&sb, "FMX1 VWT hot-upgrade OK | @drv0 v1->v");
+    sb_put_u64(&sb, g_drv_v2.version);
+    sb_puts(&sb, " pkts=");
+    sb_put_u64(&sb, g_drv_v2.rx_packets);
+    sb_puts(&sb, " crc=");
+    sb_put_u64(&sb, g_drv_v2.crc_mode);
+    sb_puts(&sb, " (zero reboot)");
+    console_log_kind(line, 3U);
+}
+
+static void exec_shell_command(const char *cmd) {
+    /* Feed command through pure-Fermix D2 terminal.fmx engine */
+    if (g_term.input_len == 0) {
+        for (size_t i = 0; cmd[i] && i < 120U; i++) {
+            (void)fermix_term_input_byte(&g_term, (uint8_t)cmd[i]);
+        }
+    }
+    int64_t term_rc = fermix_term_dispatch_cmd(&g_term);
+
+    if (term_rc == 5) { /* TERM_CMD_CLEAR */
         fermix_fb_log_init(&g_console);
         return;
     }
-    if (cstr_eq(cmd, "help")) {
-        console_log_kind("\xe5\xb8\xb8\xe7\x94\xa8\xe5\x91\xbd\xe4\xbb\xa4 (Commands):", 2U);
-        console_log_line("  ls @docs / ls @tmp          - \xe6\x9f\xa5\xe7\x9c\x8b\xe8\x83\xbd\xe5\x8a\x9b\xe7\x9b\xae\xe5\xbd\x95 (list dir)");
-        console_log_line("  cat @docs/hello.txt         - \xe8\xaf\xbb\xe5\x8f\x96\xe6\x96\x87\xe4\xbb\xb6 (read file)");
-        console_log_line("  caps                        - \xe6\x9f\xa5\xe7\x9c\x8b\xe6\xb4\xbb\xe8\xb7\x83\xe8\x83\xbd\xe5\x8a\x9b\xe5\x8f\xa5\xe6\x9f\x84 (capabilities)");
-        console_log_line("  stress                      - 4P+4LPE \xe8\xb0\x83\xe5\xba\xa6\xe5\x8e\x8b\xe6\xb5\x8b");
-        console_log_line("  sysinfo | usb | usb rescan  - \xe7\xa1\xac\xe4\xbb\xb6\xe4\xb8\x8e xHCI \xe9\xbc\xa0\xe6\xa0\x87\xe7\x8a\xb6\xe6\x80\x81");
-        console_log_line("  clear | reboot              - \xe6\xb8\x85\xe7\xa9\xba\xe7\xbb\x88\xe7\xab\xaf / \xe9\x87\x8d\xe5\x90\xaf\xe7\xb3\xbb\xe7\xbb\x9f");
+    if (term_rc == 1) { /* TERM_CMD_HELP */
+        console_log_kind("\xe5\xb8\xb8\xe7\x94\xa8\xe5\x91\xbd\xe4\xbb\xa4 (D2 Terminal Commands):", 2U);
+        console_log_line("  help | caps | sysinfo       - \xe5\xb8\xae\xe5\x8a\xa9 / \xe8\x83\xbd\xe5\x8a\x9b\xe5\x8f\xa5\xe6\x9f\x84 / \xe7\xb3\xbb\xe7\xbb\x9f\xe4\xbf\xa1\xe6\x81\xaf");
+        console_log_line("  ls @assets | ls @docs       - \xe6\x9f\xa5\xe7\x9c\x8b FMXPKG \xe6\x96\x87\xe4\xbb\xb6 / VFS \xe7\x9b\xae\xe5\xbd\x95");
+        console_log_line("  run-l1                      - \xe8\xbf\x90\xe8\xa1\x8c L1 bin/hello_l1.elf (W^X)");
+        console_log_line("  hot-upgrade                 - D4 FMX1 VWT \xe5\x86\x85\xe6\xa0\xb8\xe9\xa9\xb1\xe5\x8a\xa8\xe7\x83\xad\xe5\x8d\x87\xe7\xba\xa7");
+        console_log_line("  stress | usb | clear | reboot");
         return;
     }
-    if (cstr_eq(cmd, "sysinfo")) {
+    if (term_rc == 2) { /* TERM_CMD_CAPS */
+        console_log_kind("@docs [RWD]  @docs:ro [R]  @tmp [RW]  @assets [R·FMXPKG]", 3U);
+        return;
+    }
+    if (term_rc == 4) { /* TERM_CMD_SYSINFO */
         print_sysinfo();
         return;
     }
+    if (term_rc == 6) { /* TERM_CMD_RUN_L1 */
+        exec_run_l1_demo();
+        return;
+    }
+    if (term_rc == 7) { /* TERM_CMD_HOT_UPGRADE */
+        exec_hot_upgrade_demo();
+        return;
+    }
+    if (term_rc == -12) { /* TERM_ERR_NO_SUDO */
+        console_log_kind(
+            "\xe6\x8b\x92\xe7\xbb\x9d: \xe7\xa6\x81\xe6\xad\xa2 sudo (\xe9\x9b\xb6\xe6\xa0\xb9\xe6\x9d\x83\xe9\x99\x90\xe7\xba\xaf\xe8\x83\xbd\xe5\x8a\x9b\xe5\x86\x85\xe6\xa0\xb8)",
+            5U);
+        return;
+    }
+    if (term_rc == -10) { /* TERM_ERR_NO_AMBIENT_ROOT */
+        console_log_kind(
+            "\xe6\x8b\x92\xe7\xbb\x9d: \xe7\xa6\x81\xe6\xad\xa2\xe5\x85\xa8\xe5\xb1\x80\xe6\xa0\xb9\xe7\x9b\xae\xe5\xbd\x95 / (\xe8\xaf\xb7\xe4\xbd\xbf\xe7\x94\xa8 @assets \xe6\x88\x96 @docs)",
+            5U);
+        return;
+    }
+    if (term_rc == 3 && g_term.last_ls_cap_idx == 3) { /* ls @assets */
+        exec_ls_assets();
+        return;
+    }
+
     if (cstr_eq(cmd, "usb")) {
         print_usb_diagnostics();
         return;
@@ -2857,32 +3162,10 @@ static void exec_shell_command(const char *cmd) {
     uefi_memzero(&parsed, sizeof(parsed));
     int64_t rc = fermix_shell_parse_cmd(&g_shell, &line, &parsed);
     if (rc != 0) {
-        if (rc == -4) {
-            console_log_kind(
-                "\xe6\x8b\x92\xe7\xbb\x9d: \xe7\xa6\x81\xe6\xad\xa2 sudo (\xe9\x9b\xb6\xe6\xa0\xb9\xe6\x9d\x83\xe9\x99\x90\xe7\xba\xaf\xe8\x83\xbd\xe5\x8a\x9b\xe5\x86\x85\xe6\xa0\xb8)",
-                5U);
-        } else if (rc == -5) {
-            console_log_kind(
-                "\xe6\x8b\x92\xe7\xbb\x9d: \xe7\xa6\x81\xe6\xad\xa2\xe5\x85\xa8\xe5\xb1\x80\xe6\xa0\xb9\xe7\x9b\xae\xe5\xbd\x95 / (\xe8\xaf\xb7\xe4\xbd\xbf\xe7\x94\xa8 @docs \xe6\x88\x96 @tmp)",
-                5U);
-        } else {
-            console_log_kind(
-                "\xe6\x9c\xaa\xe7\x9f\xa5\xe5\x91\xbd\xe4\xbb\xa4 (\xe8\xbe\x93\xe5\x85\xa5 help \xe6\x9f\xa5\xe7\x9c\x8b\xe5\xb8\xae\xe5\x8a\xa9)",
-                5U);
-        }
         return;
     }
 
-    if (parsed.cmd_kind == 4) {
-        ShellOutBuf out;
-        uefi_memzero(&out, sizeof(out));
-        (void)fermix_shell_format_caps(&g_shell, &out);
-        char line_out[128];
-        size_t n = (out.len > 126) ? 126U : (size_t)out.len;
-        uefi_memcpy(line_out, out.bytes, n);
-        line_out[n] = '\0';
-        console_log_kind(line_out, 3U);
-    } else if (parsed.cmd_kind == 1) {
+    if (parsed.cmd_kind == 1) {
         int64_t bi = parsed.binding_idx;
         VfsTextBuf out;
         uefi_memzero(&out, sizeof(out));
@@ -2972,7 +3255,6 @@ static void handle_start_menu_action(int item) {
     if (item == 0 || item == 10) {
         ensure_app_open_and_focus(MINT_WIN_ID_TERM);
     } else if (item == 1 || item == 11) {
-        g_fm_section = 1;
         ensure_app_open_and_focus(MINT_WIN_ID_FILES);
     } else if (item == 2 || item == 12) {
         ensure_app_open_and_focus(MINT_WIN_ID_MON);
@@ -2996,31 +3278,26 @@ static int handle_files_client_click(int64_t px, int64_t py) {
     int64_t side_w = 114 * sc;
 
     if (px >= cx0 && px < cx0 + side_w && py >= body_y) {
-        for (int i = 0; i < 3; i++) {
-            int64_t sy = body_y + 30 * sc + (int64_t)i * 30 * sc;
-            if (py >= sy && py < sy + 26 * sc) {
-                g_fm_section = i;
-                g_fm_selected_file = 0;
-                if (i == 1) fm_load_preview_for_docs(0);
+        int64_t srow = 0;
+        for (int64_t c = 0; c < 8; c++) {
+            if (!g_filer.cap_in_use[c]) continue;
+            int64_t sy = body_y + 30 * sc + srow * 28 * sc;
+            if (py >= sy && py < sy + 24 * sc) {
+                (void)fermix_filer_select_cap(&g_filer, c);
+                if (g_filer.visible_count > 0) (void)fermix_filer_select_item(&g_filer, 0);
+                filer_refresh_preview();
                 render_all_windows(1);
                 return 1;
             }
+            srow++;
         }
     } else if (px >= cx0 + side_w + 10 * sc && py >= body_y + 8 * sc) {
         int64_t ry = body_y + 8 * sc;
-        for (int i = 0; i < 2; i++) {
-            int64_t iy = ry + (int64_t)i * 34 * sc;
-            if (py >= iy && py < iy + 30 * sc) {
-                if (g_fm_section == 0 && i == 0) {
-                    g_fm_section = 1;
-                    g_fm_selected_file = 0;
-                    fm_load_preview_for_docs(0);
-                } else if (g_fm_section == 1) {
-                    g_fm_selected_file = i;
-                    fm_load_preview_for_docs(i);
-                } else {
-                    g_fm_selected_file = i;
-                }
+        for (int64_t i = 0; i < g_filer.visible_count && i < 6; i++) {
+            int64_t iy = ry + i * 28 * sc;
+            if (py >= iy && py < iy + 25 * sc) {
+                (void)fermix_filer_select_item(&g_filer, i);
+                filer_refresh_preview();
                 render_all_windows(1);
                 return 1;
             }
@@ -3032,20 +3309,19 @@ static int handle_files_client_click(int64_t px, int64_t py) {
 static void handle_ascii_key(uint8_t ch) {
     if (ch == 0) return;
     if (ch == '\n' || ch == '\r') {
-        g_input_line[g_input_len] = '\0';
-        if (g_input_len > 0) {
-            exec_shell_command(g_input_line);
-            g_input_len = 0;
-            g_input_line[0] = '\0';
+        if (g_term.input_len > 0) {
+            char cmd_buf[129];
+            int64_t n = (g_term.input_len > 128) ? 128 : g_term.input_len;
+            for (int64_t i = 0; i < n; i++) cmd_buf[i] = (char)g_term.input_buf[i];
+            cmd_buf[n] = '\0';
+            exec_shell_command(cmd_buf);
         }
         render_all_windows(1);
-    } else if (ch == 8) {
-        if (g_input_len > 0) {
-            g_input_len--;
-            render_terminal_input_line(1);
-        }
-    } else if (ch >= 32 && ch <= 126 && g_input_len < sizeof(g_input_line) - 2) {
-        g_input_line[g_input_len++] = (char)ch;
+    } else if (ch == 8 || ch == 127) {
+        (void)fermix_term_input_byte(&g_term, ch);
+        render_terminal_input_line(1);
+    } else if (ch >= 32 && ch <= 126) {
+        (void)fermix_term_input_byte(&g_term, ch);
         render_terminal_input_line(1);
     }
 }
@@ -3596,6 +3872,30 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     (void)fermix_hid_register_button(&g_hid, 4, (int64_t)g_fb_w - 38 * sc_wm, pan_y + 4 * sc_wm,
                                      32 * sc_wm, 32 * sc_wm);
 
+    (void)fermix_panel_init(&g_panel, (int64_t)g_fb_w, (int64_t)g_fb_h, sc_wm);
+    (void)fermix_term_init(&g_term, (int64_t)g_fb_w, (int64_t)g_fb_h, 0, sc_wm);
+    {
+        FbTermViewport tvp;
+        uefi_memzero(&tvp, sizeof(tvp));
+        if (fermix_term_viewport_floating(&tvp, 20 * sc_wm, 18 * sc_wm, term_w, term_h, tb_h,
+                                          sc_wm) == 0) {
+            (void)fermix_term_set_viewport(&g_term, &tvp);
+        }
+        TermTextBuf cnb;
+        uefi_memzero(&cnb, sizeof(cnb));
+        uefi_memcpy(cnb.bytes, "docs", 4); cnb.len = 4;
+        (void)fermix_term_bind_cap(&g_term, &cnb, 1U | 2U | 4U);
+        uefi_memzero(&cnb, sizeof(cnb));
+        uefi_memcpy(cnb.bytes, "docs:ro", 7); cnb.len = 7;
+        (void)fermix_term_bind_cap(&g_term, &cnb, 1U | 4U);
+        uefi_memzero(&cnb, sizeof(cnb));
+        uefi_memcpy(cnb.bytes, "tmp", 3); cnb.len = 3;
+        (void)fermix_term_bind_cap(&g_term, &cnb, 1U | 2U | 4U);
+        uefi_memzero(&cnb, sizeof(cnb));
+        uefi_memcpy(cnb.bytes, "assets", 6); cnb.len = 6;
+        (void)fermix_term_bind_cap(&g_term, &cnb, 1U | 4U);
+    }
+    init_live_filer(right_x, 18 * sc_wm + mon_h + 14 * sc_wm, right_w, files_h, sc_wm);
     fermix_fb_log_init(&g_console);
     init_ram_only_vfs_and_shell();
 
@@ -3672,11 +3972,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             (void)fermix_hid_decode_mouse(&g_hid, 0U, 0, 0, 0, 4);
         }
 
-        /* Run capability shell demos so Terminal shows rich AA Chinese/English output */
-        exec_shell_command("ls @docs");
-        exec_shell_command("cat @docs/hello.txt");
+        /* Run live D2/D3/L1/D4 capability terminal demos for the UEFI Desktop Showcase */
+        exec_shell_command("ls @assets");
         exec_shell_command("caps");
-        exec_shell_command("stress");
+        exec_shell_command("run-l1");
+        exec_shell_command("hot-upgrade");
+        exec_shell_command("ls @docs");
         (void)fermix_wm_focus_window(&g_wm, g_win_term_slot);
 
         (void)fermix_hybrid_record_tick(&g_hybrid, 0, 16);
@@ -3724,11 +4025,48 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
             uefi_serial_puts(" FAIL\n");
         }
 
+        int64_t st_panel = fermix_panel_self_test();
+        int64_t st_term = fermix_terminal_self_test();
+        int64_t st_filer = fermix_filer_self_test();
+        int64_t st_elf64 = fermix_elf64_self_test();
+        int64_t st_fmx1 = fermix_k9_hot_upgrade_self_test();
+
+        sync_panel_state();
+        int64_t panel_hit = panel_hit_test(&g_panel, g_panel.layout.launcher_x[0] + 4,
+                                           g_panel.layout.launcher_y[0] + 4);
+        FilerTextBuf f_out;
+        uefi_memzero(&f_out, sizeof(f_out));
+        int64_t f_open_len = fermix_filer_open_selected(&g_filer, &f_out);
+
+        int panel_ok = (st_panel == 0 && g_panel.tab_count == 3 && panel_hit == 100) ? 1 : 0;
+        int term_ok = (st_term == 0 && g_term.cmd_executed >= 4 && g_term.ring_count > 0) ? 1 : 0;
+        int filer_ok = (st_filer == 0 && g_filer.visible_count >= 3 &&
+                        filer_can_write(&g_filer) == 0 && f_open_len > 0) ? 1 : 0;
+        int l1_ok = (st_elf64 == 0 && g_l1_verified == 1 && g_l1_elf_size > 0U) ? 1 : 0;
+        int fmx1_ok = (st_fmx1 == 0 && g_fmx1_upgraded == 1 && g_fmx1_ver == 2U &&
+                       g_fmx1_pkts >= 6ULL) ? 1 : 0;
+
         uefi_serial_puts("[fermix-uefi] VFS+SHELL ok | ram_only=1 caps=");
         uefi_serial_put_dec((uint64_t)fermix_cap_active_count(&g_caps));
         uefi_serial_puts(" cmds=");
         uefi_serial_put_dec((uint64_t)g_shell.cmd_executed);
         uefi_serial_puts("\n");
+
+        uefi_serial_puts("[fermix-uefi] DESKTOP LIVE ok | panel=");
+        uefi_serial_put_dec((uint64_t)panel_ok);
+        uefi_serial_puts(" terminal=");
+        uefi_serial_put_dec((uint64_t)term_ok);
+        uefi_serial_puts(" filer=");
+        uefi_serial_put_dec((uint64_t)filer_ok);
+        uefi_serial_puts(" l1_elf=");
+        uefi_serial_put_dec((uint64_t)l1_ok);
+        uefi_serial_puts(" fmx1_hot_upgrade=");
+        uefi_serial_put_dec((uint64_t)fmx1_ok);
+        if (panel_ok && term_ok && filer_ok && l1_ok && fmx1_ok) {
+            uefi_serial_puts(" PASS\n");
+        } else {
+            uefi_serial_puts(" FAIL\n");
+        }
 
         uefi_serial_puts("[fermix-uefi] UI_READY | screenshot_window_ms=2000\n");
 

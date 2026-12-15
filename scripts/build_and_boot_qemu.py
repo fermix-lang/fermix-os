@@ -15,6 +15,11 @@ from pathlib import Path
 from bootstrap_compiler import ROOT, bootstrap_fermix1
 from pack_fmxpkg import build_core_fmxpkg
 
+HAL_MODULES: tuple[str, ...] = (
+    "x86_core",
+    "x86_boot",
+)
+
 KERNEL_MODULES: tuple[str, ...] = (
     "pmm",
     "vmm",
@@ -226,7 +231,6 @@ def build_kernel(fermix_dir: Path | None, requested_cc: str | None) -> Path:
         "-Werror",
     ]
 
-    trap_hdr = ROOT / "boot" / "x86_64" / "fmx_trap.h"
     kernel_objs: list[Path] = []
     for mod in KERNEL_MODULES:
         fmx_path = ROOT / "kernel" / "src" / f"{mod}.fmx"
@@ -254,8 +258,6 @@ def build_kernel(fermix_dir: Path | None, requested_cc: str | None) -> Path:
         run(
             [
                 *freestanding_cflags,
-                "-include",
-                str(trap_hdr),
                 f"-I{build_dir}",
                 "-c",
                 str(out_c),
@@ -266,16 +268,51 @@ def build_kernel(fermix_dir: Path | None, requested_cc: str | None) -> Path:
         )
         kernel_objs.append(out_o)
 
+    hal_objs: list[Path] = []
+    for mod in HAL_MODULES:
+        fmx_path = ROOT / "hal" / f"{mod}.fmx"
+        diag_file = build_dir / f"{mod}.diag"
+        out_prefix = build_dir / mod
+        out_c = build_dir / f"{mod}.c"
+        out_o = build_dir / f"{mod}.o"
+        rel_fmx = fmx_path.relative_to(ROOT)
+        print(f"[fermix-os] checking & emitting {rel_fmx} via {tc.source_label}...")
+        run([str(tc.fermix1), "check", str(fmx_path), str(diag_file)], cwd=ROOT)
+        diag_text = diag_file.read_text(encoding="utf-8").strip()
+        if diag_text:
+            raise RuntimeError(f"Fermix diagnostics for {rel_fmx}:\n{diag_text}")
+        run(
+            [
+                str(tc.fermix1),
+                "emit",
+                "--lib",
+                "--profile=freestanding",
+                str(fmx_path),
+                str(out_prefix),
+            ],
+            cwd=ROOT,
+        )
+        run(
+            [
+                *freestanding_cflags,
+                f"-I{build_dir}",
+                "-c",
+                str(out_c),
+                "-o",
+                str(out_o),
+            ],
+            cwd=ROOT,
+        )
+        hal_objs.append(out_o)
+
     boot_asm = ROOT / "boot" / "x86_64" / "multiboot.S"
     isr_asm = ROOT / "boot" / "x86_64" / "isr.S"
     tramp_asm = ROOT / "boot" / "x86_64" / "ap_trampoline.S"
-    hal_c = ROOT / "boot" / "x86_64" / "hal.c"
     linker_ld = ROOT / "boot" / "x86_64" / "linker.ld"
 
     boot_o = build_dir / "multiboot.o"
     isr_o = build_dir / "isr.o"
     tramp_o = build_dir / "ap_trampoline.o"
-    hal_o = build_dir / "hal.o"
     elf64 = build_dir / "fermix-os-64.elf"
     elf_mb = build_dir / "fermix-os.elf"
 
@@ -284,15 +321,12 @@ def build_kernel(fermix_dir: Path | None, requested_cc: str | None) -> Path:
     run([*tc.cc, "-m64", "-c", str(isr_asm), "-o", str(isr_o)], cwd=ROOT)
     run([*tc.cc, "-m64", "-c", str(tramp_asm), "-o", str(tramp_o)], cwd=ROOT)
 
-    print("[fermix-os] compiling minimal x86_64 HAL...")
-    run([*freestanding_cflags, f"-I{build_dir}", "-c", str(hal_c), "-o", str(hal_o)], cwd=ROOT)
-
     ld_bin = shutil.which("ld")
     objcopy_bin = shutil.which("objcopy")
     if not ld_bin or not objcopy_bin:
         raise RuntimeError("GNU binutils (`ld` and `objcopy`) are required to link fermix-os.elf")
 
-    print("[fermix-os] linking bare-metal ELF image...")
+    print("[fermix-os] linking zero-C bare-metal ELF image...")
     run(
         [
             ld_bin,
@@ -306,7 +340,7 @@ def build_kernel(fermix_dir: Path | None, requested_cc: str | None) -> Path:
             str(boot_o),
             str(isr_o),
             str(tramp_o),
-            str(hal_o),
+            *(str(obj) for obj in hal_objs),
             *(str(obj) for obj in kernel_objs),
             "-o",
             str(elf64),

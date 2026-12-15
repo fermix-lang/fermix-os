@@ -83,9 +83,9 @@ class DesktopD2Tests(unittest.TestCase):
         self.assertIsNone(re.search(r"^\s*while\b", src, flags=re.MULTILINE))
 
     def test_hal_wires_d2_panel_and_terminal_self_tests(self) -> None:
-        hal_src = (ROOT / "boot" / "x86_64" / "hal.c").read_text(encoding="utf-8")
-        self.assertIn('#include "panel.h"', hal_src)
-        self.assertIn('#include "terminal.h"', hal_src)
+        hal_src = (ROOT / "hal" / "x86_boot.fmx").read_text(encoding="utf-8")
+        self.assertIn('extern "C" fn fermix_panel_self_test()', hal_src)
+        self.assertIn('extern "C" fn fermix_terminal_self_test()', hal_src)
         self.assertIn("fermix_panel_self_test()", hal_src)
         self.assertIn("fermix_terminal_self_test()", hal_src)
         self.assertIn("[fermix-os] D2 PANEL ok |", hal_src)

@@ -68,8 +68,8 @@ class DesktopD3Tests(unittest.TestCase):
         self.assertIsNone(re.search(r"^\s*while\b", src, flags=re.MULTILINE))
 
     def test_hal_wires_d3_filer_self_test(self) -> None:
-        hal_src = (ROOT / "boot" / "x86_64" / "hal.c").read_text(encoding="utf-8")
-        self.assertIn('#include "filer.h"', hal_src)
+        hal_src = (ROOT / "hal" / "x86_boot.fmx").read_text(encoding="utf-8")
+        self.assertIn('extern "C" fn fermix_filer_self_test()', hal_src)
         self.assertIn("fermix_filer_self_test()", hal_src)
         self.assertIn("[fermix-os] D3 FILER ok |", hal_src)
 

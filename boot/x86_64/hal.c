@@ -194,6 +194,9 @@ uint64_t g_ring3_user_rsp = 0;
 uint64_t g_syscall_stack_top = 0;
 int64_t g_ring3_exit_code = 0;
 static volatile uint64_t g_syscall_count = 0;
+static bool g_l1_exec_active = false;
+static uint8_t g_l1_stdout_buf[256];
+static size_t g_l1_stdout_len = 0;
 static CapTable g_ring3_caps __attribute__((aligned(64)));
 static NetDriverV2 g_ring3_drv __attribute__((aligned(64)));
 static Elf64Image g_ring3_elf_img __attribute__((aligned(64)));
@@ -1400,6 +1403,33 @@ int64_t x86_64_syscall_dispatch(uint64_t num, uint64_t arg0, uint64_t arg1, uint
             return sender;
         }
         return (int64_t)payload;
+    }
+    if (num == 5ULL) {
+        /* SYS_WRITE(fd=arg0, buf=arg1, len=arg2): L1 Ring-3 stdout capture with VA bounds check. */
+        if (!g_l1_exec_active || arg0 != 1ULL || arg2 > sizeof(g_l1_stdout_buf)) {
+            return -1;
+        }
+        if (arg2 == 0ULL) {
+            return 0;
+        }
+        if (arg1 < 0x40000000ULL || arg1 >= 0x00007FFFFFFFE000ULL ||
+            arg2 > (0x00007FFFFFFFE000ULL - arg1)) {
+            return -2;
+        }
+        uint64_t first_page = arg1 & ~4095ULL;
+        uint64_t last_page = (arg1 + arg2 - 1ULL) & ~4095ULL;
+        if (fermix_vmm_translate(&g_proc_vmm_a, (int64_t)first_page) < 0 ||
+            fermix_vmm_translate(&g_proc_vmm_a, (int64_t)last_page) < 0) {
+            return -2;
+        }
+        const uint8_t *ubuf = (const uint8_t *)(uintptr_t)arg1;
+        size_t avail = sizeof(g_l1_stdout_buf) - g_l1_stdout_len;
+        size_t to_copy = ((size_t)arg2 < avail) ? (size_t)arg2 : avail;
+        if (to_copy > 0U) {
+            memcpy(g_l1_stdout_buf + g_l1_stdout_len, ubuf, to_copy);
+            g_l1_stdout_len += to_copy;
+        }
+        return (int64_t)arg2;
     }
     if (num == 60ULL) {
         /* SYS_EXIT: exit code already recorded by syscall_entry. */
@@ -3146,6 +3176,169 @@ static void init_and_verify_p2_fmxpkg_assets(void) {
     fermix_os_serial_write(" ro_cap=1 PASS\n");
 }
 
+static void init_and_verify_l1_elf64_exec(void) {
+    if (g_mb_assets_phys == 0ULL || g_mb_assets_size < 32ULL) {
+        fermix_os_panic("L1 EXEC @assets Multiboot module missing");
+    }
+
+    const uint8_t *pkg_ptr = (const uint8_t *)(uintptr_t)g_mb_assets_phys;
+    size_t pkg_len = (size_t)g_mb_assets_size;
+    static const uint8_t k_l1_bin_path[] = "bin/hello_l1.elf";
+    const uint32_t ASSETS_DIR_ID = 3U;
+    const uint32_t RIGHT_READ = 1U;
+
+    /* 1. Authorize read-only capability access via vfs.fmx and locate zero-copy slice via fmxpkg.fmx. */
+    if (fermix_vfs_assets_authorize(
+            &g_assets_mnt, ASSETS_DIR_ID, RIGHT_READ, RIGHT_READ,
+            k_l1_bin_path, sizeof(k_l1_bin_path) - 1U) != 0) {
+        fermix_os_panic("L1 EXEC @assets capability authorization failed");
+    }
+    FmxPkgSliceBounds elf_b = fmxpkg_read_slice_bounds(
+        pkg_ptr, pkg_len, k_l1_bin_path, sizeof(k_l1_bin_path) - 1U);
+    if (elf_b.err != FmxPkgError_Ok || elf_b.valid != 1 ||
+        elf_b.len < 64U || elf_b.len > sizeof(g_ring3_elf_img.bytes)) {
+        fermix_os_panic("L1 EXEC bin/hello_l1.elf lookup failed in @assets");
+    }
+
+    memset(&g_ring3_elf_img, 0, sizeof(g_ring3_elf_img));
+    memcpy(g_ring3_elf_img.bytes, pkg_ptr + elf_b.offset, (size_t)elf_b.len);
+    g_ring3_elf_img.len = (int64_t)elf_b.len;
+
+    /* 2. Validate & plan PT_LOAD segments with pure-Fermix elf64.fmx (strict W^X + user VA bounds). */
+    Elf64MultiPlan multi;
+    int64_t plan_rc = fermix_elf64_plan_static(&g_ring3_elf_img, &multi);
+    if (plan_rc != 0 || multi.valid != 1 || multi.seg_count < 1 || multi.seg_count > 4) {
+        fermix_os_serial_write("[fermix-os] L1 EXEC elf64 plan failed rc=");
+        serial_write_i64(plan_rc);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("L1 EXEC fermix_elf64_plan_static failed");
+    }
+
+    /* 3. Clone isolated Ring-3 CR3/PML4 (supervisor-only kernel [0, 1 GiB), userland >= 1 GiB). */
+    int64_t kernel_cr3 = fermix_vmm_cr3(&g_vmm);
+    int64_t l1_cr3 = (int64_t)(uintptr_t)&g_proc_vmm_a.entries[0];
+    if (fermix_vmm_clone_kernel(&g_proc_vmm_a, &g_vmm, l1_cr3) != 0) {
+        fermix_os_panic("L1 EXEC VMM clone_kernel failed");
+    }
+
+    int64_t mapped_pas[32];
+    size_t mapped_count = 0U;
+    for (int64_t s = 0; s < multi.seg_count; s++) {
+        uint64_t seg_va = multi.seg_vaddr[s];
+        uint64_t seg_off = multi.seg_offset[s];
+        uint64_t seg_filesz = multi.seg_filesz[s];
+        uint64_t seg_memsz = multi.seg_memsz[s];
+        int64_t seg_perm = multi.seg_vmm_perm[s];
+        if (seg_va < 0x40000000ULL || seg_perm < 5 || seg_perm > 7) {
+            fermix_os_panic("L1 EXEC segment VA or W^X perm invalid");
+        }
+        uint64_t num_pages = (seg_memsz + 4095ULL) / 4096ULL;
+        for (uint64_t p = 0; p < num_pages; p++) {
+            if (mapped_count >= 32U) {
+                fermix_os_panic("L1 EXEC segment page count exceeded");
+            }
+            int64_t pa = fermix_pmm_alloc(&g_pmm);
+            if (pa <= 0) {
+                fermix_os_panic("L1 EXEC PMM frame alloc failed");
+            }
+            mapped_pas[mapped_count++] = pa;
+
+            uint64_t page_off = p * 4096ULL;
+            if (page_off < seg_filesz) {
+                uint64_t rem = seg_filesz - page_off;
+                size_t copy_len = (rem < 4096ULL) ? (size_t)rem : 4096U;
+                k10_copy_to_phys_frame(
+                    pa, g_ring3_elf_img.bytes + seg_off + page_off, copy_len);
+            } else {
+                k10_copy_to_phys_frame(pa, nullptr, 0U);
+            }
+
+            uint64_t page_va = seg_va + page_off;
+            if (fermix_vmm_map_4k(&g_proc_vmm_a, (int64_t)page_va, pa, seg_perm) != 0) {
+                fermix_os_panic("L1 EXEC VMM map segment page failed");
+            }
+            uint64_t pte = fermix_vmm_get_pte(&g_proc_vmm_a, (int64_t)page_va);
+            uint64_t nx_bit = 1ULL << 63;
+            if ((pte & 1ULL) == 0ULL || (pte & 4ULL) == 0ULL ||
+                ((pte & 2ULL) != 0ULL && (pte & nx_bit) == 0ULL)) {
+                fermix_os_panic("L1 EXEC VMM W^X PTE invariant failed");
+            }
+        }
+    }
+
+    /* Map isolated Ring-3 RW+NX stack page above a 4 KiB unmapped guard page. */
+    uint64_t user_stack_va = ((multi.max_vaddr + 4095ULL) & ~4095ULL) + 0x1000ULL;
+    uint64_t user_rsp_top = user_stack_va + 4080ULL;
+    int64_t stack_pa = fermix_pmm_alloc(&g_pmm);
+    if (stack_pa <= 0) {
+        fermix_os_panic("L1 EXEC PMM stack frame alloc failed");
+    }
+    k10_copy_to_phys_frame(stack_pa, nullptr, 0U);
+    if (fermix_vmm_map_4k(&g_proc_vmm_a, (int64_t)user_stack_va, stack_pa, 7) != 0) {
+        fermix_os_panic("L1 EXEC VMM map user stack failed");
+    }
+
+    /* 4. Spawn process in ProcessManager (zero ambient caps), switch CR3, and enter Ring-3. */
+    int64_t l1_pid = fermix_proc_spawn(
+        &g_proc_mgr, 0, 1, l1_cr3, multi.entry_va, user_rsp_top, 1);
+    if (l1_pid <= 0 || fermix_proc_cap_count(&g_proc_mgr, l1_pid) != 0) {
+        fermix_os_panic("L1 EXEC fermix_proc_spawn failed");
+    }
+    if (fermix_proc_switch(&g_proc_mgr, l1_pid) != l1_cr3) {
+        fermix_os_panic("L1 EXEC fermix_proc_switch failed");
+    }
+
+    g_l1_stdout_len = 0U;
+    memset(g_l1_stdout_buf, 0, sizeof(g_l1_stdout_buf));
+    g_l1_exec_active = true;
+    g_syscall_stack_top = (uint64_t)(uintptr_t)(g_syscall_stack + sizeof(g_syscall_stack));
+    g_syscall_count = 0ULL;
+
+    write_cr3((uint64_t)l1_cr3);
+    int64_t exit_code = hal_enter_ring3(multi.entry_va, user_rsp_top);
+    write_cr3((uint64_t)kernel_cr3);
+    g_l1_exec_active = false;
+
+    /* 5. Reap process via pure-Fermix proc.fmx and release all userland PMM frames. */
+    if (fermix_proc_exit(&g_proc_mgr, l1_pid, exit_code) != 0) {
+        fermix_os_panic("L1 EXEC fermix_proc_exit failed");
+    }
+    if (fermix_proc_switch(&g_proc_mgr, 0) != kernel_cr3) {
+        fermix_os_panic("L1 EXEC switch back to kernel PID 0 failed");
+    }
+    int64_t reaped_status = -1;
+    if (fermix_proc_wait(&g_proc_mgr, 0, l1_pid, &reaped_status) != 0) {
+        fermix_os_panic("L1 EXEC fermix_proc_wait failed");
+    }
+    for (size_t i = 0U; i < mapped_count; i++) {
+        (void)fermix_pmm_free(&g_pmm, mapped_pas[i]);
+    }
+    (void)fermix_pmm_free(&g_pmm, stack_pa);
+
+    static const uint8_t k_expected_stdout[] = "hello from Fermix OS L1 Ring-3 ELF64\n";
+    const size_t expected_len = sizeof(k_expected_stdout) - 1U;
+    bool stdout_ok = (g_l1_stdout_len == expected_len);
+    for (size_t i = 0U; stdout_ok && i < expected_len; i++) {
+        if (g_l1_stdout_buf[i] != k_expected_stdout[i]) {
+            stdout_ok = false;
+        }
+    }
+    if (reaped_status != 0 || g_syscall_count != 2ULL || !stdout_ok) {
+        fermix_os_serial_write("[fermix-os] L1 EXEC mismatch exit=");
+        serial_write_i64(reaped_status);
+        fermix_os_serial_write(" syscalls=");
+        serial_write_i64((int64_t)g_syscall_count);
+        fermix_os_serial_write(" stdout_len=");
+        serial_write_i64((int64_t)g_l1_stdout_len);
+        fermix_os_serial_write("\n");
+        fermix_os_panic("L1 EXEC Ring-3 verification failed");
+    }
+
+    fermix_os_serial_write("[fermix-os] L1 EXEC ok | bin=bin/hello_l1.elf wx=1 ring3=1 exit=");
+    serial_write_i64(reaped_status);
+    fermix_os_serial_write(" PASS\n");
+}
+
 void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
     serial_init();
     fermix_os_serial_write("[fermix-os] x86_64 long mode active\n");
@@ -3246,6 +3439,9 @@ void kentry_x86_64(uint32_t mb_magic, uint32_t mb_info_addr) {
 
     /* Issue #27 · P2: Unified Multiboot (ptr, len) slice -> fmxpkg.fmx + vfs.fmx `@assets` */
     init_and_verify_p2_fmxpkg_assets();
+
+    /* Issue #23 · L1: End-to-end static ELF64 load from @assets -> elf64.fmx -> Ring-3 exec -> reap */
+    init_and_verify_l1_elf64_exec();
 
     /* M0 baseline pure-Fermix entry point verification */
     int64_t total_frames = fermix_os_total_frames();

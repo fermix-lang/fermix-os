@@ -154,7 +154,7 @@ class FmxPkgTests(unittest.TestCase):
             entries = fmxpkg.verify_package_bytes(blob)
             self.assertEqual(
                 [e.path for e in entries],
-                ["fonts/aa_noto_cjk15.bin", "fonts/zh16.bin"],
+                ["bin/hello_l1.elf", "fonts/aa_noto_cjk15.bin", "fonts/zh16.bin"],
             )
             self.assertEqual(fmxpkg.read_entry_bytes(blob, "fonts/zh16.bin"), zh_raw)
             self.assertEqual(fmxpkg.read_entry_bytes(blob, "fonts/aa_noto_cjk15.bin"), aa_raw)

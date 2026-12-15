@@ -74,8 +74,9 @@ EXPECTED_SERIAL_LINES: tuple[str, ...] = (
     "[fermix-os] L1 ELF64 ok | et_exec=1 et_dyn=1 wx_reject=1 user_va=1 phdr_oob=1 PASS",
     "[fermix-os] L3 HOST_BRIDGE ok | guests=2 cap_gate=1 no_root=1 crc32=1 revoke=1 PASS",
 
-    "[fermix-os] P2 FMXPKG @assets ok | source=multiboot entries=2 "
+    "[fermix-os] P2 FMXPKG @assets ok | source=multiboot entries=3 "
     "aa_glyphs=419 zh16_glyphs=257 ro_cap=1 PASS",
+    "[fermix-os] L1 EXEC ok | bin=bin/hello_l1.elf wx=1 ring3=1 exit=0 PASS",
     "[fermix-os] M4 ok | K10=PROC K11=VFS+SHELL K12=SMP K13=VIRTIO-NET+DNS PASS",
     "[fermix-os] boot ok | fermix_kmain=0x464d5830 | frames=256 PASS",
 )

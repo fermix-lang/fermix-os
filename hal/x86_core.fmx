@@ -3,7 +3,7 @@ module x86_core;
 // Fermix OS — Bare-Metal x86_64 Core Hardware Abstraction Layer (`hal/x86_core.fmx`).
 // Provides freestanding memory primitives, Port I/O, PCI config space, CR/MSR/INVLPG,
 // SMP spinlocks & atomics, per-CPU GS (`swapgs`) syscall stack isolation, COM1 serial,
-// panic & `fermix_trap`, 64-bit GDT/TSS/IDT, exception dispatch, and 8259 PIC / PIT.
+// panic & `fermix_trap_code`, 64-bit GDT/TSS/IDT, exception dispatch, and 8259 PIC / PIT.
 
 const MAX_PERCPU: usize = 8;
 const IA32_GS_BASE: u32 = 0xC0000101;
@@ -607,7 +607,7 @@ export "C" fn fermix_os_panic(msg: str) using (Mem, Asm) {
     hal_qemu_debug_exit(0x11);
 }
 
-export "C" fn fermix_trap(code: u32) using (Mem, Asm) {
+export "C" fn fermix_trap_code(code: u32) using (Mem, Asm) {
     hal_serial_puts("[fermix-os] FMX_TRAP code=");
     hal_serial_write_i64(code as i64);
     hal_serial_puts("\n");

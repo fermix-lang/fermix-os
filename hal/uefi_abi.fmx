@@ -359,7 +359,7 @@ export "C" fn uefi_serial_put_dec(v_in: u64) using (Mem, Asm) {
     }
 }
 
-export "C" fn fermix_trap(code: u32) using (Mem, Asm) {
+export "C" fn fermix_trap_code(code: u32) using (Mem, Asm) {
     uefi_serial_puts("[fermix-uefi] TRAP code=");
     uefi_serial_put_dec(code as u64);
     uefi_serial_puts("\n");
@@ -378,7 +378,7 @@ export "C" fn fermix_os_trap(code: i32) using (Mem, Asm) {
     } else {
         ucode = code as u32;
     }
-    fermix_trap(ucode);
+    fermix_trap_code(ucode);
 }
 
 // ============================================================================
@@ -456,7 +456,7 @@ export "C" fn uefi_dma_alloc(size: usize, align_in: usize) -> usize using (Mem, 
     let dma_base: usize = raw(Mem) { g_dma_base };
     let aligned: usize = (dma_off + align - 1) & (~(align - 1));
     if aligned + size > dma_size {
-        fermix_trap(99);
+        fermix_trap_code(99);
     }
     let ptr: usize = dma_base + aligned;
     raw(Mem) {

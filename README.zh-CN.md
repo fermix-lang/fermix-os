@@ -75,6 +75,12 @@ python3 scripts/build_uefi_iso.py --boot-test
 python3 scripts/build_and_boot_qemu.py --fermix-dir ../fermix
 ```
 
+## 文档导航
+
+- [系统架构（简体中文）](docs/ARCHITECTURE.zh-CN.md) · [Architecture (English)](docs/ARCHITECTURE.md)
+- [L0–L3 兼容与 Host-Bridge 规范](docs/COMPAT_BRIDGE_SPEC.md)
+- [AGENTS.md — 内核工程红线与裸机边界](AGENTS.md)
+
 ## 协作与治理
 
 - 内核工程红线与裸机边界：[AGENTS.md](AGENTS.md)

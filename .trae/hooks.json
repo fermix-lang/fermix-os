@@ -1,0 +1,40 @@
+{
+  "version": 1,
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 scripts/trae_hook_guard.py --event SessionStart",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": ".*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 scripts/trae_hook_guard.py --event PreToolUse",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "loop_limit": 20,
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 scripts/trae_hook_guard.py --event Stop",
+            "timeout": 120
+          }
+        ]
+      }
+    ]
+  }
+}

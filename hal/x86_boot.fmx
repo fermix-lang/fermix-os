@@ -2471,7 +2471,7 @@ fn k11_shell_exec(cmd_str: str, out_bytes_addr: usize, out_len_ptr: usize) -> i6
             return burn_rc;
         }
         let _mr: i64 = raw(FFI) { fermix_shell_mark_revoked(sh_addr, cap_b as i64) };
-        var vwt1: Fmx1Vwt = Fmx1Vwt {
+        var vwt1: Fmx1Vwt = Fmx1Vwt.{
             magic: 827870534,
             abi_version: 1,
             struct_size: 40,
@@ -2479,7 +2479,7 @@ fn k11_shell_exec(cmd_str: str, out_bytes_addr: usize, out_len_ptr: usize) -> i6
             field_count: 5,
             base_field_count: 5,
         };
-        var vwt2: Fmx1Vwt = Fmx1Vwt {
+        var vwt2: Fmx1Vwt = Fmx1Vwt.{
             magic: 827870534,
             abi_version: 2,
             struct_size: 56,

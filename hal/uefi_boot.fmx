@@ -2256,7 +2256,7 @@ fn init_live_filer(wx: i64, wy: i64, ww: i64, wh: i64, sc: i64) using (Mem, FFI)
 
                 var meta: [u8; 128] = [0; 128];
                 let m_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(meta)) };
-                var sb: StrBuf = StrBuf { buf_addr: 0, cap: 0, len: 0 };
+                var sb: StrBuf = StrBuf.{ buf_addr: 0, cap: 0, len: 0 };
                 sb_init(inout sb, m_addr, 128);
                 sb_puts(inout sb, "FMXPKG @assets [RO] | size=");
                 sb_put_u64(inout sb, dsize as u64);
@@ -2312,7 +2312,7 @@ fn render_window_client_dispatch(slot: i64, wclip: WmRect) using (Mem, FFI) {
     if slot == term_sl {
         var ttitle: [u8; 64] = [0; 64];
         let tt_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(ttitle)) };
-        var tsb_t: StrBuf = StrBuf { buf_addr: 0, cap: 0, len: 0 };
+        var tsb_t: StrBuf = StrBuf.{ buf_addr: 0, cap: 0, len: 0 };
         sb_init(inout tsb_t, tt_addr, 64);
         sb_puts(inout tsb_t, "Fermix \xe7\xbb\x88\xe7\xab\xaf \xc2\xb7 R3 CR3:0x");
         let iso_a_t: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desktop_iso)) };
@@ -2357,7 +2357,7 @@ fn render_window_client_dispatch(slot: i64, wclip: WmRect) using (Mem, FFI) {
     } else if slot == mon_sl {
         var mtitle: [u8; 64] = [0; 64];
         let mt_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(mtitle)) };
-        var tsb_m: StrBuf = StrBuf { buf_addr: 0, cap: 0, len: 0 };
+        var tsb_m: StrBuf = StrBuf.{ buf_addr: 0, cap: 0, len: 0 };
         sb_init(inout tsb_m, mt_addr, 64);
         sb_puts(inout tsb_m, "\xe7\xb3\xbb\xe7\xbb\x9f\xe7\x9b\x91\xe8\xa7\x86\xe5\x99\xa8 \xc2\xb7 R3 CR3:0x");
         let iso_a_m: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desktop_iso)) };
@@ -2425,7 +2425,7 @@ fn render_window_client_dispatch(slot: i64, wclip: WmRect) using (Mem, FFI) {
         let cl_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(clbl)) };
         let active_cap: i64 = raw(Mem) { g_filer.active_cap_slot };
         filer_copy_cap_label(active_cap, cl_addr);
-        var tsb: StrBuf = StrBuf { buf_addr: 0, cap: 0, len: 0 };
+        var tsb: StrBuf = StrBuf.{ buf_addr: 0, cap: 0, len: 0 };
         sb_init(inout tsb, ft_addr, 64);
         sb_puts(inout tsb, "\xe6\x96\x87\xe4\xbb\xb6\xe7\xae\xa1\xe7\x90\x86\xe5\x99\xa8 \xc2\xb7 ");
         if clbl[0] != 0 {
@@ -2807,7 +2807,7 @@ fn init_ram_only_vfs_and_shell() using (Mem, FFI) {
 fn print_usb_diagnostics() using (Mem, FFI) {
     var buf: [u8; 128] = [0; 128];
     let buf_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(buf)) };
-    var sb: StrBuf = StrBuf { buf_addr: 0, cap: 0, len: 0 };
+    var sb: StrBuf = StrBuf.{ buf_addr: 0, cap: 0, len: 0 };
     sb_init(inout sb, buf_addr, 128);
 
     let _r24: i32 = raw(Mem) { g_xhci_info.found };
@@ -2904,7 +2904,7 @@ fn print_usb_diagnostics() using (Mem, FFI) {
 fn print_sysinfo() using (Mem, FFI) {
     var buf: [u8; 128] = [0; 128];
     let buf_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(buf)) };
-    var sb: StrBuf = StrBuf { buf_addr: 0, cap: 0, len: 0 };
+    var sb: StrBuf = StrBuf.{ buf_addr: 0, cap: 0, len: 0 };
 
     sb_init(inout sb, buf_addr, 128);
     sb_puts(inout sb, "\xe5\xa4\x84\xe7\x90\x86\xe5\x99\xa8: ");
@@ -3001,7 +3001,7 @@ fn exec_ls_assets() using (Mem, FFI) {
 
             var line: [u8; 128] = [0; 128];
             let l_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(line)) };
-            var sb: StrBuf = StrBuf { buf_addr: 0, cap: 0, len: 0 };
+            var sb: StrBuf = StrBuf.{ buf_addr: 0, cap: 0, len: 0 };
             sb_init(inout sb, l_addr, 128);
             sb_puts(inout sb, "  @assets/");
             sb_puts_addr(inout sb, ps_addr);
@@ -3063,7 +3063,7 @@ fn exec_run_l1_demo() using (Mem, FFI) {
 
     var line: [u8; 128] = [0; 128];
     let l_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(line)) };
-    var sb: StrBuf = StrBuf { buf_addr: 0, cap: 0, len: 0 };
+    var sb: StrBuf = StrBuf.{ buf_addr: 0, cap: 0, len: 0 };
     sb_init(inout sb, l_addr, 128);
     sb_puts(inout sb, "L1 ELF64 @assets/bin/hello_l1.elf W^X OK | entry=0x");
     let _r52: i64 = raw(Mem) { g_l1_plan.entry_va };
@@ -3086,7 +3086,7 @@ fn exec_hot_upgrade_demo() using (Mem, FFI) {
         let _h: u64 = raw(FFI) { fermix_drv_v1_handle(v1_addr, 0x2000 + i) };
         i = i + 1;
     }
-    var vwt1: Fmx1Vwt = Fmx1Vwt {
+    var vwt1: Fmx1Vwt = Fmx1Vwt.{
         magic: 827870534,
         abi_version: 1,
         struct_size: 40,
@@ -3094,7 +3094,7 @@ fn exec_hot_upgrade_demo() using (Mem, FFI) {
         field_count: 5,
         base_field_count: 5,
     };
-    var vwt2: Fmx1Vwt = Fmx1Vwt {
+    var vwt2: Fmx1Vwt = Fmx1Vwt.{
         magic: 827870534,
         abi_version: 2,
         struct_size: 56,
@@ -3133,7 +3133,7 @@ fn exec_hot_upgrade_demo() using (Mem, FFI) {
 
     var line: [u8; 128] = [0; 128];
     let l_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(line)) };
-    var sb: StrBuf = StrBuf { buf_addr: 0, cap: 0, len: 0 };
+    var sb: StrBuf = StrBuf.{ buf_addr: 0, cap: 0, len: 0 };
     sb_init(inout sb, l_addr, 128);
     sb_puts(inout sb, "FMX1 VWT hot-upgrade OK | @drv0 v1->v");
     sb_put_u64(inout sb, ver as u64);
@@ -3231,7 +3231,7 @@ fn exec_shell_command_addr(cmd_addr: usize) using (Mem, FFI) {
         let csum: u64 = raw(FFI) { fermix_hybrid_sched_stress(hyb_addr) };
         var buf: [u8; 128] = [0; 128];
         let b_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(buf)) };
-        var sb: StrBuf = StrBuf { buf_addr: 0, cap: 0, len: 0 };
+        var sb: StrBuf = StrBuf.{ buf_addr: 0, cap: 0, len: 0 };
         sb_init(inout sb, b_addr, 128);
         sb_puts(inout sb, "4P+4LPE \xe8\xb0\x83\xe5\xba\xa6\xe5\x8e\x8b\xe6\xb5\x8b\xe9\x80\x9a\xe8\xbf\x87 | P=");
         let _r57: u64 = raw(Mem) { g_hybrid.p_tasks_completed };

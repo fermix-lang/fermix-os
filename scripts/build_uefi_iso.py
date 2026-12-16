@@ -204,6 +204,7 @@ def build_uefi_iso(fermix_dir: Path | None = None, requested_cc: str | None = No
         "-fno-stack-protector",
         "-mno-red-zone",
         "-mno-stack-arg-probe",
+        "-DFMX_EXPORT=",
         "-Wall",
         "-Wextra",
         "-Werror",

@@ -612,6 +612,11 @@ export "C" fn fermix_trap(code: u32) using (Mem, Asm) {
     hal_serial_write_i64(code as i64);
     hal_serial_puts("\n");
     fermix_os_panic("FMX_TRAP triggered in bare-metal kernel");
+    while true {
+        raw(Asm) {
+            @asm("cli\n\thlt");
+        }
+    }
 }
 
 // ============================================================================
@@ -650,7 +655,7 @@ export "C" fn hal_gdt_tss_init() using (Mem, Asm, FFI) {
     let gdt_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_gdt[0])) };
     write_tss_descriptor(gdt_addr, tss_addr as u64, (tss_sz - 1) as u64);
 
-    var gdtr: DescriptorTablePtr = DescriptorTablePtr {
+    var gdtr: DescriptorTablePtr = DescriptorTablePtr.{
         limit: 55, // 7 * 8 - 1
         base: gdt_addr as u64,
     };
@@ -710,7 +715,7 @@ export "C" fn hal_idt_init() using (Mem, Asm) {
     idt_set_gate(K12_APIC_SPURIOUS_VEC, apic_spurious_addr, 0);
 
     let idt_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_idt[0])) };
-    var idtr: DescriptorTablePtr = DescriptorTablePtr {
+    var idtr: DescriptorTablePtr = DescriptorTablePtr.{
         limit: 4095, // 256 * 16 - 1
         base: idt_addr as u64,
     };
@@ -741,7 +746,7 @@ export "C" fn hal_ap_gdt_tss_and_idt_init(
     let gdt_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_gdt[0])) };
     write_tss_descriptor(gdt_addr, tss_addr as u64, (tss_sz - 1) as u64);
 
-    var gdtr: DescriptorTablePtr = DescriptorTablePtr {
+    var gdtr: DescriptorTablePtr = DescriptorTablePtr.{
         limit: 55,
         base: gdt_addr as u64,
     };
@@ -754,7 +759,7 @@ export "C" fn hal_ap_gdt_tss_and_idt_init(
     hal_percpu_init(1, ap_syscall_stack_top);
 
     let idt_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_idt[0])) };
-    var idtr: DescriptorTablePtr = DescriptorTablePtr {
+    var idtr: DescriptorTablePtr = DescriptorTablePtr.{
         limit: 4095,
         base: idt_addr as u64,
     };

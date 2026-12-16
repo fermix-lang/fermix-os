@@ -444,7 +444,7 @@ fn wait_event(
             evt_advance();
 
             if ev_type == wanted_type && (wanted_trb_ptr == 0 || ptr == wanted_trb_ptr) {
-                return WaitEvtRes { rc: 0, cc: cc, slot: slot, rem: rem };
+                return WaitEvtRes.{ rc: 0, cc: cc, slot: slot, rem: rem };
             }
             // Abort early on non-success Transfer Event for the same EP (e.g. STALL=6).
             if wanted_type == TRB_TRANSFER_EVT
@@ -455,7 +455,7 @@ fn wait_event(
                 && cc != 1
                 && cc != 13
             {
-                return WaitEvtRes { rc: 0, cc: cc, slot: slot, rem: rem };
+                return WaitEvtRes.{ rc: 0, cc: cc, slot: slot, rem: rem };
             }
             elapsed = elapsed + 100;
             continue;
@@ -463,7 +463,7 @@ fn wait_event(
         delay_us(100);
         elapsed = elapsed + 100;
     }
-    return WaitEvtRes { rc: -1, cc: 0, slot: 0, rem: 0 };
+    return WaitEvtRes.{ rc: -1, cc: 0, slot: 0, rem: 0 };
 }
 
 // Returns (rc, cc, slot).
@@ -473,7 +473,7 @@ fn send_cmd(param: u64, status: u32, control: u32) -> CmdRes using (Mem, Asm, FF
     raw(Mem) { g_cmd_ring = ring_copy; }
     ring_doorbell(0, 0);
     let ev: WaitEvtRes = wait_event(TRB_CMD_COMPLETE, trb_ptr, 0, 0, 250000);
-    return CmdRes { rc: ev.rc, cc: ev.cc, slot: ev.slot };
+    return CmdRes.{ rc: ev.rc, cc: ev.cc, slot: ev.slot };
 }
 
 fn reset_ep0_if_stalled(slot_id: u8, inout ep0: XhciRing) using (Mem, Asm, FFI) {
@@ -534,20 +534,20 @@ fn ep0_control_xfer_len(
     for _ in 0..3 {
         let ev: WaitEvtRes = wait_event(TRB_TRANSFER_EVT, status_ptr, slot_id, 1, 250000);
         if ev.rc != 0 {
-            return XferRes { rc: -1, actual: 0 };
+            return XferRes.{ rc: -1, actual: 0 };
         }
         if ev.cc == 1 || ev.cc == 13 {
             if data_ptr != 0 && ev.rem <= (w_length as u32) && ev.cc == 13 {
                 actual = (w_length as u32) - ev.rem;
             }
-            return XferRes { rc: 0, actual: actual };
+            return XferRes.{ rc: 0, actual: actual };
         }
         if ev.cc == 6 {
             reset_ep0_if_stalled(slot_id, inout ep0);
         }
-        return XferRes { rc: -(ev.cc as i32), actual: 0 };
+        return XferRes.{ rc: -(ev.cc as i32), actual: 0 };
     }
-    return XferRes { rc: -1, actual: 0 };
+    return XferRes.{ rc: -1, actual: 0 };
 }
 
 fn ep0_control_xfer(
@@ -614,7 +614,7 @@ fn queue_hid_trb(inout ep: XhciHidEndpoint) using (Mem, Asm) {
 // ============================================================================
 
 fn parse_hid_report_desc(desc: usize, len: u32) -> HidReportMeta using (Mem) {
-    var out: HidReportMeta = HidReportMeta {
+    var out: HidReportMeta = HidReportMeta.{
         is_mouse: 0,
         is_kbd: 0,
         has_report_id: 0,
@@ -1007,7 +1007,7 @@ fn enumerate_device(
     let slot_ctx: usize = in_ctx + ctx_sz;
     let ep0_ctx: usize = in_ctx + 2 * ctx_sz;
 
-    var ep0_ring: XhciRing = XhciRing { trbs: 0, enq: 0, pcs: 1, cap: 0 };
+    var ep0_ring: XhciRing = XhciRing.{ trbs: 0, enq: 0, pcs: 1, cap: 0 };
     ring_init(inout ep0_ring, XFER_RING_TRBS);
 
     var ep0_mps: u32 = 8;
@@ -1126,7 +1126,7 @@ fn enumerate_device(
     }
 
     // Walk ALL interfaces in composite USB device and collect candidate HID Interrupt IN EPs
-    let empty_meta: HidReportMeta = HidReportMeta {
+    let empty_meta: HidReportMeta = HidReportMeta.{
         is_mouse: 0,
         is_kbd: 0,
         has_report_id: 0,
@@ -1137,7 +1137,7 @@ fn enumerate_device(
         wheel_byte_off: 0,
         has_wheel: 0,
     };
-    let empty_cand: CandHidIf = CandHidIf {
+    let empty_cand: CandHidIf = CandHidIf.{
         kind: 0,
         if_num: 0,
         if_subcls: 0,
@@ -1282,14 +1282,14 @@ fn enumerate_device(
             }
             add_flags = add_flags | ((1 as u32) << (dci as u32));
 
-            var ep: XhciHidEndpoint = XhciHidEndpoint {
+            var ep: XhciHidEndpoint = XhciHidEndpoint.{
                 active: 1,
                 slot_id: slot_id,
                 dci: dci,
                 mps: cands[ci_idx].ep_mps,
                 use_report_proto: 0,
                 meta: cands[ci_idx].meta,
-                ring: XhciRing { trbs: 0, enq: 0, pcs: 1, cap: 0 },
+                ring: XhciRing.{ trbs: 0, enq: 0, pcs: 1, cap: 0 },
                 buf: dma_alloc(64, 64),
             };
             ring_init(inout ep.ring, XFER_RING_TRBS);
@@ -1320,14 +1320,14 @@ fn enumerate_device(
             }
             add_flags = add_flags | ((1 as u32) << (dci as u32));
 
-            var ep: XhciHidEndpoint = XhciHidEndpoint {
+            var ep: XhciHidEndpoint = XhciHidEndpoint.{
                 active: 1,
                 slot_id: slot_id,
                 dci: dci,
                 mps: cands[ci_idx].ep_mps,
                 use_report_proto: 0,
                 meta: empty_meta,
-                ring: XhciRing { trbs: 0, enq: 0, pcs: 1, cap: 0 },
+                ring: XhciRing.{ trbs: 0, enq: 0, pcs: 1, cap: 0 },
                 buf: dma_alloc(64, 64),
             };
             ring_init(inout ep.ring, XFER_RING_TRBS);
@@ -1665,7 +1665,7 @@ fn init_single_controller(loc: XhciPciLoc, total_controllers: u32) -> i32 using 
     mmio_w64(op_base + 0x30, dcbaa as u64);
 
     // Command Ring & Event Ring
-    var cmd_ring: XhciRing = XhciRing { trbs: 0, enq: 0, pcs: 1, cap: 0 };
+    var cmd_ring: XhciRing = XhciRing.{ trbs: 0, enq: 0, pcs: 1, cap: 0 };
     ring_init(inout cmd_ring, CMD_RING_TRBS);
     raw(Mem) { g_cmd_ring = cmd_ring; }
     mmio_w64(op_base + 0x18, (cmd_ring.trbs as u64) | 1);
@@ -1778,7 +1778,7 @@ export "C" fn xhci_init(info_out: usize) -> i32 using (Mem, Asm, FFI) {
                     if bar0 != 0 {
                         raw(Mem) {
                             let idx: u32 = g_ctrl_count;
-                            g_controllers[idx] = XhciPciLoc {
+                            g_controllers[idx] = XhciPciLoc.{
                                 bus: bus as u8,
                                 dev: dev as u8,
                                 func: func as u8,

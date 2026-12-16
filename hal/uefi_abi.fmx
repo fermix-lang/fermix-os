@@ -364,6 +364,11 @@ export "C" fn fermix_trap(code: u32) using (Mem, Asm) {
     uefi_serial_put_dec(code as u64);
     uefi_serial_puts("\n");
     uefi_cli_hlt();
+    while true {
+        raw(Asm) {
+            @asm("cli\n\thlt");
+        }
+    }
 }
 
 export "C" fn fermix_os_trap(code: i32) using (Mem, Asm) {

@@ -24,10 +24,10 @@ concurrency:
 jobs:
   refresh-open-prs:
     name: Refresh Stale Open PRs
-    uses: fermix-lang/.github/.github/workflows/ci-refresh-open-prs.yml@51edbe13ba7e9895a205a1bbf25884a59c2e7745
+    uses: fermix-lang/.github/.github/workflows/ci-refresh-open-prs.yml@ba1f2edba5650a72bb8d0e708d57d66cdaf6adc0
     with:
       base_branch: main
       ci_workflow: ci.yml
-      control_plane_ref: 51edbe13ba7e9895a205a1bbf25884a59c2e7745
+      control_plane_ref: ba1f2edba5650a72bb8d0e708d57d66cdaf6adc0
     secrets:
       ci_bot_token: ${{ secrets.CI_BOT_TOKEN }}

@@ -75,6 +75,12 @@ python3 scripts/build_uefi_iso.py --boot-test
 python3 scripts/build_and_boot_qemu.py --fermix-dir ../fermix
 ```
 
+## Documentation
+
+- [Architecture (English)](docs/ARCHITECTURE.md) · [系统架构（简体中文）](docs/ARCHITECTURE.zh-CN.md)
+- [L0–L3 Compatibility & Host-Bridge Specification](docs/COMPAT_BRIDGE_SPEC.md)
+- [AGENTS.md — kernel engineering rules & bare-metal boundaries](AGENTS.md)
+
 ## Contributing & Governance
 
 - Kernel engineering rules & bare-metal boundaries: [AGENTS.md](AGENTS.md)

@@ -18,6 +18,6 @@ jobs:
   sync-issue-checklist:
     name: Sync Issue Checklist
     if: github.event_name == 'push' || github.event.pull_request.merged == true
-    uses: fermix-lang/.github/.github/workflows/sync-issue-checklist.yml@2d98bc79cede081d50c0c7912e68e2a1cc6278d3
+    uses: fermix-lang/.github/.github/workflows/sync-issue-checklist.yml@a663f606c9eafce266d8ec3f57824bdd54d94054
     with:
-      control_plane_ref: 2d98bc79cede081d50c0c7912e68e2a1cc6278d3
+      control_plane_ref: a663f606c9eafce266d8ec3f57824bdd54d94054

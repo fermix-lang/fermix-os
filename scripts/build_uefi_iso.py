@@ -35,6 +35,11 @@ UEFI_KERNEL_MODULES: tuple[str, ...] = (
     "shell",
 )
 
+UEFI_DESKTOP_IMPORT_MODULES: tuple[str, ...] = (
+    "uefi_desktop_font",
+    "uefi_desktop_apps",
+)
+
 UEFI_HAL_MODULES: tuple[str, ...] = (
     "uefi_abi",
     "xhci",
@@ -245,6 +250,15 @@ def build_uefi_iso(fermix_dir: Path | None = None, requested_cc: str | None = No
             cwd=ROOT,
         )
         objs.append(out_o)
+
+    for mod in UEFI_DESKTOP_IMPORT_MODULES:
+        fmx_path = ROOT / "kernel" / "src" / f"{mod}.fmx"
+        diag_file = gen_dir / f"{mod}.diag"
+        print(f"[fermix-uefi] checking imported kernel/src/{mod}.fmx via {tc.source_label}...")
+        run_cmd([str(tc.fermix1), "check", str(fmx_path), str(diag_file)], cwd=ROOT)
+        diag_text = diag_file.read_text(encoding="utf-8").strip()
+        if diag_text:
+            raise RuntimeError(f"Fermix diagnostics for {mod}.fmx:\n{diag_text}")
 
     for mod in UEFI_HAL_MODULES:
         fmx_path = ROOT / "hal" / f"{mod}.fmx"

@@ -116,7 +116,9 @@ tiered compatibility is specified in [COMPAT_BRIDGE_SPEC.md](COMPAT_BRIDGE_SPEC.
 | --- | --- |
 | [`kernel/src/fb.fmx`](../kernel/src/fb.fmx) | Framebuffer layout, dirty-rect primitives, color packing, HiDPI scaling, bitmap font/cursor, and console ring |
 | [`kernel/src/wm_comp.fmx`](../kernel/src/wm_comp.fmx) | Multi-surface dirty-rect window compositor (up to 8 windows, Z-order, drag, minimize/maximize/close, clipping) |
-| [`kernel/src/uefi_desktop.fmx`](../kernel/src/uefi_desktop.fmx) | UEFI Mint-Y-Dark desktop renderer, `@copy_slice`/`@fill_slice` blitter, 4-bit AA CJK font engine, cursor, shell/panel apps, hit testing, PS/2 decode |
+| [`kernel/src/uefi_desktop.fmx`](../kernel/src/uefi_desktop.fmx) | UEFI Mint-Y-Dark desktop renderer (`<= 1,700` lines): `@copy_slice` GOP present, cursor, wallpaper/panel/start menu, boot splash, hit testing, PS/2 decode |
+| [`kernel/src/uefi_desktop_font.fmx`](../kernel/src/uefi_desktop_font.fmx) | UEFI desktop shared `@fill_slice`/alpha-blend/clip/dirty-rect primitives and 4-bit AA CJK/ASCII font engine (1x/2x HiDPI) |
+| [`kernel/src/uefi_desktop_apps.fmx`](../kernel/src/uefi_desktop_apps.fmx) | UEFI Mint-Y-Dark window shadow/chrome and terminal/system-monitor/capability-files app client renderers |
 | [`kernel/src/panel.fmx`](../kernel/src/panel.fmx) | 30 px top panel service with launchers, window tabs, telemetry, clock, and hit testing |
 | [`kernel/src/terminal.fmx`](../kernel/src/terminal.fmx) | Windowed UTF-8 capability terminal with scrollback ring, line editing, and capability-scoped commands |
 | [`kernel/src/filer.fmx`](../kernel/src/filer.fmx) | Thunar-style graphical file manager over explicit capability handles with dual-layer read-only enforcement and path confinement |

@@ -306,6 +306,7 @@ extern "C" fn fermix_vmm_translate(vmm: usize, virt: i64) -> i64;
 extern "C" fn fermix_vmm_get_pte(vmm: usize, virt: i64) -> u64;
 extern "C" fn fermix_vmm_verify_isolated(proc_a: usize, proc_b: usize, kernel_vmm: usize, user_va: i64) -> i64;
 extern "C" fn fermix_vmm_verify_wx(vmm: usize, text_va: i64, rodata_va: i64, data_va: i64, test_va: i64, test_pa: i64) -> i64;
+extern "C" fn fermix_vmm_self_test_2m() -> i64;
 
 extern "C" fn fermix_heap_alloc(h: usize, size: i64) -> i64;
 extern "C" fn fermix_heap_free(h: usize, addr: i64) -> i64;
@@ -819,6 +820,15 @@ fn init_and_verify_k3_vmm() using (Mem, FFI) {
             hal_serial_write_i64(wx_rc);
             hal_serial_puts("\n");
             fermix_os_panic("K3 VMM W^X verification failed");
+        }
+    }
+    let wx_2m_rc: i64 = raw(FFI) { fermix_vmm_self_test_2m() };
+    if wx_2m_rc != 0 {
+        raw(FFI) {
+            hal_serial_puts("[fermix-os] K3 VMM 2M W^X self-test failed rc=");
+            hal_serial_write_i64(wx_2m_rc);
+            hal_serial_puts("\n");
+            fermix_os_panic("K3 VMM 2M W^X self-test failed");
         }
     }
 

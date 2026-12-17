@@ -60,6 +60,8 @@ STRICT_BOUNDED_MODULES: frozenset[str] = frozenset(
         "smp",
         "terminal",
         "uefi_desktop",
+        "uefi_desktop_font",
+        "uefi_desktop_apps",
         "virtio",
         "virtio_net",
         "wm_comp",
@@ -72,7 +74,9 @@ REQUIRED_KERNEL_ATTRS: dict[str, frozenset[str]] = {
     "fmxpkg": frozenset({"@no_recursion", "@checked_add"}),
     "host_bridge": frozenset({"@no_recursion"}),
     "net_dns": frozenset({"@no_recursion", "@checked_add"}),
-    "uefi_desktop": frozenset({"@no_recursion", "@copy_slice", "@fill_slice"}),
+    "uefi_desktop": frozenset({"@no_recursion", "@copy_slice"}),
+    "uefi_desktop_font": frozenset({"@no_recursion", "@fill_slice"}),
+    "uefi_desktop_apps": frozenset({"@no_recursion", "@copy_slice"}),
     "virtio": frozenset({"@no_recursion", "@bitfield", "@mmio"}),
     "virtio_net": frozenset({"@no_recursion", "@bitfield", "@mmio"}),
 }
@@ -264,7 +268,7 @@ class KernelStaticContractAudit(unittest.TestCase):
         actual_modules = {
             f"kernel/src/{p.name}" for p in _fmx_files(KERNEL_SRC)
         } | {f"hal/{p.name}" for p in _fmx_files(HAL_DIR)}
-        self.assertEqual(len(actual_modules), 32)
+        self.assertEqual(len(actual_modules), 34)
 
         for rel in DOC_PATHS:
             doc_path = ROOT / rel

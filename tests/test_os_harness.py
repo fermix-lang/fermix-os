@@ -31,6 +31,7 @@ class FermixOsHarnessTests(unittest.TestCase):
         self.assertEqual(gov.check_kernel_fmx_hygiene(ROOT), [])
         self.assertEqual(gov.check_hal_fmx_governance(ROOT), [])
         self.assertEqual(gov.check_actions_sha_pinning(ROOT), [])
+        self.assertEqual(gov.check_test_naming_hygiene(ROOT), [])
         self.assertEqual(gov.check_doc_ssot_invariants(ROOT), [])
 
     def test_kernel_modules_present_and_hygienic(self) -> None:
@@ -56,19 +57,38 @@ class FermixOsHarnessTests(unittest.TestCase):
             self.assertTrue((ROOT / "kernel" / "src" / f"{mod}.fmx").is_file())
         self.assertEqual(gov.check_kernel_fmx_hygiene(ROOT), [])
 
-    def test_pr_metadata_enforces_plain_zh_heading(self) -> None:
-        ok = (
+    def test_pr_metadata_accepts_plain_and_collapsed_zh_and_fast_track(self) -> None:
+        legacy = (
             "## 简体中文\n\n内核改动\n\n## Summary\n\nKernel change.\n\n"
             "## Verification\n\n- [x] QEMU\n"
         )
-        self.assertEqual(gov.check_pr_metadata("feat(kernel): add frame allocator", ok), [])
-
         collapsed = (
-            "<details>\n<summary>简体中文</summary>\n\n内核\n</details>\n\n"
-            "## Summary\n\nKernel.\n\n## Verification\n\n- [x] QEMU\n"
+            "<details>\n<summary>简体中文</summary>\n\n内核改动\n</details>\n\n"
+            "## Summary\n\nKernel change.\n\n## Verification\n\n- [x] QEMU\n"
+        )
+        for body in (legacy, collapsed):
+            self.assertEqual(
+                gov.check_pr_metadata("feat(kernel): add frame allocator", body), []
+            )
+
+        missing = "## Summary\n\nKernel.\n\n## Verification\n\n- [x] QEMU\n"
+        errors = gov.check_pr_metadata("feat(kernel): add frame allocator", missing)
+        self.assertTrue(any("简体中文" in err for err in errors))
+
+        late = "## Summary\n\nKernel.\n\n" + collapsed
+        errors = gov.check_pr_metadata("feat(kernel): add frame allocator", late)
+        self.assertTrue(any("before `## Summary`" in err for err in errors))
+
+        self.assertEqual(
+            gov.parse_pr_labels("agent:ready, human:fast-track ,"),
+            {"agent:ready", "human:fast-track"},
         )
         self.assertEqual(
-            gov.check_pr_metadata("feat(kernel): add frame allocator", collapsed),
+            gov.check_pr_metadata(
+                "",
+                "",
+                pr_labels={"human:fast-track"},
+            ),
             [],
         )
 
@@ -140,6 +160,35 @@ class FermixOsHarnessTests(unittest.TestCase):
             )
             self.assertEqual(gov.check_actions_sha_pinning(root), [])
 
+
+    def test_test_naming_hygiene_rejects_fragmented_names(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tests_dir = root / "tests"
+            tests_dir.mkdir(parents=True)
+            (tests_dir / "test_contract.py").write_text("", encoding="utf-8")
+            (tests_dir / "test_desktop_d2.py").write_text("", encoding="utf-8")
+            (tests_dir / "test_patch_42.py").write_text("", encoding="utf-8")
+            (tests_dir / "Bad-Name.py").write_text("", encoding="utf-8")
+            errors = gov.check_test_naming_hygiene(root)
+            self.assertFalse(any("test_contract.py" in err for err in errors), errors)
+            self.assertTrue(any("test_desktop_d2.py" in err for err in errors), errors)
+            self.assertTrue(any("test_patch_42.py" in err for err in errors), errors)
+            self.assertTrue(any("Bad-Name.py" in err for err in errors), errors)
+
+    def test_vmm_map_2m_wx_and_user_policy_contract(self) -> None:
+        src = (ROOT / "kernel" / "src" / "vmm.fmx").read_text(encoding="utf-8")
+        start = src.index('export "C" fn fermix_vmm_map_2m')
+        end = src.index('export "C" fn fermix_vmm_unmap_4k')
+        body = src[start:end]
+        self.assertIn("perm_mode == PERM_RWX_FORBIDDEN", body)
+        self.assertIn("perm_mode == PERM_USER_RWX_FORBIDDEN", body)
+        self.assertIn("return -3;", body)
+        self.assertIn("allow_user", body)
+        self.assertIn("child_table(0, pml4_i, allow_user)", body)
+        self.assertIn("child_table(pdpt_t, pdpt_i, allow_user)", body)
+        self.assertIn("export \"C\" fn fermix_vmm_self_test_2m()", src)
+        self.assertIn("export \"C\" fn fermix_vmm_verify_wx_2m(", src)
 
     def test_doc_ssot_invariants_catches_drift(self) -> None:
         with tempfile.TemporaryDirectory() as td:

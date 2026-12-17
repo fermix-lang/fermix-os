@@ -1,0 +1,602 @@
+module fermix_os_uefi_desktop_apps;
+
+// Fermix OS — Pure-Fermix UEFI desktop window shadow/chrome and built-in app
+// client renderers (terminal, system monitor, capability file manager).
+// Imported by uefi_desktop.fmx through the pure-Fermix import splice seam.
+//
+// Zero raw(FFI), zero using(FFI), zero raw(Asm), zero using(Asm), zero extern "C",
+// zero as *void, zero libc.
+
+import "uefi_desktop_font.fmx";
+
+// ============================================================================
+// Mint-Y-Dark Window Shadow, Chrome & 3 Built-In Desktop App Renderers
+// ============================================================================
+
+@no_recursion
+fn term_kind_color(kind: u8) -> u32 {
+    if kind == 1 { return MINT_ACCENT_BRIGHT; }
+    if kind == 2 { return 0x8CC2FF; }
+    if kind == 3 { return 0x73C991; }
+    if kind == 4 { return MINT_WARN_AMBER; }
+    if kind == 5 { return MINT_ERR_CORAL; }
+    return MINT_TEXT_PRIMARY;
+}
+
+@no_recursion
+export "C" fn fermix_desktop_render_window_shadow(
+    inout ctx: DesktopCtx,
+    inout fb: [u32],
+    wx: i64,
+    wy: i64,
+    ww: i64,
+    wh: i64,
+    maximized: i64,
+    cx0: i64,
+    cy0: i64,
+    cx1: i64,
+    cy1: i64,
+) {
+    if maximized != 0 {
+        return;
+    }
+    let sc = ctx.scale;
+    set_clip(inout ctx, cx0, cy0, cx1, cy1);
+    fill_rect_alpha(inout ctx, inout fb, wx - 4 * sc, wy - 1 * sc, ww + 8 * sc, wh + 9 * sc, 0x000000, 26);
+    fill_rect_alpha(inout ctx, inout fb, wx - 2 * sc, wy, ww + 4 * sc, wh + 6 * sc, 0x000000, 46);
+    fill_rect_alpha(inout ctx, inout fb, wx - 1 * sc, wy + sc, ww + 2 * sc, wh + 3 * sc, 0x000000, 64);
+}
+
+@no_recursion
+export "C" fn fermix_desktop_render_window_chrome(
+    inout ctx: DesktopCtx,
+    inout fb: [u32],
+    aa_blob: [u8],
+    wx: i64,
+    wy: i64,
+    ww: i64,
+    wh: i64,
+    tbh: i64,
+    focused: i64,
+    title: [u8],
+    cx0: i64,
+    cy0: i64,
+    cx1: i64,
+    cy1: i64,
+) {
+    set_clip(inout ctx, cx0, cy0, cx1, cy1);
+    let sc = ctx.scale;
+    var border_col = MINT_WIN_BORDER_UF;
+    var tb_bg = MINT_HDR_UNFOCUSED;
+    var title_fg = MINT_TEXT_MUTED;
+    if focused != 0 { border_col = MINT_WIN_BORDER; tb_bg = MINT_HDR_FOCUSED; title_fg = MINT_TEXT_PRIMARY; }
+
+    fill_rect(inout ctx, inout fb, wx, wy, ww, sc, border_col);
+    fill_rect(inout ctx, inout fb, wx, wy + wh - sc, ww, sc, border_col);
+    fill_rect(inout ctx, inout fb, wx, wy, sc, wh, border_col);
+    fill_rect(inout ctx, inout fb, wx + ww - sc, wy, sc, wh, border_col);
+
+    fill_rect(inout ctx, inout fb, wx + sc, wy + sc, ww - 2 * sc, tbh - 2 * sc, tb_bg);
+    fill_rect(inout ctx, inout fb, wx + sc, wy + tbh - sc, ww - 2 * sc, sc, 0x1B1B1B);
+
+    let pad = 6 * sc;
+    var btn_sz = 18 * sc;
+    if btn_sz > tbh - 6 * sc { btn_sz = tbh - 6 * sc; }
+    if btn_sz < 12 * sc { btn_sz = 12 * sc; }
+    let btn_y = wy + (tbh - btn_sz) / 2;
+    let close_x = wx + ww - pad - btn_sz;
+    let max_x = close_x - pad - btn_sz;
+    let min_x = max_x - pad - btn_sz;
+    let r = btn_sz / 2;
+    var mfg = MINT_TEXT_MUTED;
+    if focused != 0 { mfg = MINT_TEXT_PRIMARY; }
+
+    // Minimize
+    let min_cx = min_x + r;
+    let min_cy = btn_y + r;
+    fill_circle(inout ctx, inout fb, min_cx, min_cy, r, MINT_BTN_CIRCLE);
+    fill_rect(inout ctx, inout fb, min_cx - 4 * sc, min_cy + sc, 8 * sc, 2 * sc, mfg);
+
+    // Maximize
+    let max_cx = max_x + r;
+    let max_cy = btn_y + r;
+    fill_circle(inout ctx, inout fb, max_cx, max_cy, r, MINT_BTN_CIRCLE);
+    fill_rect(inout ctx, inout fb, max_cx - 4 * sc, max_cy - 4 * sc, 8 * sc, sc, mfg);
+    fill_rect(inout ctx, inout fb, max_cx - 4 * sc, max_cy + 3 * sc, 8 * sc, sc, mfg);
+    fill_rect(inout ctx, inout fb, max_cx - 4 * sc, max_cy - 4 * sc, sc, 8 * sc, mfg);
+    fill_rect(inout ctx, inout fb, max_cx + 3 * sc, max_cy - 4 * sc, sc, 8 * sc, mfg);
+
+    // Close
+    let cls_cx = close_x + r;
+    let cls_cy = btn_y + r;
+    var cls_bg = MINT_BTN_CIRCLE;
+    var xfg = MINT_TEXT_MUTED;
+    if focused != 0 { cls_bg = MINT_ACCENT_GREEN; xfg = 0x1E1E1E; }
+    fill_circle(inout ctx, inout fb, cls_cx, cls_cy, r, cls_bg);
+    var d = -3 * sc;
+    let d_end = 3 * sc;
+    loop(max = 32) {
+        if d > d_end { break; }
+        fill_rect(inout ctx, inout fb, cls_cx + d, cls_cy + d, 2 * sc, 2 * sc, xfg);
+        fill_rect(inout ctx, inout fb, cls_cx + d, cls_cy - d, 2 * sc, 2 * sc, xfg);
+        d = d + 1;
+    }
+
+    let saved_x1 = ctx.clip_x1;
+    if min_x - 8 * sc < ctx.clip_x1 {
+        ctx.clip_x1 = min_x - 8 * sc;
+    }
+    let tw = measure_utf8(ctx, aa_blob, title, title.len as i64, sc);
+    var tx = wx + (ww - tw) / 2;
+    if tx < wx + 12 * sc { tx = wx + 12 * sc; }
+    let _xt = draw_utf8(inout ctx, inout fb, aa_blob, tx, wy + (tbh - AA_FONT_HEIGHT * sc) / 2, title, title.len as i64, title_fg, sc);
+    ctx.clip_x1 = saved_x1;
+}
+
+@no_recursion
+export "C" fn fermix_desktop_render_term_client(
+    inout ctx: DesktopCtx,
+    inout fb: [u32],
+    aa_blob: [u8],
+    inout snap: DesktopTermSnap,
+    chars: [u8],
+    line_len: [i64],
+    line_kind: [u8],
+    input_buf: [u8],
+) {
+    let sc = ctx.scale;
+    let cx0 = snap.win_x + sc;
+    let cy0 = snap.win_y + snap.titlebar_h;
+    let cx1 = snap.win_x + snap.win_w - sc;
+    let cy1 = snap.win_y + snap.win_h - sc;
+
+    set_clip(inout ctx, snap.clip_x0, snap.clip_y0, snap.clip_x1, snap.clip_y1);
+    fill_rect(inout ctx, inout fb, cx0, cy0, cx1 - cx0, cy1 - cy0, MINT_WIN_BG_TERM);
+
+    let pad_x = 12 * sc;
+    let pad_y = 8 * sc;
+    let line_h = 20 * sc;
+    let client_h = cy1 - cy0;
+    let avail_h = client_h - pad_y * 2 - line_h - 6 * sc;
+    var max_lines: i64 = 1;
+    if avail_h > 0 { max_lines = avail_h / line_h; }
+    if max_lines > 32 { max_lines = 32; }
+    if max_lines < 1 { max_lines = 1; }
+
+    var end_line = snap.ring_count - snap.scroll_offset;
+    if end_line < 0 { end_line = 0; }
+    var start_line: i64 = 0;
+    if end_line > max_lines { start_line = end_line - max_lines; }
+    var ty = cy0 + pad_y;
+
+    var li = start_line;
+    loop(max = 32) {
+        if li >= end_line { break; }
+        let rslot = (snap.ring_head + li) % TERM_HISTORY_LINES;
+        if rslot >= 0 && rslot < (line_len.len as i64) && rslot < (line_kind.len as i64) {
+            var llen = line_len[rslot];
+            if llen < 0 { llen = 0; }
+            if llen > TERM_MAX_COLS { llen = TERM_MAX_COLS; }
+            var lbuf: [u8; 128] = @zeroed();
+            let base = rslot * TERM_MAX_COLS;
+            if base >= 0 && llen > 0 && base + llen <= (chars.len as i64) {
+                @copy_slice(inout lbuf, 0, chars, base, llen);
+            }
+            let _xl = draw_utf8(inout ctx, inout fb, aa_blob, cx0 + pad_x, ty, lbuf, llen, term_kind_color(line_kind[rslot]), sc);
+            ty = ty + line_h;
+        }
+        li = li + 1;
+    }
+
+    let py = cy1 - line_h - 6 * sc;
+    // "fermix@cap:~$ "
+    let prompt: [u8; 14] = [102, 101, 114, 109, 105, 120, 64, 99, 97, 112, 58, 126, 36, 32];
+    var px = draw_utf8(inout ctx, inout fb, aa_blob, cx0 + pad_x, py, prompt, 14, MINT_ACCENT_BRIGHT, sc);
+    var ilen = snap.input_len;
+    if ilen < 0 { ilen = 0; }
+    if ilen > (input_buf.len as i64) { ilen = input_buf.len as i64; }
+    if ilen > 0 {
+        px = draw_utf8(inout ctx, inout fb, aa_blob, px, py, input_buf, ilen, 0xFFFFFF, sc);
+    }
+    fill_rect(inout ctx, inout fb, px + 2 * sc, py + 2 * sc, 7 * sc, 15 * sc, MINT_ACCENT_GREEN);
+}
+
+@no_recursion
+export "C" fn fermix_desktop_render_mon_client(
+    inout ctx: DesktopCtx,
+    inout fb: [u32],
+    aa_blob: [u8],
+    inout snap: DesktopMonitorSnap,
+) {
+    let sc = ctx.scale;
+    let cx0 = snap.win_x + sc;
+    let cy0 = snap.win_y + snap.titlebar_h;
+    let cx1 = snap.win_x + snap.win_w - sc;
+    let cy1 = snap.win_y + snap.win_h - sc;
+
+    set_clip(inout ctx, snap.clip_x0, snap.clip_y0, snap.clip_x1, snap.clip_y1);
+    fill_rect(inout ctx, inout fb, cx0, cy0, cx1 - cx0, cy1 - cy0, MINT_WIN_BG_APP);
+
+    let pad = 12 * sc;
+    let tx = cx0 + pad;
+    var ty = cy0 + 10 * sc;
+    let inner_w = (cx1 - cx0) - 2 * pad;
+
+    var brand_arr: [u8; 52] = @zeroed();
+    var blen = snap.cpu_brand_len;
+    if blen < 0 { blen = 0; }
+    if blen > 52 { blen = 52; }
+    for bi in 0..blen {
+        brand_arr[bi] = snap.cpu_brand[bi];
+    }
+    let _xb = draw_utf8(inout ctx, inout fb, aa_blob, tx, ty, brand_arr, blen, MINT_TEXT_PRIMARY, sc);
+    ty = ty + 20 * sc;
+
+    // "核心拓扑: X/Y (P=.. LPE=.. SYM=..) x2APIC"
+    var sb: FmtBuf = @zeroed();
+    let topo_lbl: [u8; 14] = [0xE6, 0xA0, 0xB8, 0xE5, 0xBF, 0x83, 0xE6, 0x8B, 0x93, 0xE6, 0x89, 0x91, 58, 32];
+    fmt_puts(inout sb, topo_lbl);
+    sb.inout.put_u64(snap.online_cpus as u64);
+    sb.inout.putc(47);
+    sb.inout.put_u64(snap.discovered_cpus as u64);
+    let s_p: [u8; 4] = [32, 40, 80, 61];
+    fmt_puts(inout sb, s_p);
+    sb.inout.put_u64(snap.p_core_count as u64);
+    let s_lpe: [u8; 5] = [32, 76, 80, 69, 61];
+    fmt_puts(inout sb, s_lpe);
+    sb.inout.put_u64(snap.lpe_core_count as u64);
+    let s_sym: [u8; 5] = [32, 83, 89, 77, 61];
+    fmt_puts(inout sb, s_sym);
+    sb.inout.put_u64(snap.sym_core_count as u64);
+    let s_cl: [u8; 2] = [41, 32];
+    fmt_puts(inout sb, s_cl);
+    if snap.is_x2apic != 0 {
+        let s_x2: [u8; 6] = [120, 50, 65, 80, 73, 67];
+        fmt_puts(inout sb, s_x2);
+    } else {
+        let s_x1: [u8; 5] = [120, 65, 80, 73, 67];
+        fmt_puts(inout sb, s_x1);
+    }
+    let _xt = draw_fmt(inout ctx, inout fb, aa_blob, tx, ty, sb, MINT_ACCENT_BRIGHT, sc);
+    ty = ty + 24 * sc;
+
+    // Per-Core Visual Load Bars (2-column grid)
+    var ncpus = snap.online_cpus;
+    if ncpus < 1 { ncpus = 1; }
+    if ncpus > 8 { ncpus = 8; }
+    let col_gap = 12 * sc;
+    let col_w = (inner_w - col_gap) / 2;
+    let row_step = 26 * sc;
+
+    var c: i64 = 0;
+    loop(max = 8) {
+        if c >= ncpus { break; }
+        let bx = tx + (c % 2) * (col_w + col_gap);
+        let by = ty + (c / 2) * row_step;
+        let ctype = snap.core_types[c];
+        var bar_col = MINT_ACCENT_GREEN;
+        if ctype == 0x20 { bar_col = 0x6AA6D8; }
+        let ticks = snap.core_ticks[c];
+        let pct = 18 + ((ticks * 7 + (c as u64) * 13) % 58);
+
+        var cb: FmtBuf = @zeroed();
+        let cpu_s: [u8; 3] = [67, 80, 85];
+        fmt_puts(inout cb, cpu_s);
+        cb.inout.put_u64(c as u64);
+        cb.inout.putc(32);
+        if ctype == 0x40 {
+            cb.inout.putc(80); // "P"
+        } else if ctype == 0x20 {
+            let lpe_t: [u8; 3] = [76, 80, 69];
+            fmt_puts(inout cb, lpe_t);
+        } else {
+            let sym_t: [u8; 3] = [83, 89, 77];
+            fmt_puts(inout cb, sym_t);
+        }
+        let _xc1 = draw_fmt(inout ctx, inout fb, aa_blob, bx, by, cb, MINT_TEXT_SECONDARY, sc);
+
+        var pb: FmtBuf = @zeroed();
+        pb.inout.put_u64(pct);
+        pb.inout.putc(37);
+        let pw = measure_fmt(ctx, aa_blob, pb, sc);
+        let _xc2 = draw_fmt(inout ctx, inout fb, aa_blob, bx + col_w - pw, by, pb, MINT_TEXT_PRIMARY, sc);
+
+        let bar_y = by + 17 * sc;
+        fill_rounded_rect(inout ctx, inout fb, bx, bar_y, col_w, 6 * sc, 2 * sc, 0x181818);
+        let fw = (col_w * (pct as i64)) / 100;
+        if fw > 0 {
+            fill_rounded_rect(inout ctx, inout fb, bx, bar_y, fw, 6 * sc, 2 * sc, bar_col);
+        }
+        c = c + 1;
+    }
+
+    let rows = (ncpus + 1) / 2;
+    ty = ty + rows * row_step + 8 * sc;
+
+    // Memory Bar
+    let used_mb: u64 = 42;
+    var total_mb: u64 = 256;
+    if snap.ram_total_mb > 64 { total_mb = snap.ram_total_mb; }
+    var mem_pct = (used_mb * 100) / total_mb;
+    if mem_pct < 6 { mem_pct = 6; }
+    if mem_pct > 95 { mem_pct = 95; }
+
+    var mbuf: FmtBuf = @zeroed();
+    let mem_lbl: [u8; 19] = [0xE5, 0x86, 0x85, 0xE5, 0xAD, 0x98, 32, 40, 82, 65, 77, 45, 79, 110, 108, 121, 41, 58, 32];
+    fmt_puts(inout mbuf, mem_lbl);
+    mbuf.inout.put_u64(used_mb);
+    let sl_s: [u8; 3] = [32, 47, 32];
+    fmt_puts(inout mbuf, sl_s);
+    mbuf.inout.put_u64(total_mb);
+    let mb_u: [u8; 3] = [32, 77, 66];
+    fmt_puts(inout mbuf, mb_u);
+    let _xm = draw_fmt(inout ctx, inout fb, aa_blob, tx, ty, mbuf, MINT_TEXT_PRIMARY, sc);
+
+    fill_rounded_rect(inout ctx, inout fb, tx, ty + 19 * sc, inner_w, 8 * sc, 3 * sc, 0x181818);
+    fill_rounded_rect(inout ctx, inout fb, tx, ty + 19 * sc, (inner_w * (mem_pct as i64)) / 100, 8 * sc, 3 * sc, MINT_ACCENT_BADGE);
+    ty = ty + 36 * sc;
+
+    // Telemetry Card: xHCI USB + GOP PAT-WC + D4 Ring-3 CR3 & FMX1 Hot-Upgrade
+    fill_rounded_rect(inout ctx, inout fb, tx, ty, inner_w, 76 * sc, 4 * sc, MINT_CARD_BG);
+    var u1: FmtBuf = @zeroed();
+    let xhci_s: [u8; 10] = [120, 72, 67, 73, 32, 85, 83, 66, 58, 32];
+    fmt_puts(inout u1, xhci_s);
+    if snap.usb_mouse_bound != 0 {
+        let m_ok: [u8; 12] = [0xE9, 0xBC, 0xA0, 0xE6, 0xA0, 0x87, 0xE5, 0xB0, 0xB1, 0xE7, 0xBB, 0xAA];
+        fmt_puts(inout u1, m_ok);
+    } else {
+        let m_wt: [u8; 12] = [0xE9, 0xBC, 0xA0, 0xE6, 0xA0, 0x87, 0xE7, 0xAD, 0x89, 0xE5, 0xBE, 0x85];
+        fmt_puts(inout u1, m_wt);
+    }
+    let bar_s: [u8; 3] = [32, 124, 32];
+    fmt_puts(inout u1, bar_s);
+    if snap.usb_kbd_bound != 0 {
+        let k_ok: [u8; 12] = [0xE9, 0x94, 0xAE, 0xE7, 0x9B, 0x98, 0xE5, 0xB0, 0xB1, 0xE7, 0xBB, 0xAA];
+        fmt_puts(inout u1, k_ok);
+    } else {
+        let k_wt: [u8; 12] = [0xE9, 0x94, 0xAE, 0xE7, 0x9B, 0x98, 0xE7, 0xAD, 0x89, 0xE5, 0xBE, 0x85];
+        fmt_puts(inout u1, k_wt);
+    }
+    let pkt_s: [u8; 10] = [32, 124, 32, 0xE6, 0x94, 0xB6, 0xE5, 0x8C, 0x85, 61];
+    fmt_puts(inout u1, pkt_s);
+    u1.inout.put_u64(snap.mouse_packets);
+    var u1_col = MINT_WARN_AMBER;
+    if snap.usb_mouse_bound != 0 { u1_col = MINT_ACCENT_BRIGHT; }
+    let _xu1 = draw_fmt(inout ctx, inout fb, aa_blob, tx + 10 * sc, ty + 8 * sc, u1, u1_col, sc);
+
+    var u2: FmtBuf = @zeroed();
+    let gop_s: [u8; 4] = [71, 79, 80, 32];
+    fmt_puts(inout u2, gop_s);
+    u2.inout.put_u64(ctx.fb_w as u64);
+    u2.inout.putc(120);
+    u2.inout.put_u64(ctx.fb_h as u64);
+    let pat_s: [u8; 10] = [32, 124, 32, 80, 65, 84, 45, 87, 67, 61];
+    fmt_puts(inout u2, pat_s);
+    if snap.pat_wc_active != 0 {
+        let on_s: [u8; 2] = [79, 78];
+        fmt_puts(inout u2, on_s);
+    } else {
+        let off_s: [u8; 3] = [79, 70, 70];
+        fmt_puts(inout u2, off_s);
+    }
+    let drt_s: [u8; 9] = [32, 124, 32, 68, 105, 114, 116, 121, 61];
+    fmt_puts(inout u2, drt_s);
+    u2.inout.put_u64(snap.total_dirty_rects as u64);
+    let _xu2 = draw_fmt(inout ctx, inout fb, aa_blob, tx + 10 * sc, ty + 30 * sc, u2, MINT_TEXT_SECONDARY, sc);
+
+    var u3: FmtBuf = @zeroed();
+    // "D4 R3 CR3="
+    let d4_s: [u8; 10] = [68, 52, 32, 82, 51, 32, 67, 82, 51, 61];
+    fmt_puts(inout u3, d4_s);
+    u3.inout.put_u64(snap.d4_cr3_isolated as u64);
+    u3.inout.putc(47);
+    u3.inout.put_u64(snap.d4_window_count as u64);
+    // " | FMX1 panel v1.0->v1."
+    let fmx1_s: [u8; 23] = [32, 124, 32, 70, 77, 88, 49, 32, 112, 97, 110, 101, 108, 32, 118, 49, 46, 48, 45, 62, 118, 49, 46];
+    fmt_puts(inout u3, fmx1_s);
+    u3.inout.put_u64(snap.d4_fmx1_minor as u64);
+    // " gen="
+    let gen_s: [u8; 5] = [32, 103, 101, 110, 61];
+    fmt_puts(inout u3, gen_s);
+    u3.inout.put_u64(snap.d4_fmx1_gen as u64);
+    let _xu3 = draw_fmt(inout ctx, inout fb, aa_blob, tx + 10 * sc, ty + 52 * sc, u3, MINT_ACCENT_BRIGHT, sc);
+}
+
+@no_recursion
+export "C" fn fermix_desktop_set_fm_preview(inout ctx: DesktopCtx, text: [u8]) {
+    var n = text.len as i64;
+    if n > 158 { n = 158; }
+    var i: i64 = 0;
+    loop(max = 158) {
+        if i >= n { break; }
+        let ch = text[i];
+        if ch == 0 { break; }
+        ctx.fm_preview[i] = ch;
+        i = i + 1;
+    }
+    ctx.fm_preview_len = i;
+}
+
+@no_recursion
+export "C" fn fermix_desktop_render_files_client(
+    inout ctx: DesktopCtx,
+    inout fb: [u32],
+    aa_blob: [u8],
+    inout snap: DesktopFilesSnap,
+    cap_in_use: [u32],
+    cap_name_len: [i64],
+    cap_names: [u8],
+    visible_slots: [i64],
+    file_in_use: [u32],
+    file_name_len: [i64],
+    file_names: [u8],
+) {
+    let sc = ctx.scale;
+    let cx0 = snap.win_x + sc;
+    let cy0 = snap.win_y + snap.titlebar_h;
+    let cx1 = snap.win_x + snap.win_w - sc;
+    let cy1 = snap.win_y + snap.win_h - sc;
+
+    set_clip(inout ctx, snap.clip_x0, snap.clip_y0, snap.clip_x1, snap.clip_y1);
+    fill_rect(inout ctx, inout fb, cx0, cy0, cx1 - cx0, cy1 - cy0, MINT_WIN_BG_APP);
+
+    // Top Capability Pathbar
+    let bar_h = 30 * sc;
+    fill_rect(inout ctx, inout fb, cx0, cy0, cx1 - cx0, bar_h, 0x2B2B2B);
+    fill_rect(inout ctx, inout fb, cx0, cy0 + bar_h - sc, cx1 - cx0, sc, MINT_PANEL_BORDER);
+
+    var pbuf: FmtBuf = @zeroed();
+    let ac = snap.active_cap_slot;
+    var has_cap: i64 = 0;
+    if ac >= 0 && ac < (cap_in_use.len as i64) && cap_in_use[ac] != 0 && ac < (cap_name_len.len as i64) {
+        var clen = cap_name_len[ac];
+        if clen > 16 { clen = 16; }
+        let base = ac * 16;
+        if clen > 0 && base + clen <= (cap_names.len as i64) {
+            for k in 0..clen {
+                pbuf.inout.putc(cap_names[base + k]);
+            }
+            has_cap = 1;
+        }
+    }
+    if has_cap == 0 {
+        let def_cap: [u8; 7] = [64, 97, 115, 115, 101, 116, 115]; // "@assets"
+        fmt_puts(inout pbuf, def_cap);
+    }
+    if snap.can_write != 0 {
+        let rw_s: [u8; 17] = [32, 32, 91, 82, 87, 32, 0xC2, 0xB7, 32, 67, 97, 112, 86, 70, 83, 93, 0];
+        fmt_puts(inout pbuf, rw_s);
+    } else {
+        let ro_s: [u8; 20] = [32, 32, 91, 82, 79, 32, 0xC2, 0xB7, 32, 73, 109, 109, 117, 116, 97, 98, 108, 101, 93, 0];
+        fmt_puts(inout pbuf, ro_s);
+    }
+    fill_rounded_rect(inout ctx, inout fb, cx0 + 8 * sc, cy0 + 4 * sc, 250 * sc, 22 * sc, 3 * sc, 0x1E1E1E);
+    var pcol = MINT_WARN_AMBER;
+    if snap.can_write != 0 { pcol = MINT_ACCENT_BRIGHT; }
+    let _xp = draw_fmt(inout ctx, inout fb, aa_blob, cx0 + 16 * sc, cy0 + 6 * sc, pbuf, pcol, sc);
+
+    // Left Capability Sidebar
+    let side_w = 114 * sc;
+    let body_y = cy0 + bar_h;
+    let body_h = cy1 - body_y;
+    fill_rect(inout ctx, inout fb, cx0, body_y, side_w, body_h, MINT_SIDEBAR_BG);
+    fill_rect(inout ctx, inout fb, cx0 + side_w, body_y, sc, body_h, MINT_PANEL_BORDER);
+
+    let cap_hdr: [u8; 12] = [0xE8, 0x83, 0xBD, 0xE5, 0x8A, 0x9B, 0xE5, 0x8F, 0xA5, 0xE6, 0x9F, 0x84]; // "能力句柄"
+    let _xh = draw_utf8(inout ctx, inout fb, aa_blob, cx0 + 10 * sc, body_y + 8 * sc, cap_hdr, 12, MINT_TEXT_MUTED, sc);
+
+    var srow: i64 = 0;
+    var c: i64 = 0;
+    loop(max = 8) {
+        if c >= 8 || c >= (cap_in_use.len as i64) { break; }
+        if cap_in_use[c] != 0 {
+            let sy = body_y + 30 * sc + srow * 28 * sc;
+            if snap.active_cap_slot == c {
+                fill_rect(inout ctx, inout fb, cx0 + 4 * sc, sy, side_w - 8 * sc, 24 * sc, 0x324034);
+                fill_rect(inout ctx, inout fb, cx0 + 4 * sc, sy, 3 * sc, 24 * sc, MINT_ACCENT_BRIGHT);
+            }
+            var clbl: [u8; 16] = @zeroed();
+            var clen: i64 = 0;
+            if c < (cap_name_len.len as i64) { clen = cap_name_len[c]; }
+            if clen < 0 { clen = 0; }
+            if clen > 16 { clen = 16; }
+            let base = c * 16;
+            if clen > 0 && base + clen <= (cap_names.len as i64) {
+                @copy_slice(inout clbl, 0, cap_names, base, clen);
+            }
+            var ccol = MINT_TEXT_SECONDARY;
+            if snap.active_cap_slot == c { ccol = MINT_TEXT_PRIMARY; }
+            let _xc = draw_utf8(inout ctx, inout fb, aa_blob, cx0 + 14 * sc, sy + 3 * sc, clbl, clen, ccol, sc);
+            srow = srow + 1;
+        }
+        c = c + 1;
+    }
+
+    // Right Confined File List
+    let rx = cx0 + side_w + 10 * sc;
+    let rw = (cx1 - rx) - 10 * sc;
+    let ry = body_y + 8 * sc;
+
+    var fi: i64 = 0;
+    loop(max = 6) {
+        if fi >= snap.visible_count || fi >= 6 || fi >= (visible_slots.len as i64) { break; }
+        let fslot = visible_slots[fi];
+        if fslot >= 0 && fslot < (file_in_use.len as i64) && file_in_use[fslot] != 0 {
+            var fname: [u8; 32] = @zeroed();
+            var nlen: i64 = 0;
+            if fslot < (file_name_len.len as i64) { nlen = file_name_len[fslot]; }
+            if nlen < 0 { nlen = 0; }
+            if nlen > 32 { nlen = 32; }
+            let base = fslot * 32;
+            if nlen > 0 && base + nlen <= (file_names.len as i64) {
+                @copy_slice(inout fname, 0, file_names, base, nlen);
+            }
+            let iy = ry + fi * 28 * sc;
+            if snap.selected_idx == fi {
+                fill_rounded_rect(inout ctx, inout fb, rx, iy, rw, 25 * sc, 3 * sc, 0x324034);
+            }
+            fill_rect(inout ctx, inout fb, rx + 8 * sc, iy + 5 * sc, 13 * sc, 15 * sc, 0x3B4248);
+            var fico_col = MINT_WARN_AMBER;
+            if snap.can_write != 0 { fico_col = MINT_ACCENT_GREEN; }
+            fill_rect(inout ctx, inout fb, rx + 11 * sc, iy + 9 * sc, 7 * sc, 2 * sc, fico_col);
+            fill_rect(inout ctx, inout fb, rx + 11 * sc, iy + 13 * sc, 5 * sc, 2 * sc, MINT_TEXT_SECONDARY);
+            let _xf = draw_utf8(inout ctx, inout fb, aa_blob, rx + 28 * sc, iy + 4 * sc, fname, nlen, MINT_TEXT_PRIMARY, sc);
+        }
+        fi = fi + 1;
+    }
+
+    // Bottom File Preview Pane
+    let prev_h = 74 * sc;
+    let prev_y = cy1 - prev_h - 8 * sc;
+    if prev_y > ry + 78 * sc {
+        fill_rounded_rect(inout ctx, inout fb, rx, prev_y, rw, prev_h, 4 * sc, 0x1B1F1D);
+        // "D3 Filer 预览 (CapTable):"
+        let prev_hdr: [u8; 27] = [
+            68, 51, 32, 70, 105, 108, 101, 114, 32, 0xE9, 0xA2, 0x84, 0xE8, 0xA7, 0x88, 32,
+            40, 67, 97, 112, 84, 97, 98, 108, 101, 41, 58,
+        ];
+        let _xph = draw_utf8(inout ctx, inout fb, aa_blob, rx + 10 * sc, prev_y + 6 * sc, prev_hdr, 27, MINT_ACCENT_GREEN, sc);
+
+        let plen = ctx.fm_preview_len;
+        var split = plen;
+        if split > 48 {
+            split = 48;
+            loop(max = 8) {
+                if split <= 0 || (ctx.fm_preview[split] & 0xC0) != 0x80 { break; }
+                split = split - 1;
+            }
+            var sp = split;
+            loop(max = 28) {
+                if sp <= 24 || ctx.fm_preview[sp] == 32 { break; }
+                sp = sp - 1;
+            }
+            if sp > 0 && ctx.fm_preview[sp] == 32 {
+                split = sp;
+            }
+        }
+        var line1: [u8; 64] = @zeroed();
+        var k1: i64 = 0;
+        loop(max = 64) {
+            if k1 >= split || k1 >= 64 { break; }
+            line1[k1] = ctx.fm_preview[k1];
+            k1 = k1 + 1;
+        }
+        let _xl1 = draw_utf8(inout ctx, inout fb, aa_blob, rx + 10 * sc, prev_y + 26 * sc, line1, k1, MINT_TEXT_PRIMARY, sc);
+
+        if split < plen {
+            var s2 = split;
+            loop(max = 16) {
+                if s2 >= plen || ctx.fm_preview[s2] != 32 { break; }
+                s2 = s2 + 1;
+            }
+            var line2: [u8; 112] = @zeroed();
+            var k2: i64 = 0;
+            loop(max = 112) {
+                if s2 + k2 >= plen || k2 >= 112 { break; }
+                line2[k2] = ctx.fm_preview[s2 + k2];
+                k2 = k2 + 1;
+            }
+            let _xl2 = draw_utf8(inout ctx, inout fb, aa_blob, rx + 10 * sc, prev_y + 46 * sc, line2, k2, MINT_TEXT_SECONDARY, sc);
+        }
+    }
+}

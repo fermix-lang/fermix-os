@@ -12,13 +12,15 @@ concurrency:
 
 permissions:
   contents: read
-  issues: write
-  pull-requests: write
 
 jobs:
   sync-agent-labels:
     name: Allowlisted Claim & Status Labels
     if: github.actor != 'github-actions[bot]'
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
     uses: fermix-lang/.github/.github/workflows/sync-agent-labels.yml@9ae8676be25d8bbc3ccc581f9f653b73295b5f73
     with:
       control_plane_ref: 9ae8676be25d8bbc3ccc581f9f653b73295b5f73

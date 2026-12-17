@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import os
 import re
 import shlex
 import shutil
 import subprocess
+import tempfile
 import tomllib
 import urllib.error
 import urllib.request
@@ -80,8 +82,20 @@ def detect_cc(requested_cc: str | None = None) -> list[str]:
 def _download_raw(repo: str, ref: str, rel_path: str, dest: Path) -> None:
     url = f"https://raw.githubusercontent.com/{repo}/{ref}/{rel_path}"
     req = urllib.request.Request(url, headers={"User-Agent": "fermix-os-bootstrap"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        dest.write_bytes(resp.read())
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=dest.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as tmp_file:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                tmp_file.write(resp.read())
+            tmp_file.flush()
+            os.fsync(tmp_file.fileno())
+        os.replace(tmp_path, dest)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _download_raw_with_fallback(

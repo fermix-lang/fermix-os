@@ -108,7 +108,9 @@
 | --- | --- |
 | [`kernel/src/fb.fmx`](../kernel/src/fb.fmx) | 帧缓冲布局、脏矩形原语、颜色打包、HiDPI 缩放、位图字体/光标与控制台环 |
 | [`kernel/src/wm_comp.fmx`](../kernel/src/wm_comp.fmx) | 多 Surface 脏矩形窗口合成器（最多 8 窗口、Z-order、拖拽、最小化/最大化/关闭、裁剪） |
-| [`kernel/src/uefi_desktop.fmx`](../kernel/src/uefi_desktop.fmx) | UEFI Mint-Y-Dark 桌面渲染器、`@copy_slice`/`@fill_slice` 合成、4-bit AA 中文字体、光标、应用绘制、命中测试、PS/2 解码 |
+| [`kernel/src/uefi_desktop.fmx`](../kernel/src/uefi_desktop.fmx) | UEFI Mint-Y-Dark 桌面渲染器（`<= 1,700` 行）：`@copy_slice` GOP 呈现、光标、壁纸/面板/开始菜单、开机进度条、命中测试、PS/2 解码 |
+| [`kernel/src/uefi_desktop_font.fmx`](../kernel/src/uefi_desktop_font.fmx) | UEFI 桌面共享 `@fill_slice`/透明混合/裁剪/脏矩形基元与 4-bit AA 中英文（1x/2x HiDPI）字体引擎 |
+| [`kernel/src/uefi_desktop_apps.fmx`](../kernel/src/uefi_desktop_apps.fmx) | UEFI Mint-Y-Dark 窗口阴影/边框与终端、系统监视器、能力文件管理器应用客户端渲染器 |
 | [`kernel/src/panel.fmx`](../kernel/src/panel.fmx) | 30px 顶部面板服务：启动器、窗口标签、遥测、时钟与命中测试 |
 | [`kernel/src/terminal.fmx`](../kernel/src/terminal.fmx) | 窗口化 UTF-8 能力终端：回滚环、行编辑与能力作用域命令 |
 | [`kernel/src/filer.fmx`](../kernel/src/filer.fmx) | Thunar 风格图形文件管理器：显式能力句柄、双层只读拦截与路径约束 |

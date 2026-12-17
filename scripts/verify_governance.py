@@ -62,6 +62,11 @@ FORBIDDEN_NODE20_SHAS: frozenset[str] = frozenset(
 CONVENTIONAL_TITLE_RE = re.compile(
     r"^(feat|fix|docs|style|refactor|perf|test|build|ci|chore|revert)(\([a-z0-9._/-]+\))?!?: .+"
 )
+HUMAN_FAST_TRACK_LABEL = "human:fast-track"
+TEST_FILE_NAME_RE = re.compile(r"^test_[a-z0-9]+(?:_[a-z0-9]+)*\.py$")
+FRAGMENTED_TEST_NAME_RE = re.compile(
+    r"(?:^|_)(?:d\d+|(?:pr|issue|adr|patch)_?\d+|\d+)$"
+)
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)]+)\)")
 FENCED_CODE_RE = re.compile(r"```.*?```", re.DOTALL)
 INLINE_CODE_RE = re.compile(r"`[^`\n]+`")
@@ -302,6 +307,30 @@ def check_actions_sha_pinning(root: Path = ROOT) -> list[str]:
     return errors
 
 
+def check_test_naming_hygiene(root: Path = ROOT) -> list[str]:
+    """Keep tests contract-scoped: snake_case `test_*.py`, no milestone/patch fragments."""
+    errors: list[str] = []
+    tests_dir = root / "tests"
+    if not tests_dir.is_dir():
+        return []
+    for path in sorted(tests_dir.glob("*.py")):
+        name = path.name
+        if name == "__init__.py":
+            continue
+        if not TEST_FILE_NAME_RE.match(name):
+            errors.append(
+                f"tests/{name}: test module names must be snake_case `test_<contract>.py`"
+            )
+            continue
+        stem = name[len("test_") : -len(".py")]
+        if FRAGMENTED_TEST_NAME_RE.search(stem):
+            errors.append(
+                f"tests/{name}: fragmented milestone/patch test file names are forbidden; "
+                "merge assertions into a contract-scoped suite"
+            )
+    return errors
+
+
 def check_doc_ssot_invariants(root: Path = ROOT) -> list[str]:
     """Verify kernel module docs, shim #32 tracking, SHA wording, and local markdown links."""
     errors: list[str] = []
@@ -364,8 +393,19 @@ def check_doc_ssot_invariants(root: Path = ROOT) -> list[str]:
     return errors
 
 
-def check_pr_metadata(pr_title: str, pr_body: str, pr_author: str = "") -> list[str]:
+def parse_pr_labels(raw_labels: str) -> set[str]:
+    return {label.strip() for label in raw_labels.split(",") if label.strip()}
+
+
+def check_pr_metadata(
+    pr_title: str,
+    pr_body: str,
+    pr_author: str = "",
+    pr_labels: set[str] | None = None,
+) -> list[str]:
     if pr_author.strip() == "dependabot[bot]":
+        return []
+    if pr_labels and HUMAN_FAST_TRACK_LABEL in pr_labels:
         return []
     errors: list[str] = []
     title = pr_title.strip()
@@ -375,22 +415,23 @@ def check_pr_metadata(pr_title: str, pr_body: str, pr_author: str = "") -> list[
             "(e.g. `feat(kernel): add paging table`)."
         )
     if pr_body:
-        collapsed_zh_match = re.search(
+        details_zh_match = re.search(
             r"(?ms)^\s*<details\b[^>]*>\s*<summary>\s*简体中文\s*</summary>.*?</details>",
             pr_body,
         )
-        heading_zh_match = re.search(r"(?m)^##\s+简体中文\s*$", pr_body)
-        zh_match = collapsed_zh_match or heading_zh_match
+        legacy_zh_match = re.search(r"(?m)^##\s+简体中文\s*$", pr_body)
+        zh_match = details_zh_match or legacy_zh_match
         if zh_match is None:
             errors.append(
-                "PR body must include a `<details><summary>简体中文</summary>...</details>` "
-                "block (or legacy `## 简体中文` heading)."
+                "PR body must include a `<details><summary>简体中文</summary>` block "
+                "(or legacy `## 简体中文` heading) before `## Summary`."
             )
         if "## Summary" not in pr_body:
             errors.append("PR body must include an English `## Summary` section.")
         elif zh_match is not None and zh_match.start() > pr_body.index("## Summary"):
             errors.append(
-                "PR body must place the Simplified Chinese section before `## Summary`."
+                "PR body must place `<details><summary>简体中文</summary>` "
+                "(or legacy `## 简体中文`) before `## Summary`."
             )
         if "## Verification" not in pr_body or "- [" not in pr_body:
             errors.append("PR body must include a `## Verification` checklist with checkboxes.")
@@ -398,20 +439,27 @@ def check_pr_metadata(pr_title: str, pr_body: str, pr_author: str = "") -> list[
 
 
 def main() -> int:
+    args = sys.argv[1:]
+    pr_only = "--pr-only" in args
+    check_pr = "--check-pr" in args or pr_only
+
     all_errors: list[str] = []
-    all_errors.extend(check_required_and_forbidden_files())
-    all_errors.extend(check_toolchain_contract())
-    all_errors.extend(check_kernel_fmx_hygiene())
-    all_errors.extend(check_hal_fmx_governance())
-    all_errors.extend(check_boot_asset_governance())
-    all_errors.extend(check_actions_sha_pinning())
-    all_errors.extend(check_doc_ssot_invariants())
-    if "--check-pr" in sys.argv[1:]:
+    if not pr_only:
+        all_errors.extend(check_required_and_forbidden_files())
+        all_errors.extend(check_toolchain_contract())
+        all_errors.extend(check_kernel_fmx_hygiene())
+        all_errors.extend(check_hal_fmx_governance())
+        all_errors.extend(check_boot_asset_governance())
+        all_errors.extend(check_actions_sha_pinning())
+        all_errors.extend(check_test_naming_hygiene())
+        all_errors.extend(check_doc_ssot_invariants())
+    if check_pr:
         all_errors.extend(
             check_pr_metadata(
                 pr_title=os.environ.get("PR_TITLE", ""),
                 pr_body=os.environ.get("PR_BODY", ""),
                 pr_author=os.environ.get("PR_AUTHOR", ""),
+                pr_labels=parse_pr_labels(os.environ.get("PR_LABELS", "")),
             )
         )
 
@@ -421,10 +469,14 @@ def main() -> int:
             print(f"  - {err}", file=sys.stderr)
         return 1
 
-    print(
-        "Governance check PASSED: dual licenses, bilingual docs, pinned TOOLCHAIN.toml, "
-        "pure-Fermix kernel hygiene, boot/ asset governance, and SHA-pinned Actions."
-    )
+    if pr_only:
+        print("PR governance check PASSED.")
+    else:
+        print(
+            "Governance check PASSED: dual licenses, bilingual docs, pinned TOOLCHAIN.toml, "
+            "pure-Fermix kernel hygiene, boot/ asset governance, test naming hygiene, "
+            "and SHA-pinned Actions."
+        )
     return 0
 
 

@@ -33,7 +33,7 @@ jobs:
 
   org-pr-governance:
     name: Org PR Governance & Actionlint
-    uses: fermix-lang/.github/.github/workflows/pr-governance.yml@ba1f2edba5650a72bb8d0e708d57d66cdaf6adc0
+    uses: fermix-lang/.github/.github/workflows/pr-governance.yml@dd651e8471f05c0e215a3255484b05e2692ae776
     with:
-      control_plane_ref: ba1f2edba5650a72bb8d0e708d57d66cdaf6adc0
+      control_plane_ref: dd651e8471f05c0e215a3255484b05e2692ae776
       run_actionlint: true

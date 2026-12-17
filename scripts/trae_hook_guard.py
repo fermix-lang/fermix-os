@@ -32,6 +32,7 @@ import os
 import re
 import subprocess
 import sys
+import time as _time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -498,6 +499,179 @@ def run_local_gate(cwd: str) -> dict[str, Any]:
     return {"ok": True}
 
 
+
+CI_FAILURE_CONCLUSIONS: frozenset[str] = frozenset(
+    {
+        "FAILURE",
+        "TIMED_OUT",
+        "CANCELLED",
+        "ACTION_REQUIRED",
+        "STARTUP_FAILURE",
+        "STALE",
+        "ERROR",
+    }
+)
+CI_PENDING_STATES: frozenset[str] = frozenset(
+    {
+        "QUEUED",
+        "IN_PROGRESS",
+        "PENDING",
+        "WAITING",
+        "REQUESTED",
+        "EXPECTED",
+    }
+)
+
+
+def classify_ci_rollup(items: list[dict[str, Any]]) -> tuple[list[str], list[str]]:
+    """Return (failed_names, pending_names) from GitHub check-run/status items."""
+    failed: list[str] = []
+    pending: list[str] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or item.get("context") or "unnamed-check").strip()
+        status = str(item.get("status") or "").upper()
+        conclusion = str(item.get("conclusion") or "").upper()
+        state = str(item.get("state") or "").upper()
+        if conclusion in CI_FAILURE_CONCLUSIONS or state in CI_FAILURE_CONCLUSIONS:
+            failed.append(name)
+        elif (
+            status in CI_PENDING_STATES
+            or state in CI_PENDING_STATES
+            or (status and status != "COMPLETED" and not conclusion)
+        ):
+            pending.append(name)
+    return failed, pending
+
+
+def _fetch_pr_ci_via_gh(cwd: str) -> dict[str, Any] | None:
+    try:
+        proc = subprocess.run(
+            ["gh", "pr", "view", "--json", "number,state,headRefOid,statusCheckRollup"],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode == 0 and proc.stdout.strip():
+        try:
+            data = json.loads(proc.stdout)
+            return data if isinstance(data, dict) else None
+        except ValueError:
+            return None
+    stderr_low = (proc.stderr or "").lower()
+    if "no pull requests found" in stderr_low or "could not resolve to a pullrequest" in stderr_low:
+        return {"state": "NONE"}
+    return None
+
+
+def _fetch_commit_ci_via_public_rest(cwd: str, head_sha: str) -> list[dict[str, Any]] | None:
+    remote_url = _run_git(cwd, ["remote", "get-url", "origin"])
+    parsed = parse_github_repo_from_remote(remote_url)
+    if not parsed:
+        return None
+    owner, repo = parsed
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "fermix-trae-hook-guard/1.0",
+    }
+    token = os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    url = f"https://api.github.com/repos/{owner}/{repo}/commits/{head_sha}/check-runs"
+    try:
+        data = _default_fetch_json(url, headers, timeout=10.0)
+        runs = data.get("check_runs") if isinstance(data, dict) else None
+        if isinstance(runs, list):
+            return [r for r in runs if isinstance(r, dict)]
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def check_pr_ci_status(
+    cwd: str,
+    *,
+    block_on_pending: bool = True,
+    poll_budget_seconds: float | None = None,
+    poll_interval_seconds: float = 10.0,
+) -> dict[str, Any]:
+    """Query open PR CI checks via sandbox-passthrough `gh` (public read-only fallback)."""
+    if (
+        os.environ.get("TRAE_HOOK_SKIP_CI") == "1"
+        or os.environ.get("TRAE_HOOK_SKIP_GITHUB") == "1"
+    ):
+        return {"ok": True}
+
+    if poll_budget_seconds is None:
+        raw_budget = os.environ.get("TRAE_HOOK_CI_POLL_SECONDS", "60")
+        try:
+            poll_budget_seconds = max(0.0, float(raw_budget))
+        except ValueError:
+            poll_budget_seconds = 60.0
+
+    deadline = _time.monotonic() + (poll_budget_seconds if block_on_pending else 0.0)
+    local_head = _run_git(cwd, ["rev-parse", "HEAD"])
+    if len(local_head) < 40:
+        local_head = ""
+
+    while True:
+        pr_data = _fetch_pr_ci_via_gh(cwd)
+        pr_label = "当前提交"
+        rollup: list[dict[str, Any]] | None = None
+
+        if pr_data is not None:
+            state = str(pr_data.get("state") or "").upper()
+            if state != "OPEN":
+                return {"ok": True}
+            pr_num = pr_data.get("number")
+            pr_label = f"PR #{pr_num}"
+            pr_head = str(pr_data.get("headRefOid") or "").strip()
+            if local_head and pr_head and local_head != pr_head:
+                return {
+                    "ok": False,
+                    "summary": (
+                        f"{pr_label} 远端 HEAD ({pr_head[:12]}) 与本地 HEAD ({local_head[:12]}) "
+                        "不一致，请先推送最新提交并等待 CI 检查"
+                    ),
+                }
+            raw_rollup = pr_data.get("statusCheckRollup")
+            if isinstance(raw_rollup, list):
+                rollup = [item for item in raw_rollup if isinstance(item, dict)]
+        elif local_head:
+            rollup = _fetch_commit_ci_via_public_rest(cwd, local_head)
+
+        if rollup is None:
+            return {"ok": True}
+
+        failed, pending = classify_ci_rollup(rollup)
+        if failed:
+            names = ", ".join(failed[:5])
+            extra = f" (+{len(failed) - 5} more)" if len(failed) > 5 else ""
+            return {
+                "ok": False,
+                "summary": f"{pr_label} 有 {len(failed)} 项 CI 检查失败：{names}{extra}",
+            }
+
+        if pending and block_on_pending:
+            remaining = deadline - _time.monotonic()
+            if remaining > 0:
+                _time.sleep(min(poll_interval_seconds, remaining))
+                continue
+            names = ", ".join(pending[:5])
+            extra = f" (+{len(pending) - 5} more)" if len(pending) > 5 else ""
+            return {
+                "ok": False,
+                "summary": f"{pr_label} 仍有 {len(pending)} 项 CI 检查运行/排队中：{names}{extra}",
+            }
+
+        return {"ok": True}
+
+
 def evaluate_stop_hook(
     tracker_body: str,
     *,
@@ -506,6 +680,7 @@ def evaluate_stop_hook(
     tracker_kind: str = "issue",
     git_state: dict[str, bool] | None = None,
     gate_result: dict[str, Any] | None = None,
+    ci_state: dict[str, Any] | None = None,
 ) -> dict[str, str]:
     resolved_now = resolve_hook_now(now)
     window = get_trae_schedule_window(resolved_now)
@@ -521,6 +696,14 @@ def evaluate_stop_hook(
                     f"即将进入 {window['next_peak']} 高峰时段（{window['label']}），"
                     "请立刻执行 git commit 与 git push（如尚未建 PR 请挂 Draft PR），"
                     "禁止提交本地 TODO.md，然后结束。"
+                ),
+            }
+        if ci_state is not None and not ci_state.get("ok"):
+            return {
+                "decision": "block",
+                "reason": (
+                    f"远端 CI 检查未通过（{ci_state.get('summary') or 'CI 失败'}），"
+                    "请本地复现修复并推送确认变绿后再暂停。"
                 ),
             }
         return {"decision": "allow"}
@@ -548,6 +731,15 @@ def evaluate_stop_hook(
             "reason": (
                 "本地仍有未提交或未推送的改动，请先执行 git commit 与 git push"
                 "（如尚未建 PR 请挂 Draft PR，禁止自合 PR），然后再结束。"
+            ),
+        }
+
+    if ci_state is not None and not ci_state.get("ok"):
+        return {
+            "decision": "block",
+            "reason": (
+                f"CI/CD 监工拦截（{ci_state.get('summary') or 'CI 未通过'}），"
+                "请复现修复、推送并确认 PR 检查全绿后再结束。"
             ),
         }
 
@@ -600,8 +792,14 @@ def main(argv: list[str] | None = None) -> int:
         git_state = get_git_sync_state(cwd)
 
         if window["mode"] == "wrap_up":
+            ci_state = check_pr_ci_status(cwd, block_on_pending=False)
             verdict = evaluate_stop_hook(
-                body, now=now, source=source, tracker_kind=tracker_kind, git_state=git_state
+                body,
+                now=now,
+                source=source,
+                tracker_kind=tracker_kind,
+                git_state=git_state,
+                ci_state=ci_state,
             )
             sys.stdout.write(
                 json.dumps(format_stop_output(verdict), ensure_ascii=False) + "\n"
@@ -619,6 +817,7 @@ def main(argv: list[str] | None = None) -> int:
             git_state["dirty"] or git_state["unpushed"] or bool(tracker)
         )
         gate_result = run_local_gate(cwd) if should_run_gate else {"ok": True}
+        ci_state = check_pr_ci_status(cwd, block_on_pending=True)
         final_verdict = evaluate_stop_hook(
             body,
             now=now,
@@ -626,6 +825,7 @@ def main(argv: list[str] | None = None) -> int:
             tracker_kind=tracker_kind,
             git_state=git_state,
             gate_result=gate_result,
+            ci_state=ci_state,
         )
         sys.stdout.write(
             json.dumps(format_stop_output(final_verdict), ensure_ascii=False) + "\n"

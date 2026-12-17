@@ -13,7 +13,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = REPO_ROOT / ".github" / "ci-routes.json"
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
 ROUTER_ACTION_REF = (
-    "fermix-lang/.github/.github/actions/ci-route@325862f938b82b5dc14fe4426dae9304e1e900ab"
+    "fermix-lang/.github/.github/actions/ci-route@67772cb2a70072e5ad747cdd354d548ca8cdf56e"
 )
 EXPECTED_JOB_NAMES = {
     "route": "CI Manifest Route",

@@ -70,5 +70,12 @@
         "uv.lock"
       ]
     }
-  }
+  },
+  "docs_only_routable_events": [
+    "merge_group"
+  ],
+  "docs_only_patterns": [
+    "docs/**",
+    "*.md"
+  ]
 }

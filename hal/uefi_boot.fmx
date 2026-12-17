@@ -803,6 +803,8 @@ extern "C" fn uefi_pt_pool_init(base: usize, pages: usize);
 extern "C" fn uefi_enable_gop_pat_wc(fb_phys: u64, fb_bytes: u64);
 extern "C" fn uefi_pat_wc_active() -> i32;
 extern "C" fn uefi_pat_msr_val() -> u64;
+extern "C" fn uefi_simd_init() -> i32;
+extern "C" fn uefi_simd_avx2_active() -> i32;
 extern "C" fn uefi_call1(fn_addr: usize, a1: u64) -> u64;
 extern "C" fn uefi_call2(fn_addr: usize, a1: u64, a2: u64) -> u64;
 extern "C" fn uefi_call3(fn_addr: usize, a1: u64, a2: u64, a3: u64) -> u64;
@@ -1062,7 +1064,7 @@ fn str_addr(s: str) -> usize using (Mem) {
     return a;
 }
 
-fn cstr_len_addr(addr: usize) -> usize using (Mem, FFI) {
+fn cstr_len_addr(addr: usize) -> usize using (FFI) {
     if addr == 0 {
         return 0;
     }
@@ -2842,6 +2844,9 @@ fn print_usb_diagnostics() using (Mem, FFI) {
     sb.inout.puts(" Hub:");
     let _r32: i32 = raw(Mem) { g_xhci_info.hubs_found };
     sb.inout.put_u64((_r32) as u64);
+    sb.inout.puts(" C:");
+    let _r32c: u32 = raw(Mem) { g_xhci_info.controller_count };
+    sb.inout.put_u64(_r32c as u64);
     console_log_kind_addr(buf_addr, 2);
 
     sb.inout.init(buf_addr, 128);
@@ -2953,6 +2958,9 @@ fn print_sysinfo() using (Mem, FFI) {
     sb.inout.puts(" PAT-WC=");
     let _r49: i32 = raw(FFI) { uefi_pat_wc_active() };
     if _r49 != 0 { sb.inout.puts("ON"); } else { sb.inout.puts("OFF"); }
+    sb.inout.puts(" SIMD=");
+    let _r49s: i32 = raw(FFI) { uefi_simd_avx2_active() };
+    if _r49s != 0 { sb.inout.puts("AVX2"); } else { sb.inout.puts("SSE2"); }
     console_log_kind_addr(buf_addr, 3);
 }
 
@@ -3147,6 +3155,46 @@ fn exec_hot_upgrade_demo() using (Mem, FFI) {
 
 fn exec_shell_command_addr(cmd_addr: usize) using (Mem, FFI) {
     let term_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_term)) };
+    let is_usb = cstr_eq_addr_str(cmd_addr, "usb") != 0;
+    let is_usb_rescan = cstr_eq_addr_str(cmd_addr, "usb rescan") != 0;
+    let is_reboot = cstr_eq_addr_str(cmd_addr, "reboot") != 0;
+    let is_stress = cstr_eq_addr_str(cmd_addr, "stress") != 0;
+    if is_usb || is_usb_rescan || is_reboot || is_stress {
+        raw(Mem) { g_term.input_len = 0; }
+        console_log_kind_addr(cmd_addr, 1);
+        if is_usb {
+            print_usb_diagnostics();
+            return;
+        }
+        if is_usb_rescan {
+            let xh_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_xhci_info)) };
+            let _r: i32 = raw(FFI) { xhci_rescan(xh_addr) };
+            print_usb_diagnostics();
+            render_bottom_panel(0);
+            return;
+        }
+        if is_reboot {
+            trigger_reboot();
+            return;
+        }
+        let hyb_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_hybrid)) };
+        let csum: u64 = raw(FFI) { fermix_hybrid_sched_stress(hyb_addr) };
+        var buf: [u8; 128] = [0; 128];
+        let b_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(buf)) };
+        var sb = StrBuf.{ buf_addr: 0, cap: 0, len: 0 };
+        sb.inout.init(b_addr, 128);
+        sb.inout.puts("4P+4LPE \xe8\xb0\x83\xe5\xba\xa6\xe5\x8e\x8b\xe6\xb5\x8b\xe9\x80\x9a\xe8\xbf\x87 | P=");
+        let _r57: u64 = raw(Mem) { g_hybrid.p_tasks_completed };
+        sb.inout.put_u64(_r57);
+        sb.inout.puts(" LPE=");
+        let _r58: u64 = raw(Mem) { g_hybrid.lpe_tasks_completed };
+        sb.inout.put_u64(_r58);
+        sb.inout.puts(" csum=");
+        sb.inout.put_u64(csum);
+        console_log_kind_addr(b_addr, 3);
+        return;
+    }
+
     let _r55: i64 = raw(Mem) { g_term.input_len };
     if _r55 == 0 {
         var i: usize = 0;
@@ -3853,6 +3901,7 @@ export "efiapi" fn efi_main(image_handle: usize, system_table: usize) -> u64 usi
         uefi_outb(0xA1, 0xFF);
         uefi_com1_init();
         uefi_tsc_calibrate();
+        let _avx2_ok = uefi_simd_init();
     }
     detect_cpu_and_hypervisor();
     raw(FFI) { uefi_enable_gop_pat_wc(gop_phys, gop_bytes); }
@@ -3938,7 +3987,12 @@ export "efiapi" fn efi_main(image_handle: usize, system_table: usize) -> u64 usi
     } else {
         raw(FFI) { uefi_serial_put_dec(0); }
     }
-    raw(FFI) { uefi_serial_puts("\n"); }
+    let _r95s: i32 = raw(FFI) { uefi_simd_avx2_active() };
+    if _r95s != 0 {
+        raw(FFI) { uefi_serial_puts(" simd=AVX2\n"); }
+    } else {
+        raw(FFI) { uefi_serial_puts(" simd=SSE2\n"); }
+    }
 
     let _r96: i32 = raw(Mem) { g_boot_info.assets_valid };
     let _r97: i64 = raw(Mem) { g_desk.aa_valid };

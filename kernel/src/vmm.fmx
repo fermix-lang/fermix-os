@@ -63,7 +63,7 @@ fn pte_nx() -> u64 {
 fn pte_addr_mask() -> u64 {
     // Bits [51:12]: ((1 << 40) - 1) << 12
     let one: u64 = 1;
-    let forty: u64 = one << 40;
+    let forty = one << 40;
     return (forty - one) << 12;
 }
 
@@ -96,9 +96,9 @@ fn alloc_table(inout vmm: VmmPageTables) -> i64 {
     if vmm.used_tables >= MAX_TABLES {
         return -1;
     }
-    let idx: i64 = vmm.used_tables;
+    let idx = vmm.used_tables;
     vmm.used_tables = idx + 1;
-    let base: i64 = idx * ENTRIES_PER_TABLE;
+    let base = idx * ENTRIES_PER_TABLE;
     var i: i64 = 0;
     while i < ENTRIES_PER_TABLE {
         vmm.entries[base + i] = 0;
@@ -111,11 +111,11 @@ fn child_table_index(pool_phys_base: i64, pte: u64) -> i64 {
     if (pte & pte_present()) == 0 {
         return -1;
     }
-    let phys: i64 = (pte & pte_addr_mask()) as i64;
+    let phys = (pte & pte_addr_mask()) as i64;
     if phys < pool_phys_base {
         return -1;
     }
-    let idx: i64 = (phys - pool_phys_base) >> 12;
+    let idx = (phys - pool_phys_base) >> 12;
     if idx < 0 || idx >= MAX_TABLES {
         return -1;
     }
@@ -123,8 +123,8 @@ fn child_table_index(pool_phys_base: i64, pte: u64) -> i64 {
 }
 
 fn ensure_child_table(inout vmm: VmmPageTables, parent_table: i64, slot: i64, allow_user: i64) -> i64 {
-    let entry_pos: i64 = parent_table * ENTRIES_PER_TABLE + slot;
-    let existing: u64 = vmm.entries[entry_pos];
+    let entry_pos = parent_table * ENTRIES_PER_TABLE + slot;
+    let existing = vmm.entries[entry_pos];
     if (existing & pte_present()) != 0 {
         if (existing & pte_ps_2m()) != 0 {
             return -2; // Large page already occupies this PD slot
@@ -134,12 +134,12 @@ fn ensure_child_table(inout vmm: VmmPageTables, parent_table: i64, slot: i64, al
         }
         return child_table_index(vmm.pool_phys_base, existing);
     }
-    let child_idx: i64 = alloc_table(inout vmm);
+    let child_idx = alloc_table(inout vmm);
     if child_idx < 0 {
         return -1;
     }
-    let child_phys: u64 = (vmm.pool_phys_base + child_idx * PAGE_SIZE) as u64;
-    var flags: u64 = pte_present() | pte_writable();
+    let child_phys = (vmm.pool_phys_base + child_idx * PAGE_SIZE) as u64;
+    var flags = pte_present() | pte_writable();
     if allow_user != 0 {
         flags = flags | pte_user();
     }
@@ -176,28 +176,28 @@ export "C" fn fermix_vmm_clone_kernel(
     if dst_phys_base == kernel_vmm.pool_phys_base {
         return -1;
     }
-    if fermix_vmm_init(inout dst, dst_phys_base) != 0 {
+    if dst.inout.init(dst_phys_base) != 0 {
         return -1;
     }
-    let k_pdpt_t: i64 = child_table_index(kernel_vmm.pool_phys_base, kernel_vmm.entries[0]);
+    let k_pdpt_t = child_table_index(kernel_vmm.pool_phys_base, kernel_vmm.entries[0]);
     if k_pdpt_t < 0 {
         return -2;
     }
-    let k_pdpt0: u64 = kernel_vmm.entries[k_pdpt_t * ENTRIES_PER_TABLE];
+    let k_pdpt0 = kernel_vmm.entries[k_pdpt_t * ENTRIES_PER_TABLE];
     if (k_pdpt0 & pte_present()) == 0 {
         return -3;
     }
 
-    let dst_pdpt_t: i64 = alloc_table(inout dst);
+    let dst_pdpt_t = alloc_table(inout dst);
     if dst_pdpt_t < 0 {
         return -4;
     }
-    let dst_pdpt_phys: u64 = (dst.pool_phys_base + dst_pdpt_t * PAGE_SIZE) as u64;
+    let dst_pdpt_phys = (dst.pool_phys_base + dst_pdpt_t * PAGE_SIZE) as u64;
     // PML4[0] allows user traversal into PDPT[1..511]; PDPT[0] strips USER so
     // Ring-3 cannot access [0, 1 GiB) kernel space while Ring-0 syscalls can.
     dst.entries[0] = dst_pdpt_phys | pte_present() | pte_writable() | pte_user();
 
-    var shared_kernel_pd: u64 = k_pdpt0;
+    var shared_kernel_pd = k_pdpt0;
     if (shared_kernel_pd & pte_user()) != 0 {
         shared_kernel_pd = shared_kernel_pd ^ pte_user();
     }
@@ -209,7 +209,7 @@ export "C" fn fermix_vmm_map_4k(inout vmm: VmmPageTables, virt: i64, phys: i64, 
     if perm_mode == PERM_RWX_FORBIDDEN || perm_mode == PERM_USER_RWX_FORBIDDEN {
         return -3; // W^X violation rejected
     }
-    let leaf_flags: u64 = pte_flags_for_perm(perm_mode);
+    let leaf_flags = pte_flags_for_perm(perm_mode);
     if leaf_flags == 0 {
         return -4; // Unknown permission mode
     }
@@ -221,25 +221,25 @@ export "C" fn fermix_vmm_map_4k(inout vmm: VmmPageTables, virt: i64, phys: i64, 
         allow_user = 1;
     }
 
-    let pml4_i: i64 = (virt >> 39) & 511;
-    let pdpt_i: i64 = (virt >> 30) & 511;
-    let pd_i: i64 = (virt >> 21) & 511;
-    let pt_i: i64 = (virt >> 12) & 511;
+    let pml4_i = (virt >> 39) & 511;
+    let pdpt_i = (virt >> 30) & 511;
+    let pd_i = (virt >> 21) & 511;
+    let pt_i = (virt >> 12) & 511;
 
-    let pdpt_t: i64 = ensure_child_table(inout vmm, 0, pml4_i, allow_user);
+    let pdpt_t = vmm.inout.child_table(0, pml4_i, allow_user);
     if pdpt_t < 0 {
         return -5;
     }
-    let pd_t: i64 = ensure_child_table(inout vmm, pdpt_t, pdpt_i, allow_user);
+    let pd_t = vmm.inout.child_table(pdpt_t, pdpt_i, allow_user);
     if pd_t < 0 {
         return -6;
     }
-    let pt_t: i64 = ensure_child_table(inout vmm, pd_t, pd_i, allow_user);
+    let pt_t = vmm.inout.child_table(pd_t, pd_i, allow_user);
     if pt_t < 0 {
         return -7;
     }
 
-    let pt_pos: i64 = pt_t * ENTRIES_PER_TABLE + pt_i;
+    let pt_pos = pt_t * ENTRIES_PER_TABLE + pt_i;
     vmm.entries[pt_pos] = (phys as u64) | leaf_flags;
     return 0;
 }
@@ -248,7 +248,7 @@ export "C" fn fermix_vmm_map_2m(inout vmm: VmmPageTables, virt: i64, phys: i64, 
     if perm_mode == PERM_RWX_FORBIDDEN {
         return -3;
     }
-    let leaf_flags: u64 = pte_flags_for_perm(perm_mode);
+    let leaf_flags = pte_flags_for_perm(perm_mode);
     if leaf_flags == 0 {
         return -4;
     }
@@ -256,20 +256,20 @@ export "C" fn fermix_vmm_map_2m(inout vmm: VmmPageTables, virt: i64, phys: i64, 
         return -1;
     }
 
-    let pml4_i: i64 = (virt >> 39) & 511;
-    let pdpt_i: i64 = (virt >> 30) & 511;
-    let pd_i: i64 = (virt >> 21) & 511;
+    let pml4_i = (virt >> 39) & 511;
+    let pdpt_i = (virt >> 30) & 511;
+    let pd_i = (virt >> 21) & 511;
 
-    let pdpt_t: i64 = ensure_child_table(inout vmm, 0, pml4_i, 0);
+    let pdpt_t = vmm.inout.child_table(0, pml4_i, 0);
     if pdpt_t < 0 {
         return -5;
     }
-    let pd_t: i64 = ensure_child_table(inout vmm, pdpt_t, pdpt_i, 0);
+    let pd_t = vmm.inout.child_table(pdpt_t, pdpt_i, 0);
     if pd_t < 0 {
         return -6;
     }
 
-    let pd_pos: i64 = pd_t * ENTRIES_PER_TABLE + pd_i;
+    let pd_pos = pd_t * ENTRIES_PER_TABLE + pd_i;
     vmm.entries[pd_pos] = (phys as u64) | leaf_flags | pte_ps_2m();
     return 0;
 }
@@ -278,29 +278,29 @@ export "C" fn fermix_vmm_unmap_4k(inout vmm: VmmPageTables, virt: i64) -> i64 {
     if (virt & 4095) != 0 || virt < 0 {
         return -1;
     }
-    let pml4_i: i64 = (virt >> 39) & 511;
-    let pdpt_i: i64 = (virt >> 30) & 511;
-    let pd_i: i64 = (virt >> 21) & 511;
-    let pt_i: i64 = (virt >> 12) & 511;
+    let pml4_i = (virt >> 39) & 511;
+    let pdpt_i = (virt >> 30) & 511;
+    let pd_i = (virt >> 21) & 511;
+    let pt_i = (virt >> 12) & 511;
 
-    let pdpt_t: i64 = child_table_index(vmm.pool_phys_base, vmm.entries[pml4_i]);
+    let pdpt_t = child_table_index(vmm.pool_phys_base, vmm.entries[pml4_i]);
     if pdpt_t < 0 {
         return -1;
     }
-    let pd_t: i64 = child_table_index(vmm.pool_phys_base, vmm.entries[pdpt_t * ENTRIES_PER_TABLE + pdpt_i]);
+    let pd_t = child_table_index(vmm.pool_phys_base, vmm.entries[pdpt_t * ENTRIES_PER_TABLE + pdpt_i]);
     if pd_t < 0 {
         return -1;
     }
-    let pd_entry: u64 = vmm.entries[pd_t * ENTRIES_PER_TABLE + pd_i];
+    let pd_entry = vmm.entries[pd_t * ENTRIES_PER_TABLE + pd_i];
     if (pd_entry & pte_present()) == 0 || (pd_entry & pte_ps_2m()) != 0 {
         return -1;
     }
-    let pt_t: i64 = child_table_index(vmm.pool_phys_base, pd_entry);
+    let pt_t = child_table_index(vmm.pool_phys_base, pd_entry);
     if pt_t < 0 {
         return -1;
     }
-    let pt_pos: i64 = pt_t * ENTRIES_PER_TABLE + pt_i;
-    let leaf: u64 = vmm.entries[pt_pos];
+    let pt_pos = pt_t * ENTRIES_PER_TABLE + pt_i;
+    let leaf = vmm.entries[pt_pos];
     if (leaf & pte_present()) == 0 {
         return -1;
     }
@@ -312,36 +312,36 @@ export "C" fn fermix_vmm_translate(inout vmm: VmmPageTables, virt: i64) -> i64 {
     if virt < 0 {
         return -1;
     }
-    let pml4_i: i64 = (virt >> 39) & 511;
-    let pdpt_i: i64 = (virt >> 30) & 511;
-    let pd_i: i64 = (virt >> 21) & 511;
-    let pt_i: i64 = (virt >> 12) & 511;
+    let pml4_i = (virt >> 39) & 511;
+    let pdpt_i = (virt >> 30) & 511;
+    let pd_i = (virt >> 21) & 511;
+    let pt_i = (virt >> 12) & 511;
 
-    let pdpt_t: i64 = child_table_index(vmm.pool_phys_base, vmm.entries[pml4_i]);
+    let pdpt_t = child_table_index(vmm.pool_phys_base, vmm.entries[pml4_i]);
     if pdpt_t < 0 {
         return -1;
     }
-    let pd_t: i64 = child_table_index(vmm.pool_phys_base, vmm.entries[pdpt_t * ENTRIES_PER_TABLE + pdpt_i]);
+    let pd_t = child_table_index(vmm.pool_phys_base, vmm.entries[pdpt_t * ENTRIES_PER_TABLE + pdpt_i]);
     if pd_t < 0 {
         return -1;
     }
-    let pd_entry: u64 = vmm.entries[pd_t * ENTRIES_PER_TABLE + pd_i];
+    let pd_entry = vmm.entries[pd_t * ENTRIES_PER_TABLE + pd_i];
     if (pd_entry & pte_present()) == 0 {
         return -1;
     }
     if (pd_entry & pte_ps_2m()) != 0 {
-        let base_2m: i64 = (pd_entry & pte_addr_mask()) as i64;
+        let base_2m = (pd_entry & pte_addr_mask()) as i64;
         return base_2m + (virt & (PAGE_2M - 1));
     }
-    let pt_t: i64 = child_table_index(vmm.pool_phys_base, pd_entry);
+    let pt_t = child_table_index(vmm.pool_phys_base, pd_entry);
     if pt_t < 0 {
         return -1;
     }
-    let leaf: u64 = vmm.entries[pt_t * ENTRIES_PER_TABLE + pt_i];
+    let leaf = vmm.entries[pt_t * ENTRIES_PER_TABLE + pt_i];
     if (leaf & pte_present()) == 0 {
         return -1;
     }
-    let base_4k: i64 = (leaf & pte_addr_mask()) as i64;
+    let base_4k = (leaf & pte_addr_mask()) as i64;
     return base_4k + (virt & 4095);
 }
 
@@ -349,27 +349,27 @@ export "C" fn fermix_vmm_get_pte(inout vmm: VmmPageTables, virt: i64) -> u64 {
     if virt < 0 {
         return 0;
     }
-    let pml4_i: i64 = (virt >> 39) & 511;
-    let pdpt_i: i64 = (virt >> 30) & 511;
-    let pd_i: i64 = (virt >> 21) & 511;
-    let pt_i: i64 = (virt >> 12) & 511;
+    let pml4_i = (virt >> 39) & 511;
+    let pdpt_i = (virt >> 30) & 511;
+    let pd_i = (virt >> 21) & 511;
+    let pt_i = (virt >> 12) & 511;
 
-    let pdpt_t: i64 = child_table_index(vmm.pool_phys_base, vmm.entries[pml4_i]);
+    let pdpt_t = child_table_index(vmm.pool_phys_base, vmm.entries[pml4_i]);
     if pdpt_t < 0 {
         return 0;
     }
-    let pd_t: i64 = child_table_index(vmm.pool_phys_base, vmm.entries[pdpt_t * ENTRIES_PER_TABLE + pdpt_i]);
+    let pd_t = child_table_index(vmm.pool_phys_base, vmm.entries[pdpt_t * ENTRIES_PER_TABLE + pdpt_i]);
     if pd_t < 0 {
         return 0;
     }
-    let pd_entry: u64 = vmm.entries[pd_t * ENTRIES_PER_TABLE + pd_i];
+    let pd_entry = vmm.entries[pd_t * ENTRIES_PER_TABLE + pd_i];
     if (pd_entry & pte_present()) == 0 {
         return 0;
     }
     if (pd_entry & pte_ps_2m()) != 0 {
         return pd_entry;
     }
-    let pt_t: i64 = child_table_index(vmm.pool_phys_base, pd_entry);
+    let pt_t = child_table_index(vmm.pool_phys_base, pd_entry);
     if pt_t < 0 {
         return 0;
     }
@@ -382,29 +382,29 @@ export "C" fn fermix_vmm_verify_isolated(
     inout kernel_vmm: VmmPageTables,
     user_va: i64
 ) -> i64 {
-    let cr3_a: i64 = proc_a.pool_phys_base;
-    let cr3_b: i64 = proc_b.pool_phys_base;
-    let cr3_k: i64 = kernel_vmm.pool_phys_base;
+    let cr3_a = proc_a.pool_phys_base;
+    let cr3_b = proc_b.pool_phys_base;
+    let cr3_k = kernel_vmm.pool_phys_base;
     if cr3_a <= 0 || cr3_b <= 0 || cr3_k <= 0 {
         return -1;
     }
     if cr3_a == cr3_b || cr3_a == cr3_k || cr3_b == cr3_k {
         return -2;
     }
-    let pa_a: i64 = fermix_vmm_translate(inout proc_a, user_va);
-    let pa_b: i64 = fermix_vmm_translate(inout proc_b, user_va);
+    let pa_a = proc_a.inout.translate(user_va);
+    let pa_b = proc_b.inout.translate(user_va);
     if pa_a < 0 || pa_b < 0 {
         return -3;
     }
     if pa_a == pa_b {
         return -4;
     }
-    let p: u64 = pte_present();
-    let w: u64 = pte_writable();
-    let u: u64 = pte_user();
-    let nx: u64 = pte_nx();
-    let pte_a: u64 = fermix_vmm_get_pte(inout proc_a, user_va);
-    let pte_b: u64 = fermix_vmm_get_pte(inout proc_b, user_va);
+    let p = pte_present();
+    let w = pte_writable();
+    let u = pte_user();
+    let nx = pte_nx();
+    let pte_a = proc_a.inout.get_pte(user_va);
+    let pte_b = proc_b.inout.get_pte(user_va);
     if (pte_a & p) == 0 || (pte_a & u) == 0 || (pte_b & p) == 0 || (pte_b & u) == 0 {
         return -5;
     }
@@ -413,55 +413,55 @@ export "C" fn fermix_vmm_verify_isolated(
         return -6;
     }
     // Kernel address space must not map this isolated user VA.
-    if fermix_vmm_translate(inout kernel_vmm, user_va) >= 0 {
+    if kernel_vmm.inout.translate(user_va) >= 0 {
         return -7;
     }
     return 0;
 }
 
 export "C" fn fermix_vmm_verify_wx(inout vmm: VmmPageTables, text_va: i64, rodata_va: i64, data_va: i64, test_va: i64, test_pa: i64) -> i64 {
-    let p: u64 = pte_present();
-    let w: u64 = pte_writable();
-    let nx: u64 = pte_nx();
+    let p = pte_present();
+    let w = pte_writable();
+    let nx = pte_nx();
 
     // 1. Verify .text is RX (Present=1, Writable=0, NX=0)
-    let text_pte: u64 = fermix_vmm_get_pte(inout vmm, text_va);
+    let text_pte = vmm.inout.get_pte(text_va);
     if (text_pte & p) == 0 || (text_pte & w) != 0 || (text_pte & nx) != 0 {
         return -10;
     }
 
     // 2. Verify .rodata is RO+NX (Present=1, Writable=0, NX=1)
-    let ro_pte: u64 = fermix_vmm_get_pte(inout vmm, rodata_va);
+    let ro_pte = vmm.inout.get_pte(rodata_va);
     if (ro_pte & p) == 0 || (ro_pte & w) != 0 || (ro_pte & nx) == 0 {
         return -11;
     }
 
     // 3. Verify .data/stack is RW+NX (Present=1, Writable=1, NX=1)
-    let data_pte: u64 = fermix_vmm_get_pte(inout vmm, data_va);
+    let data_pte = vmm.inout.get_pte(data_va);
     if (data_pte & p) == 0 || (data_pte & w) == 0 || (data_pte & nx) == 0 {
         return -12;
     }
 
     // 4. Verify W^X violation (RWX) is rejected with -3
-    if fermix_vmm_map_4k(inout vmm, test_va, test_pa, PERM_RWX_FORBIDDEN) != -3 {
+    if vmm.inout.map_4k(test_va, test_pa, PERM_RWX_FORBIDDEN) != -3 {
         return -13;
     }
 
     // 5. Dynamic map -> translate -> verify flags -> unmap -> translate (-1)
-    if fermix_vmm_map_4k(inout vmm, test_va, test_pa, PERM_RW_NX) != 0 {
+    if vmm.inout.map_4k(test_va, test_pa, PERM_RW_NX) != 0 {
         return -14;
     }
-    if fermix_vmm_translate(inout vmm, test_va + 123) != test_pa + 123 {
+    if vmm.inout.translate(test_va + 123) != test_pa + 123 {
         return -15;
     }
-    let dyn_pte: u64 = fermix_vmm_get_pte(inout vmm, test_va);
+    let dyn_pte = vmm.inout.get_pte(test_va);
     if (dyn_pte & p) == 0 || (dyn_pte & w) == 0 || (dyn_pte & nx) == 0 {
         return -16;
     }
-    if fermix_vmm_unmap_4k(inout vmm, test_va) != test_pa {
+    if vmm.inout.unmap_4k(test_va) != test_pa {
         return -17;
     }
-    if fermix_vmm_translate(inout vmm, test_va) != -1 {
+    if vmm.inout.translate(test_va) != -1 {
         return -18;
     }
 

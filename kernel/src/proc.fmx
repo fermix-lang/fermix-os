@@ -97,7 +97,7 @@ fn find_free_cap_slot(inout pm: ProcessManager, pid: i64) -> i64 {
 fn clear_proc_caps(inout pm: ProcessManager, pid: i64) {
     var s: i64 = 0;
     while s < PROC_CAP_SLOTS {
-        let idx: i64 = cap_flat_index(pid, s);
+        let idx = cap_flat_index(pid, s);
         if pm.cap_in_use[idx] != 0 {
             pm.cap_in_use[idx] = 0;
             pm.cap_kind[idx] = CAP_KIND_NONE;
@@ -208,7 +208,7 @@ export "C" fn fermix_proc_spawn(
             pm.user_rsp[pid] = user_rsp;
             pm.exit_code[pid] = 0;
             pm.domain_kind[pid] = domain_kind;
-            clear_proc_caps(inout pm, pid);
+            pm.inout.caps(pid);
             pm.spawn_count = pm.spawn_count + 1;
             return pid;
         }
@@ -230,11 +230,11 @@ export "C" fn fermix_proc_cap_mint(
     if kind == CAP_KIND_NONE {
         return PROC_ERR_BAD_KIND;
     }
-    let s: i64 = find_free_cap_slot(inout pm, pid);
+    let s = pm.inout.slot(pid);
     if s < 0 {
         return PROC_ERR_FULL;
     }
-    let idx: i64 = cap_flat_index(pid, s);
+    let idx = cap_flat_index(pid, s);
     pm.cap_in_use[idx] = 1;
     pm.cap_kind[idx] = kind;
     pm.cap_obj_id[idx] = obj_id;
@@ -257,19 +257,19 @@ export "C" fn fermix_proc_cap_attenuate(
     if pm.state[pid] == PROC_UNUSED || pm.state[pid] == PROC_ZOMBIE {
         return PROC_ERR_REVOKED;
     }
-    let src_idx: i64 = cap_flat_index(pid, src_slot);
+    let src_idx = cap_flat_index(pid, src_slot);
     if pm.cap_in_use[src_idx] == 0 || pm.cap_generation[src_idx] != src_gen {
         return PROC_ERR_REVOKED;
     }
-    let cur_r: u32 = pm.cap_rights[src_idx];
+    let cur_r = pm.cap_rights[src_idx];
     if (new_rights & cur_r) != new_rights {
         return PROC_ERR_AMPLIFY;
     }
-    let dst_slot: i64 = find_free_cap_slot(inout pm, pid);
+    let dst_slot = pm.inout.slot(pid);
     if dst_slot < 0 {
         return PROC_ERR_FULL;
     }
-    let dst_idx: i64 = cap_flat_index(pid, dst_slot);
+    let dst_idx = cap_flat_index(pid, dst_slot);
     pm.cap_in_use[dst_idx] = 1;
     pm.cap_kind[dst_idx] = pm.cap_kind[src_idx];
     pm.cap_obj_id[dst_idx] = pm.cap_obj_id[src_idx];
@@ -303,22 +303,22 @@ export "C" fn fermix_proc_cap_grant(
     if pm.parent_pid[child_pid] != parent_pid {
         return PROC_ERR_NOT_CHILD;
     }
-    let src_idx: i64 = cap_flat_index(parent_pid, parent_slot);
+    let src_idx = cap_flat_index(parent_pid, parent_slot);
     if pm.cap_in_use[src_idx] == 0 || pm.cap_generation[src_idx] != parent_gen {
         return PROC_ERR_REVOKED;
     }
-    let parent_r: u32 = pm.cap_rights[src_idx];
+    let parent_r = pm.cap_rights[src_idx];
     if (parent_r & RIGHT_DELEGATE) == 0 {
         return PROC_ERR_DENIED;
     }
     if (attenuated_rights & parent_r) != attenuated_rights {
         return PROC_ERR_AMPLIFY;
     }
-    let child_slot: i64 = find_free_cap_slot(inout pm, child_pid);
+    let child_slot = pm.inout.slot(child_pid);
     if child_slot < 0 {
         return PROC_ERR_FULL;
     }
-    let dst_idx: i64 = cap_flat_index(child_pid, child_slot);
+    let dst_idx = cap_flat_index(child_pid, child_slot);
     pm.cap_in_use[dst_idx] = 1;
     pm.cap_kind[dst_idx] = pm.cap_kind[src_idx];
     pm.cap_obj_id[dst_idx] = pm.cap_obj_id[src_idx];
@@ -348,7 +348,7 @@ export "C" fn fermix_proc_cap_check(
     if pm.state[pid] == PROC_UNUSED || pm.state[pid] == PROC_ZOMBIE {
         return PROC_ERR_REVOKED;
     }
-    let idx: i64 = cap_flat_index(pid, slot);
+    let idx = cap_flat_index(pid, slot);
     if pm.cap_in_use[idx] == 0 || pm.cap_generation[idx] != handle_gen {
         return PROC_ERR_REVOKED;
     }
@@ -365,7 +365,7 @@ export "C" fn fermix_proc_cap_revoke(inout pm: ProcessManager, pid: i64, slot: i
     if pid < 0 || pid >= MAX_PROCS || slot < 0 || slot >= PROC_CAP_SLOTS {
         return PROC_ERR_INVALID;
     }
-    let idx: i64 = cap_flat_index(pid, slot);
+    let idx = cap_flat_index(pid, slot);
     if pm.cap_in_use[idx] == 0 {
         return PROC_ERR_REVOKED;
     }
@@ -387,22 +387,22 @@ export "C" fn fermix_proc_ipc_send(
     cap_gen: u32,
     payload: u64
 ) -> i64 {
-    let rc: i64 = fermix_proc_cap_check(inout pm, sender_pid, cap_slot, cap_gen, CAP_KIND_IPC, RIGHT_WRITE);
+    let rc = pm.inout.cap_check(sender_pid, cap_slot, cap_gen, CAP_KIND_IPC, RIGHT_WRITE);
     if rc != PROC_OK {
         return rc;
     }
-    let idx: i64 = cap_flat_index(sender_pid, cap_slot);
-    let chan_id: i64 = pm.cap_obj_id[idx] as i64;
+    let idx = cap_flat_index(sender_pid, cap_slot);
+    let chan_id = pm.cap_obj_id[idx] as i64;
     if chan_id < 0 || chan_id >= MAX_IPC_CHANNELS {
         return PROC_ERR_INVALID;
     }
     if pm.ipc_count[chan_id] >= IPC_RING_CAP {
         return PROC_ERR_IPC_FULL;
     }
-    let pos: i64 = chan_id * IPC_RING_CAP + pm.ipc_tail[chan_id];
+    let pos = chan_id * IPC_RING_CAP + pm.ipc_tail[chan_id];
     pm.ipc_buf[pos] = payload;
     pm.ipc_sender[pos] = sender_pid;
-    var next_tail: i64 = pm.ipc_tail[chan_id] + 1;
+    var next_tail = pm.ipc_tail[chan_id] + 1;
     if next_tail >= IPC_RING_CAP {
         next_tail = 0;
     }
@@ -419,22 +419,22 @@ export "C" fn fermix_proc_ipc_recv(
     cap_gen: u32,
     inout out_payload: u64
 ) -> i64 {
-    let rc: i64 = fermix_proc_cap_check(inout pm, receiver_pid, cap_slot, cap_gen, CAP_KIND_IPC, RIGHT_READ);
+    let rc = pm.inout.cap_check(receiver_pid, cap_slot, cap_gen, CAP_KIND_IPC, RIGHT_READ);
     if rc != PROC_OK {
         return rc;
     }
-    let idx: i64 = cap_flat_index(receiver_pid, cap_slot);
-    let chan_id: i64 = pm.cap_obj_id[idx] as i64;
+    let idx = cap_flat_index(receiver_pid, cap_slot);
+    let chan_id = pm.cap_obj_id[idx] as i64;
     if chan_id < 0 || chan_id >= MAX_IPC_CHANNELS {
         return PROC_ERR_INVALID;
     }
     if pm.ipc_count[chan_id] <= 0 {
         return PROC_ERR_IPC_EMPTY;
     }
-    let pos: i64 = chan_id * IPC_RING_CAP + pm.ipc_head[chan_id];
+    let pos = chan_id * IPC_RING_CAP + pm.ipc_head[chan_id];
     out_payload = pm.ipc_buf[pos];
-    let sender: i64 = pm.ipc_sender[pos];
-    var next_head: i64 = pm.ipc_head[chan_id] + 1;
+    let sender = pm.ipc_sender[pos];
+    var next_head = pm.ipc_head[chan_id] + 1;
     if next_head >= IPC_RING_CAP {
         next_head = 0;
     }
@@ -452,13 +452,13 @@ export "C" fn fermix_proc_switch(inout pm: ProcessManager, next_pid: i64) -> i64
     if pm.state[next_pid] != PROC_READY && pm.state[next_pid] != PROC_RUNNING {
         return PROC_ERR_INVALID;
     }
-    let cur: i64 = pm.current_pid;
+    let cur = pm.current_pid;
     if cur >= 0 && cur < MAX_PROCS && cur != next_pid && pm.state[cur] == PROC_RUNNING {
         pm.state[cur] = PROC_READY;
     }
     pm.state[next_pid] = PROC_RUNNING;
     pm.current_pid = next_pid;
-    let next_cr3: i64 = pm.cr3_phys[next_pid];
+    let next_cr3 = pm.cr3_phys[next_pid];
     if next_cr3 != pm.active_cr3 {
         pm.active_cr3 = next_cr3;
         pm.cr3_switch_count = pm.cr3_switch_count + 1;
@@ -476,7 +476,7 @@ export "C" fn fermix_proc_exit(inout pm: ProcessManager, pid: i64, code: i64) ->
     pm.exit_code[pid] = code;
     pm.state[pid] = PROC_ZOMBIE;
     // Deterministic Drop: revoke all capabilities held by the exiting process.
-    clear_proc_caps(inout pm, pid);
+    pm.inout.caps(pid);
     pm.exit_count = pm.exit_count + 1;
     return PROC_OK;
 }
@@ -567,125 +567,125 @@ export "C" fn fermix_proc_ipc_recv_count(inout pm: ProcessManager) -> i64 {
 // and exit/wait reaping.
 export "C" fn fermix_proc_self_test() -> i64 {
     var pm: ProcessManager = @zeroed();
-    if fermix_proc_init(inout pm, 0x100000) != PROC_OK {
+    if pm.inout.init(0x100000) != PROC_OK {
         return -10;
     }
 
     // Parent (PID 0) holds two capabilities:
     //   slot 0: IPC chan 0 (READ | WRITE | DELEGATE)
     //   slot 1: IPC chan 1 (READ | WRITE | DELEGATE) — NEVER granted to children!
-    let p_ipc0: i64 = fermix_proc_cap_mint(inout pm, 0, CAP_KIND_IPC, 0, RIGHT_READ | RIGHT_WRITE | RIGHT_DELEGATE);
-    let p_ipc1: i64 = fermix_proc_cap_mint(inout pm, 0, CAP_KIND_IPC, 1, RIGHT_READ | RIGHT_WRITE | RIGHT_DELEGATE);
+    let p_ipc0 = pm.inout.cap_mint(0, CAP_KIND_IPC, 0, RIGHT_READ | RIGHT_WRITE | RIGHT_DELEGATE);
+    let p_ipc1 = pm.inout.cap_mint(0, CAP_KIND_IPC, 1, RIGHT_READ | RIGHT_WRITE | RIGHT_DELEGATE);
     if p_ipc0 != 0 || p_ipc1 != 1 {
         return -11;
     }
-    let p_gen0: u32 = fermix_proc_cap_gen(inout pm, 0, p_ipc0);
+    let p_gen0 = pm.inout.cap_gen(0, p_ipc0);
 
     // Reject spawning with kernel CR3 (must have independent PML4).
-    if fermix_proc_spawn(inout pm, 0, 1, 0x100000, 0x40000000, 0x40002FF0, 1) != PROC_ERR_DUP_CR3 {
+    if pm.inout.proc_spawn(0, 1, 0x100000, 0x40000000, 0x40002FF0, 1) != PROC_ERR_DUP_CR3 {
         return -12;
     }
 
     // Spawn Proc A and Proc B with distinct CR3s at the same user VAs.
-    let pid_a: i64 = fermix_proc_spawn(inout pm, 0, 1, 0x200000, 0x40000000, 0x40002FF0, 1);
-    let pid_b: i64 = fermix_proc_spawn(inout pm, 0, 2, 0x300000, 0x40000000, 0x40002FF0, 1);
+    let pid_a = pm.inout.proc_spawn(0, 1, 0x200000, 0x40000000, 0x40002FF0, 1);
+    let pid_b = pm.inout.proc_spawn(0, 2, 0x300000, 0x40000000, 0x40002FF0, 1);
     if pid_a != 1 || pid_b != 2 {
         return -13;
     }
     // Reject duplicate CR3 matching Proc A.
-    if fermix_proc_spawn(inout pm, 0, 3, 0x200000, 0x40000000, 0x40002FF0, 1) != PROC_ERR_DUP_CR3 {
+    if pm.inout.proc_spawn(0, 3, 0x200000, 0x40000000, 0x40002FF0, 1) != PROC_ERR_DUP_CR3 {
         return -14;
     }
     // Zero-ambient-inheritance check: despite parent holding 2 caps, children start with 0!
-    if fermix_proc_cap_count(inout pm, pid_a) != 0 || fermix_proc_cap_count(inout pm, pid_b) != 0 {
+    if pm.inout.cap_count(pid_a) != 0 || pm.inout.cap_count(pid_b) != 0 {
         return -15;
     }
-    if fermix_proc_cap_check(inout pm, pid_a, 0, 1, CAP_KIND_IPC, RIGHT_READ) != PROC_ERR_REVOKED {
+    if pm.inout.cap_check(pid_a, 0, 1, CAP_KIND_IPC, RIGHT_READ) != PROC_ERR_REVOKED {
         return -16;
     }
-    if fermix_proc_cap_check(inout pm, pid_a, 1, 1, CAP_KIND_IPC, RIGHT_READ) != PROC_ERR_REVOKED {
+    if pm.inout.cap_check(pid_a, 1, 1, CAP_KIND_IPC, RIGHT_READ) != PROC_ERR_REVOKED {
         return -17;
     }
 
     // Reject rights amplification during parent->child grant (RIGHT_EXEC not held by parent).
-    if fermix_proc_cap_grant(inout pm, 0, p_ipc0, p_gen0, pid_a, RIGHT_WRITE | RIGHT_EXEC) != PROC_ERR_AMPLIFY {
+    if pm.inout.cap_grant(0, p_ipc0, p_gen0, pid_a, RIGHT_WRITE | RIGHT_EXEC) != PROC_ERR_AMPLIFY {
         return -18;
     }
 
     // Explicitly grant attenuated capabilities:
     //   Proc A gets IPC chan 0 with RIGHT_WRITE only
     //   Proc B gets IPC chan 0 with RIGHT_READ only
-    let slot_a: i64 = fermix_proc_cap_grant(inout pm, 0, p_ipc0, p_gen0, pid_a, RIGHT_WRITE);
-    let slot_b: i64 = fermix_proc_cap_grant(inout pm, 0, p_ipc0, p_gen0, pid_b, RIGHT_READ);
+    let slot_a = pm.inout.cap_grant(0, p_ipc0, p_gen0, pid_a, RIGHT_WRITE);
+    let slot_b = pm.inout.cap_grant(0, p_ipc0, p_gen0, pid_b, RIGHT_READ);
     if slot_a != 0 || slot_b != 0 {
         return -19;
     }
-    let gen_a: u32 = fermix_proc_cap_gen(inout pm, pid_a, slot_a);
-    let gen_b: u32 = fermix_proc_cap_gen(inout pm, pid_b, slot_b);
+    let gen_a = pm.inout.cap_gen(pid_a, slot_a);
+    let gen_b = pm.inout.cap_gen(pid_b, slot_b);
 
     // Ungranted parent slot 1 remains inaccessible to both children.
-    if fermix_proc_ipc_send(inout pm, pid_a, 1, 1, 0xBAD) != PROC_ERR_REVOKED {
+    if pm.inout.ipc_send(pid_a, 1, 1, 0xBAD) != PROC_ERR_REVOKED {
         return -20;
     }
     // Attenuated rights enforced: Proc B cannot SEND with READ-only cap; wrong gen rejected.
-    if fermix_proc_ipc_send(inout pm, pid_b, slot_b, gen_b, 0xDEAD) != PROC_ERR_DENIED {
+    if pm.inout.ipc_send(pid_b, slot_b, gen_b, 0xDEAD) != PROC_ERR_DENIED {
         return -21;
     }
-    if fermix_proc_ipc_send(inout pm, pid_a, slot_a, gen_a + 1, 0xDEAD) != PROC_ERR_REVOKED {
+    if pm.inout.ipc_send(pid_a, slot_a, gen_a + 1, 0xDEAD) != PROC_ERR_REVOKED {
         return -22;
     }
 
     // Switch CR3: 0 -> A -> B -> 0.
-    if fermix_proc_switch(inout pm, pid_a) != 0x200000 {
+    if pm.inout.switch(pid_a) != 0x200000 {
         return -23;
     }
-    if fermix_proc_ipc_send(inout pm, pid_a, slot_a, gen_a, 0xCAFE0001) != PROC_OK {
+    if pm.inout.ipc_send(pid_a, slot_a, gen_a, 0xCAFE0001) != PROC_OK {
         return -24;
     }
-    if fermix_proc_switch(inout pm, pid_b) != 0x300000 {
+    if pm.inout.switch(pid_b) != 0x300000 {
         return -25;
     }
     var got_msg: u64 = 0;
-    if fermix_proc_ipc_recv(inout pm, pid_b, slot_b, gen_b, inout got_msg) != pid_a || got_msg != 0xCAFE0001 {
+    if pm.inout.ipc_recv(pid_b, slot_b, gen_b, inout got_msg) != pid_a || got_msg != 0xCAFE0001 {
         return -26;
     }
 
     // Wait on running child must fail with PROC_ERR_NOT_ZOMBIE.
     var st: i64 = 0;
-    if fermix_proc_wait(inout pm, 0, pid_a, inout st) != PROC_ERR_NOT_ZOMBIE {
+    if pm.inout.wait(0, pid_a, inout st) != PROC_ERR_NOT_ZOMBIE {
         return -27;
     }
 
     // Exit Proc A (code 41): caps deterministically revoked, wait reaps code 41.
-    if fermix_proc_exit(inout pm, pid_a, 41) != PROC_OK {
+    if pm.inout.exit(pid_a, 41) != PROC_OK {
         return -28;
     }
-    if fermix_proc_cap_count(inout pm, pid_a) != 0 {
+    if pm.inout.cap_count(pid_a) != 0 {
         return -29;
     }
-    if fermix_proc_cap_check(inout pm, pid_a, slot_a, gen_a, CAP_KIND_IPC, RIGHT_WRITE) != PROC_ERR_REVOKED {
+    if pm.inout.cap_check(pid_a, slot_a, gen_a, CAP_KIND_IPC, RIGHT_WRITE) != PROC_ERR_REVOKED {
         return -30;
     }
-    if fermix_proc_exit(inout pm, pid_b, 42) != PROC_OK {
+    if pm.inout.exit(pid_b, 42) != PROC_OK {
         return -31;
     }
-    if fermix_proc_switch(inout pm, 0) != 0x100000 {
+    if pm.inout.switch(0) != 0x100000 {
         return -32;
     }
 
     var st_a: i64 = 0;
     var st_b: i64 = 0;
-    if fermix_proc_wait(inout pm, 0, pid_a, inout st_a) != PROC_OK || st_a != 41 {
+    if pm.inout.wait(0, pid_a, inout st_a) != PROC_OK || st_a != 41 {
         return -33;
     }
-    if fermix_proc_wait(inout pm, 0, pid_b, inout st_b) != PROC_OK || st_b != 42 {
+    if pm.inout.wait(0, pid_b, inout st_b) != PROC_OK || st_b != 42 {
         return -34;
     }
     // Second wait on already-reaped child must fail.
-    if fermix_proc_wait(inout pm, 0, pid_a, inout st_a) != PROC_ERR_INVALID {
+    if pm.inout.wait(0, pid_a, inout st_a) != PROC_ERR_INVALID {
         return -35;
     }
-    if fermix_proc_reaped(inout pm) != 2 || fermix_proc_cr3_switches(inout pm) != 3 {
+    if pm.inout.reaped() != 2 || pm.inout.cr3_switches() != 3 {
         return -36;
     }
     return PROC_OK;

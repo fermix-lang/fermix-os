@@ -81,7 +81,7 @@ fn build_summary(inout s: KernelScheduler) -> SchedSummary {
 }
 
 fn apply_next_cr3(inout s: KernelScheduler, next_tid: i64) {
-    let next_cr3: i64 = s.cr3[next_tid];
+    let next_cr3 = s.cr3[next_tid];
     if next_cr3 > 0 && next_cr3 != s.active_cr3 {
         s.active_cr3 = next_cr3;
         s.cr3_switch_count = s.cr3_switch_count + 1;
@@ -186,7 +186,7 @@ export "C" fn fermix_sched_on_tick(inout s: KernelScheduler) -> i64 {
 export "C" fn fermix_sched_pick_next(inout s: KernelScheduler) -> i64 {
     var offset: i64 = 1;
     while offset <= MAX_THREADS {
-        var cand: i64 = s.current_tid + offset;
+        var cand = s.current_tid + offset;
         if cand >= MAX_THREADS {
             cand = cand - MAX_THREADS;
         }
@@ -203,8 +203,8 @@ export "C" fn fermix_sched_pick_next(inout s: KernelScheduler) -> i64 {
 
 export "C" fn fermix_sched_yield(inout s: KernelScheduler) -> i64 {
     s.yield_count = s.yield_count + 1;
-    let cur: i64 = s.current_tid;
-    let next: i64 = fermix_sched_pick_next(inout s);
+    let cur = s.current_tid;
+    let next = s.inout.pick_next();
     if next < 0 || next == cur {
         return cur;
     }
@@ -216,12 +216,12 @@ export "C" fn fermix_sched_yield(inout s: KernelScheduler) -> i64 {
     s.current_tid = next;
     s.quantum_elapsed = 0;
     s.switch_count = s.switch_count + 1;
-    apply_next_cr3(inout s, next);
+    s.inout.next_cr3(next);
     return next;
 }
 
 export "C" fn fermix_sched_exit_current(inout s: KernelScheduler) -> i64 {
-    let cur: i64 = s.current_tid;
+    let cur = s.current_tid;
     if cur <= 0 || cur >= MAX_THREADS {
         return -1;
     }
@@ -232,7 +232,7 @@ export "C" fn fermix_sched_exit_current(inout s: KernelScheduler) -> i64 {
             s.pending_workers = s.pending_workers - 1;
         }
     }
-    let next: i64 = fermix_sched_pick_next(inout s);
+    let next = s.inout.pick_next();
     if next < 0 {
         return -1;
     }
@@ -241,7 +241,7 @@ export "C" fn fermix_sched_exit_current(inout s: KernelScheduler) -> i64 {
     s.current_tid = next;
     s.quantum_elapsed = 0;
     s.switch_count = s.switch_count + 1;
-    apply_next_cr3(inout s, next);
+    s.inout.next_cr3(next);
     return next;
 }
 
@@ -303,7 +303,7 @@ export "C" fn fermix_sched_verify_interleaving(inout s: KernelScheduler, num_wor
     if num_workers <= 0 || num_workers >= MAX_THREADS || steps_per_worker <= 0 {
         return -1;
     }
-    let expected_total: i64 = num_workers * steps_per_worker;
+    let expected_total = num_workers * steps_per_worker;
     if s.trace_len != expected_total {
         return -2;
     }
@@ -326,7 +326,7 @@ export "C" fn fermix_sched_verify_interleaving(inout s: KernelScheduler, num_wor
         }
         w = w + 1;
     }
-    let summary: SchedSummary = build_summary(inout s);
+    let summary = s.inout.summary();
     if summary.ticks < expected_total {
         return -5;
     }
@@ -341,62 +341,62 @@ export "C" fn fermix_sched_verify_interleaving(inout s: KernelScheduler, num_wor
 
 export "C" fn fermix_sched_self_test() -> i64 {
     var s: KernelScheduler = @zeroed();
-    if fermix_sched_init(inout s, 2) != 0 {
+    if s.inout.init(2) != 0 {
         return -10;
     }
-    let t1: i64 = fermix_sched_spawn(inout s, 1);
-    let t2: i64 = fermix_sched_spawn(inout s, 1);
+    let t1 = s.inout.sched_spawn(1);
+    let t2 = s.inout.sched_spawn(1);
     if t1 != 1 || t2 != 2 {
         return -11;
     }
     // Verify per-thread CR3 tracking across round-robin switches
-    if fermix_sched_set_cr3(inout s, 0, 0x100000) != 0 {
+    if s.inout.set_cr3(0, 0x100000) != 0 {
         return -24;
     }
-    if fermix_sched_set_cr3(inout s, t1, 0x200000) != 0 || fermix_sched_set_cr3(inout s, t2, 0x300000) != 0 {
+    if s.inout.set_cr3(t1, 0x200000) != 0 || s.inout.set_cr3(t2, 0x300000) != 0 {
         return -25;
     }
     // Verify quantum tracking: tick 1 -> 0, tick 2 -> 1 (quantum expired)
-    if fermix_sched_on_tick(inout s) != 0 {
+    if s.inout.on_tick() != 0 {
         return -12;
     }
-    if fermix_sched_on_tick(inout s) != 1 {
+    if s.inout.on_tick() != 1 {
         return -13;
     }
     // Round-robin: 0 -> 1 -> 2 -> 0
-    if fermix_sched_yield(inout s) != 1 || fermix_sched_active_cr3(inout s) != 0x200000 {
+    if s.inout.sched_yield() != 1 || s.inout.active_cr3() != 0x200000 {
         return -14;
     }
-    if fermix_sched_record_work(inout s, 1) != 1 {
+    if s.inout.record_work(1) != 1 {
         return -15;
     }
-    let snap1: ThreadSnapshot = snapshot_thread(inout s, 1);
+    let snap1 = s.inout.thread(1);
     if snap1.tid != 1 || snap1.state != STATE_RUNNING || snap1.work_done != 1 {
         return -16;
     }
-    if fermix_sched_yield(inout s) != 2 || fermix_sched_active_cr3(inout s) != 0x300000 {
+    if s.inout.sched_yield() != 2 || s.inout.active_cr3() != 0x300000 {
         return -17;
     }
-    if fermix_sched_record_work(inout s, 2) != 1 {
+    if s.inout.record_work(2) != 1 {
         return -18;
     }
     // Exit thread 2 -> switches to 0, then yield -> 1, exit 1 -> switches to 0
-    if fermix_sched_exit_current(inout s) != 0 || fermix_sched_active_cr3(inout s) != 0x100000 {
+    if s.inout.exit_current() != 0 || s.inout.active_cr3() != 0x100000 {
         return -19;
     }
-    if fermix_sched_yield(inout s) != 1 || fermix_sched_active_cr3(inout s) != 0x200000 {
+    if s.inout.sched_yield() != 1 || s.inout.active_cr3() != 0x200000 {
         return -20;
     }
-    if fermix_sched_exit_current(inout s) != 0 || fermix_sched_active_cr3(inout s) != 0x100000 {
+    if s.inout.exit_current() != 0 || s.inout.active_cr3() != 0x100000 {
         return -21;
     }
-    if fermix_sched_cr3_switches(inout s) != 5 {
+    if s.inout.cr3_switches() != 5 {
         return -26;
     }
-    if fermix_sched_reap(inout s) != 2 {
+    if s.inout.reap() != 2 {
         return -22;
     }
-    if fermix_sched_verify_interleaving(inout s, 2, 1) != 0 {
+    if s.inout.verify_interleaving(2, 1) != 0 {
         return -23;
     }
     return 0;

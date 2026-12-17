@@ -83,22 +83,22 @@ pub resilient struct Elf64MultiPlan {
 
 @no_recursion
 fn read_u16_le(inout img: Elf64Image, off: i64) -> u64 {
-    let b0: u64 = img.bytes[off] as u64;
-    let b1: u64 = img.bytes[off + 1] as u64;
+    let b0 = img.bytes[off] as u64;
+    let b1 = img.bytes[off + 1] as u64;
     return b0 | (b1 << 8);
 }
 
 @no_recursion
 fn read_u32_le(inout img: Elf64Image, off: i64) -> u64 {
-    let lo: u64 = read_u16_le(inout img, off);
-    let hi: u64 = read_u16_le(inout img, off + 2);
+    let lo = read_u16_le(inout img, off);
+    let hi = read_u16_le(inout img, off + 2);
     return lo | (hi << 16);
 }
 
 @no_recursion
 fn read_u64_le(inout img: Elf64Image, off: i64) -> u64 {
-    let lo: u64 = read_u32_le(inout img, off);
-    let hi: u64 = read_u32_le(inout img, off + 4);
+    let lo = read_u32_le(inout img, off);
+    let hi = read_u32_le(inout img, off + 4);
     return lo | (hi << 32);
 }
 
@@ -139,8 +139,8 @@ fn classify_wx_perm(p_flags: u32) -> i64 {
 
 @no_recursion
 fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> i64 {
-    let a_end: u64 = a_start + a_len;
-    let b_end: u64 = b_start + b_len;
+    let a_end = a_start + a_len;
+    let b_end = b_start + b_len;
     if a_start < b_end && b_start < a_end {
         return 1;
     }
@@ -174,13 +174,13 @@ export "C" fn fermix_elf64_plan_static(
     inout img: Elf64Image,
     inout multi: Elf64MultiPlan
 ) -> i64 {
-    clear_multi_plan(inout multi);
+    multi.inout.multi_plan();
 
-    let img_len: i64 = img.len;
+    let img_len = img.len;
     if img_len < ELF_HDR_SIZE || img_len > ELF_MAX_BYTES {
         return ELF_ERR_SIZE;
     }
-    let img_len_u: u64 = img_len as u64;
+    let img_len_u = img_len as u64;
 
     // Magic: 0x7F 'E' 'L' 'F'
     if img.bytes[0] != 127 || img.bytes[1] != 69 || img.bytes[2] != 76 || img.bytes[3] != 70 {
@@ -191,32 +191,32 @@ export "C" fn fermix_elf64_plan_static(
         return ELF_ERR_CLASS_DATA;
     }
 
-    let e_type: u64 = read_u16_le(inout img, 16);
-    let e_machine: u64 = read_u16_le(inout img, 18);
+    let e_type = read_u16_le(inout img, 16);
+    let e_machine = read_u16_le(inout img, 18);
     if (e_type != ET_EXEC && e_type != ET_DYN) || e_machine != EM_X86_64 {
         return ELF_ERR_TYPE_MACHINE;
     }
 
-    let e_entry: u64 = read_u64_le(inout img, 24);
-    let e_phoff: u64 = read_u64_le(inout img, 32);
-    let e_phentsize: u64 = read_u16_le(inout img, 54);
-    let e_phnum: u64 = read_u16_le(inout img, 56);
+    let e_entry = read_u64_le(inout img, 24);
+    let e_phoff = read_u64_le(inout img, 32);
+    let e_phentsize = read_u16_le(inout img, 54);
+    let e_phnum = read_u16_le(inout img, 56);
 
     if e_phentsize != (ELF_PHDR_SIZE as u64) || e_phnum == 0 || e_phnum > (ELF_MAX_PHDRS as u64) {
         return ELF_ERR_PHDR_META;
     }
 
     // Overflow-safe PHDR table bounds validation.
-    let ph_table_bytes: u64 = e_phnum * (ELF_PHDR_SIZE as u64);
+    let ph_table_bytes = e_phnum * (ELF_PHDR_SIZE as u64);
     if e_phoff < (ELF_HDR_SIZE as u64) || e_phoff > img_len_u || ph_table_bytes > img_len_u - e_phoff {
         return ELF_ERR_PHDR_OOB;
     }
 
-    let phoff_i: i64 = e_phoff as i64;
-    let phnum_i: i64 = e_phnum as i64;
+    let phoff_i = e_phoff as i64;
+    let phnum_i = e_phnum as i64;
     var seg_count: i64 = 0;
     var entry_in_exec: i64 = 0;
-    var min_va: u64 = USER_VA_MAX;
+    var min_va = USER_VA_MAX;
     var max_va: u64 = 0;
 
     var i: i64 = 0;
@@ -224,17 +224,17 @@ export "C" fn fermix_elf64_plan_static(
         if i >= phnum_i {
             break;
         }
-        let base: i64 = phoff_i + i * ELF_PHDR_SIZE;
-        let p_type: u32 = read_u32_le(inout img, base) as u32;
+        let base = phoff_i + i * ELF_PHDR_SIZE;
+        let p_type = read_u32_le(inout img, base) as u32;
         if p_type == PT_LOAD {
-            let p_flags: u32 = read_u32_le(inout img, base + 4) as u32;
-            let p_offset: u64 = read_u64_le(inout img, base + 8);
-            let p_vaddr: u64 = read_u64_le(inout img, base + 16);
-            let p_filesz: u64 = read_u64_le(inout img, base + 32);
-            let p_memsz: u64 = read_u64_le(inout img, base + 40);
+            let p_flags = read_u32_le(inout img, base + 4) as u32;
+            let p_offset = read_u64_le(inout img, base + 8);
+            let p_vaddr = read_u64_le(inout img, base + 16);
+            let p_filesz = read_u64_le(inout img, base + 32);
+            let p_memsz = read_u64_le(inout img, base + 40);
 
             // Strict W^X enforcement: reject writable + executable ELF segments.
-            let perm: i64 = classify_wx_perm(p_flags);
+            let perm = classify_wx_perm(p_flags);
             if perm < 0 {
                 return perm;
             }
@@ -275,7 +275,7 @@ export "C" fn fermix_elf64_plan_static(
             if p_vaddr < min_va {
                 min_va = p_vaddr;
             }
-            let seg_end: u64 = p_vaddr + p_memsz;
+            let seg_end = p_vaddr + p_memsz;
             if seg_end > max_va {
                 max_va = seg_end;
             }
@@ -324,7 +324,7 @@ export "C" fn fermix_elf64_parse(
     plan.vmm_perm = 0;
 
     var multi: Elf64MultiPlan = @zeroed();
-    let rc: i64 = fermix_elf64_plan_static(inout img, inout multi);
+    let rc = img.inout.plan_static(inout multi);
     if rc != ELF_OK {
         return rc;
     }
@@ -336,8 +336,8 @@ export "C" fn fermix_elf64_parse(
         if i >= multi.seg_count {
             break;
         }
-        let va: u64 = multi.seg_vaddr[i];
-        let msz: u64 = multi.seg_memsz[i];
+        let va = multi.seg_vaddr[i];
+        let msz = multi.seg_memsz[i];
         if multi.entry_va >= va && multi.entry_va < va + msz {
             chosen = i;
             break;
@@ -418,10 +418,10 @@ export "C" fn fermix_elf64_self_test() -> i64 {
     var plan: Elf64LoadPlan = @zeroed();
 
     // 1. Valid 2-segment static ET_EXEC ELF64 (RX .text + RW-NX .data).
-    init_test_elf_header(inout img, ET_EXEC, 0x00400000, 64, 2, 256);
-    write_test_phdr(inout img, 64, PT_LOAD, PF_R | PF_X, 192, 0x00400000, 32, 4096);
-    write_test_phdr(inout img, 120, PT_LOAD, PF_R | PF_W, 224, 0x00401000, 16, 4096);
-    if fermix_elf64_plan_static(inout img, inout multi) != ELF_OK {
+    img.inout.elf_header(ET_EXEC, 0x00400000, 64, 2, 256);
+    img.inout.test_phdr(64, PT_LOAD, PF_R | PF_X, 192, 0x00400000, 32, 4096);
+    img.inout.test_phdr(120, PT_LOAD, PF_R | PF_W, 224, 0x00401000, 16, 4096);
+    if img.inout.plan_static(inout multi) != ELF_OK {
         return -101;
     }
     if multi.valid != 1 || multi.is_pie != 0 || multi.seg_count != 2 {
@@ -430,7 +430,7 @@ export "C" fn fermix_elf64_self_test() -> i64 {
     if multi.seg_vmm_perm[0] != PERM_USER_RX || multi.seg_vmm_perm[1] != PERM_USER_RW_NX {
         return -103;
     }
-    if fermix_elf64_parse(inout img, inout plan) != ELF_OK {
+    if img.inout.parse(inout plan) != ELF_OK {
         return -104;
     }
     if plan.valid != 1 || plan.entry_va != 0x00400000 || plan.vmm_perm != PERM_USER_RX {
@@ -438,46 +438,46 @@ export "C" fn fermix_elf64_self_test() -> i64 {
     }
 
     // 2. Valid ET_DYN (PIE) ELF64 image.
-    init_test_elf_header(inout img, ET_DYN, 0x00500000, 64, 1, 192);
-    write_test_phdr(inout img, 64, PT_LOAD, PF_R | PF_X, 128, 0x00500000, 32, 4096);
-    if fermix_elf64_plan_static(inout img, inout multi) != ELF_OK || multi.is_pie != 1 {
+    img.inout.elf_header(ET_DYN, 0x00500000, 64, 1, 192);
+    img.inout.test_phdr(64, PT_LOAD, PF_R | PF_X, 128, 0x00500000, 32, 4096);
+    if img.inout.plan_static(inout multi) != ELF_OK || multi.is_pie != 1 {
         return -106;
     }
 
     // 3. Bad magic rejection.
     img.bytes[0] = 0;
-    if fermix_elf64_plan_static(inout img, inout multi) != ELF_ERR_MAGIC {
+    if img.inout.plan_static(inout multi) != ELF_ERR_MAGIC {
         return -107;
     }
     img.bytes[0] = 127;
 
     // 4. Strict W^X violation rejection (PF_W | PF_X).
-    write_test_phdr(inout img, 64, PT_LOAD, PF_R | PF_W | PF_X, 128, 0x00500000, 32, 4096);
-    if fermix_elf64_plan_static(inout img, inout multi) != ELF_ERR_WX_VIOLATION {
+    img.inout.test_phdr(64, PT_LOAD, PF_R | PF_W | PF_X, 128, 0x00500000, 32, 4096);
+    if img.inout.plan_static(inout multi) != ELF_ERR_WX_VIOLATION {
         return -108;
     }
 
     // 5. Out-of-bounds PHDR table rejection (both > img.len and u64 wrap-around).
-    init_test_elf_header(inout img, ET_EXEC, 0x00400000, 200, 2, 256);
-    if fermix_elf64_plan_static(inout img, inout multi) != ELF_ERR_PHDR_OOB {
+    img.inout.elf_header(ET_EXEC, 0x00400000, 200, 2, 256);
+    if img.inout.plan_static(inout multi) != ELF_ERR_PHDR_OOB {
         return -109;
     }
-    init_test_elf_header(inout img, ET_EXEC, 0x00400000, 0xFFFFFFFFFFFFFFF0, 1, 256);
-    if fermix_elf64_plan_static(inout img, inout multi) != ELF_ERR_PHDR_OOB {
+    img.inout.elf_header(ET_EXEC, 0x00400000, 0xFFFFFFFFFFFFFFF0, 1, 256);
+    if img.inout.plan_static(inout multi) != ELF_ERR_PHDR_OOB {
         return -110;
     }
 
     // 6. Kernel-half address overlap rejection (>= 0x0000800000000000).
-    init_test_elf_header(inout img, ET_EXEC, 0xFFFF800000400000, 64, 1, 192);
-    write_test_phdr(inout img, 64, PT_LOAD, PF_R | PF_X, 128, 0xFFFF800000400000, 32, 4096);
-    if fermix_elf64_plan_static(inout img, inout multi) != ELF_ERR_KERNEL_OVERLAP {
+    img.inout.elf_header(ET_EXEC, 0xFFFF800000400000, 64, 1, 192);
+    img.inout.test_phdr(64, PT_LOAD, PF_R | PF_X, 128, 0xFFFF800000400000, 32, 4096);
+    if img.inout.plan_static(inout multi) != ELF_ERR_KERNEL_OVERLAP {
         return -111;
     }
 
     // 7. Segment file offset overflow rejection.
-    init_test_elf_header(inout img, ET_EXEC, 0x00400000, 64, 1, 192);
-    write_test_phdr(inout img, 64, PT_LOAD, PF_R | PF_X, 0xFFFFFFFFFFFFFFF0, 0x00400000, 32, 4096);
-    if fermix_elf64_plan_static(inout img, inout multi) != ELF_ERR_SEG_OOB {
+    img.inout.elf_header(ET_EXEC, 0x00400000, 64, 1, 192);
+    img.inout.test_phdr(64, PT_LOAD, PF_R | PF_X, 0xFFFFFFFFFFFFFFF0, 0x00400000, 32, 4096);
+    if img.inout.plan_static(inout multi) != ELF_ERR_SEG_OOB {
         return -112;
     }
 

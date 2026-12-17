@@ -626,8 +626,8 @@ fn read_le32(addr: usize) -> u32 using (FFI) {
 }
 
 fn read_le64(addr: usize) -> u64 using (FFI) {
-    let lo: u64 = read_le32(addr) as u64;
-    let hi: u64 = read_le32(addr + 4) as u64;
+    let lo = read_le32(addr) as u64;
+    let hi = read_le32(addr + 4) as u64;
     return lo | (hi << 32);
 }
 
@@ -645,7 +645,7 @@ fn cstr_len(addr: usize) -> usize using (FFI) {
 
 fn bytes_eq_str(buf: usize, len: usize, expected: str) -> i32 using (Mem, FFI) {
     let exp_addr: usize = raw(Mem) { @ptr_to_int(expected) };
-    let elen: usize = cstr_len(exp_addr);
+    let elen = cstr_len(exp_addr);
     if len != elen {
         return 0;
     }
@@ -673,29 +673,29 @@ fn init_k2_pmm_from_multiboot(mb_magic: u32, mb_info_addr: u32) using (Mem, FFI)
         raw(FFI) { fermix_os_panic("K2: invalid Multiboot1 magic/info pointer"); }
     }
 
-    let mbi: usize = mb_info_addr as usize;
-    let flags: u32 = read_le32(mbi + 0);
-    let mods_count: u32 = read_le32(mbi + 20);
-    let mods_addr: u32 = read_le32(mbi + 24);
-    let mmap_length: u32 = read_le32(mbi + 44);
-    let mmap_addr: u32 = read_le32(mbi + 48);
+    let mbi = mb_info_addr as usize;
+    let flags = read_le32(mbi + 0);
+    let mods_count = read_le32(mbi + 20);
+    let mods_addr = read_le32(mbi + 24);
+    let mmap_length = read_le32(mbi + 44);
+    let mmap_addr = read_le32(mbi + 48);
 
     if (flags & ((1 as u32) << 6)) == 0 || mmap_length == 0 {
         raw(FFI) { fermix_os_panic("K2: Multiboot1 mmap missing"); }
     }
 
-    var cursor: u64 = mmap_addr as u64;
-    let end: u64 = cursor + (mmap_length as u64);
+    var cursor = mmap_addr as u64;
+    let end = cursor + (mmap_length as u64);
     while cursor < end {
-        let ent: usize = cursor as usize;
-        let ent_size: u32 = read_le32(ent + 0);
-        let ent_addr: u64 = read_le64(ent + 4);
-        let ent_len: u64 = read_le64(ent + 12);
-        let ent_type: u32 = read_le32(ent + 20);
+        let ent = cursor as usize;
+        let ent_size = read_le32(ent + 0);
+        let ent_addr = read_le64(ent + 4);
+        let ent_len = read_le64(ent + 12);
+        let ent_type = read_le32(ent + 20);
         if ent_type == 1 && ent_len > 0 && ent_addr < 0x10000000 {
             let _r: i64 = raw(FFI) { fermix_pmm_add_usable_region(pmm_addr, ent_addr as i64, ent_len as i64) };
         }
-        let step: u64 = (ent_size as u64) + 4;
+        let step = (ent_size as u64) + 4;
         if step < 24 {
             break;
         }
@@ -705,10 +705,10 @@ fn init_k2_pmm_from_multiboot(mb_magic: u32, mb_info_addr: u32) using (Mem, FFI)
     let kstart: i64 = raw(Mem) { (@ptr_to_int(@ptr_of(__kernel_start[0]))) as i64 };
     let kend: i64 = raw(Mem) { (@ptr_to_int(@ptr_of(__kernel_end[0]))) as i64 };
     raw(FFI) {
-        let _r1: i64 = fermix_pmm_reserve_region(pmm_addr, 0, 0x00100000);
-        let _r2: i64 = fermix_pmm_reserve_region(pmm_addr, kstart, kend - kstart);
-        let _r3: i64 = fermix_pmm_reserve_region(pmm_addr, mb_info_addr as i64, 52);
-        let _r4: i64 = fermix_pmm_reserve_region(pmm_addr, mmap_addr as i64, mmap_length as i64);
+        let _r1 = fermix_pmm_reserve_region(pmm_addr, 0, 0x00100000);
+        let _r2 = fermix_pmm_reserve_region(pmm_addr, kstart, kend - kstart);
+        let _r3 = fermix_pmm_reserve_region(pmm_addr, mb_info_addr as i64, 52);
+        let _r4 = fermix_pmm_reserve_region(pmm_addr, mmap_addr as i64, mmap_length as i64);
     }
 
     raw(Mem) {
@@ -716,15 +716,15 @@ fn init_k2_pmm_from_multiboot(mb_magic: u32, mb_info_addr: u32) using (Mem, FFI)
         g_mb_assets_size = 0;
     }
     if (flags & ((1 as u32) << 3)) != 0 && mods_count > 0 && mods_addr != 0 {
-        let mod_table_bytes: u64 = (mods_count as u64) * 16;
+        let mod_table_bytes = (mods_count as u64) * 16;
         let _rm: i64 = raw(FFI) { fermix_pmm_reserve_region(pmm_addr, mods_addr as i64, mod_table_bytes as i64) };
         var i: u32 = 0;
         while i < mods_count {
-            let m_ent: usize = (mods_addr as usize) + (i as usize) * 16;
-            let mod_start: u32 = read_le32(m_ent + 0);
-            let mod_end: u32 = read_le32(m_ent + 4);
+            let m_ent = (mods_addr as usize) + (i as usize) * 16;
+            let mod_start = read_le32(m_ent + 0);
+            let mod_end = read_le32(m_ent + 4);
             if mod_end > mod_start {
-                let msz: u64 = (mod_end - mod_start) as u64;
+                let msz = (mod_end - mod_start) as u64;
                 let _rs: i64 = raw(FFI) { fermix_pmm_reserve_region(pmm_addr, mod_start as i64, msz as i64) };
                 let cur_sz: u64 = raw(Mem) { g_mb_assets_size };
                 if cur_sz == 0 {
@@ -766,7 +766,7 @@ fn init_k2_pmm_from_multiboot(mb_magic: u32, mb_info_addr: u32) using (Mem, FFI)
 fn init_and_verify_k3_vmm() using (Mem, FFI) {
     let vmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_vmm[0])) };
     let pmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_pmm[0])) };
-    let pool_phys: i64 = vmm_addr as i64;
+    let pool_phys = vmm_addr as i64;
     let _raw_v19: i64 = raw(FFI) { fermix_vmm_init(vmm_addr, pool_phys) };
     if _raw_v19 != 0 {
         raw(FFI) { fermix_os_panic("K3 VMM init failed"); }
@@ -780,7 +780,7 @@ fn init_and_verify_k3_vmm() using (Mem, FFI) {
 
     var addr: i64 = 0;
     while addr < 0x00400000 {
-        var perm: i64 = 3; // PERM_RW_NX
+        var perm = 3; // PERM_RW_NX
         if addr >= text_s && addr < text_e {
             perm = 1; // PERM_RX
         } else if addr >= ro_s && addr < ro_e {
@@ -882,7 +882,7 @@ fn init_and_verify_k4_heap() using (Mem, FFI) {
         if pa < 0 {
             raw(FFI) { fermix_os_panic("K4 HEAP PMM frame alloc failed"); }
         }
-        let va: i64 = heap_va_base + page * 4096;
+        let va = heap_va_base + page * 4096;
         let _raw_v26: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, va, pa, 3) };
         if _raw_v26 != 0 {
             raw(FFI) { fermix_os_panic("K4 HEAP VMM map failed"); }
@@ -938,8 +938,8 @@ export "C" fn x86_64_irq0_handler() using (Mem, FFI) {
 fn kthread_prepare_switch_state(prev: i64, next: i64) using (Mem, FFI) {
     let r3_active: i32 = raw(Mem) { g_k10_ring3_sched_active };
     if r3_active != 0 {
-        let p_idx: usize = prev as usize;
-        let n_idx: usize = next as usize;
+        let p_idx = prev as usize;
+        let n_idx = next as usize;
         let cur_krsp: u64 = raw(FFI) { hal_percpu_get_krsp() };
         let cur_ursp: u64 = raw(FFI) { hal_percpu_get_ursp() };
         let cur_exit: i64 = raw(FFI) { hal_percpu_get_exit() };
@@ -952,7 +952,7 @@ fn kthread_prepare_switch_state(prev: i64, next: i64) using (Mem, FFI) {
         let nxt_ursp: u64 = raw(Mem) { g_kthread_r3_ursp[n_idx] };
         let nxt_exit: i64 = raw(Mem) { g_kthread_r3_exit[n_idx] };
         let sys_stacks_base: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_kthread_syscall_stacks[0])) };
-        let nxt_sys_top: u64 = (sys_stacks_base + (n_idx + 1) * K5_STACK_SIZE) as u64;
+        let nxt_sys_top = (sys_stacks_base + (n_idx + 1) * K5_STACK_SIZE) as u64;
         raw(FFI) {
             hal_percpu_set_krsp(nxt_krsp);
             hal_percpu_set_ursp(nxt_ursp);
@@ -1039,7 +1039,7 @@ fn kthread_prepare_stack(tid: i64, entry_addr: u64) using (Mem, Asm, FFI) {
         @asm("leaq fmx_kthread_entry(%%rip), %0", out("=r", tramp_addr));
     }
     let stacks_base: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_kthread_stacks[0])) };
-    var sp: usize = stacks_base + ((tid as usize) + 1) * K5_STACK_SIZE;
+    var sp = stacks_base + ((tid as usize) + 1) * K5_STACK_SIZE;
     sp = sp - 8;
     raw(FFI) { hal_mmio_w64(sp, tramp_addr); }
     sp = sp - 8;
@@ -1158,7 +1158,7 @@ fn init_and_verify_k5_sched() using (Mem, Asm, FFI) {
 // ============================================================================
 
 fn k6_encode_frame(seq: u64) -> u64 {
-    let tag: u64 = (seq * 0x9E3779B1 + 0x464D5836) & 0xFFFFFFFF;
+    let tag = (seq * 0x9E3779B1 + 0x464D5836) & 0xFFFFFFFF;
     return (seq << 32) | tag;
 }
 
@@ -1181,7 +1181,7 @@ export "C" fn k6_producer_entry(tid: i64) using (Mem, FFI) {
         }
         var i: u64 = 0;
         while i < count {
-            let frame: u64 = k6_encode_frame(seq);
+            let frame = k6_encode_frame(seq);
             let _raw_v31: i64 = raw(FFI) { spsc_push(ring_addr, frame) };
             if _raw_v31 != 0 {
                 raw(FFI) { fermix_os_panic("K6 SPSC producer unexpected push failure"); }
@@ -1462,14 +1462,14 @@ fn init_and_verify_k6_virtio() using (Mem, FFI) {
         raw(FFI) { fermix_os_panic("K6 VIRTIO invalid MMIO BAR physical address"); }
     }
 
-    var max_off: u32 = common_off;
+    var max_off = common_off;
     if notify_off > max_off {
         max_off = notify_off;
     }
     if device_off > max_off {
         max_off = device_off;
     }
-    let mmio_pages: u32 = (max_off / 4096) + 1;
+    let mmio_pages = (max_off / 4096) + 1;
     if mmio_pages > 8 {
         raw(FFI) { fermix_os_panic("K6 VIRTIO MMIO span exceeds 8-page mapping window"); }
     }
@@ -1478,8 +1478,8 @@ fn init_and_verify_k6_virtio() using (Mem, FFI) {
     let mmio_va_base: i64 = 0x00420000;
     var p: u32 = 0;
     while p < mmio_pages {
-        let va: i64 = mmio_va_base + (p as i64) * 4096;
-        let pa: i64 = (bar_pa + (p as u64) * 4096) as i64;
+        let va = mmio_va_base + (p as i64) * 4096;
+        let pa = (bar_pa + (p as u64) * 4096) as i64;
         let _raw_v40: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, va, pa, 3) };
         if _raw_v40 != 0 {
             raw(FFI) { fermix_os_panic("K6 VIRTIO VMM MMIO map failed"); }
@@ -1495,9 +1495,9 @@ fn init_and_verify_k6_virtio() using (Mem, FFI) {
         hal_memzero(dma_addr, 4096);
     }
 
-    let common_va: usize = (mmio_va_base as usize) + (common_off as usize);
-    let notify_va: usize = (mmio_va_base as usize) + (notify_off as usize);
-    let device_va: usize = (mmio_va_base as usize) + (device_off as usize);
+    let common_va = (mmio_va_base as usize) + (common_off as usize);
+    let notify_va = (mmio_va_base as usize) + (notify_off as usize);
+    let device_va = (mmio_va_base as usize) + (device_off as usize);
 
     let sectors: i64 = raw(FFI) {
         fermix_virtio_blk_probe_and_read_sector0(common_va, notify_va, notify_off_mul, device_va, vq_addr, dma_addr)
@@ -1519,7 +1519,7 @@ fn init_and_verify_k6_virtio() using (Mem, FFI) {
 
     let ring_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k6_ring[0])) };
     raw(FFI) { spsc_init(ring_addr); }
-    let sec_base: usize = dma_addr + 256;
+    let sec_base = dma_addr + 256;
     var in_csum: u64 = 0xCBF29CE484222325;
     var i: usize = 0;
     while i < 64 {
@@ -1624,8 +1624,8 @@ export "C" fn x86_64_syscall_dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64)
             return -2;
         }
         let page_mask: u64 = 0xFFFFFFFFFFFFF000;
-        let first_page: u64 = arg1 & page_mask;
-        let last_page: u64 = (arg1 + arg2 - 1) & page_mask;
+        let first_page = arg1 & page_mask;
+        let last_page = (arg1 + arg2 - 1) & page_mask;
         let vmm_a_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_proc_vmm_a[0])) };
         let _raw_v45: i64 = raw(FFI) { fermix_vmm_translate(vmm_a_addr, first_page as i64) };
         let _raw_v46: i64 = raw(FFI) { fermix_vmm_translate(vmm_a_addr, last_page as i64) };
@@ -1634,8 +1634,8 @@ export "C" fn x86_64_syscall_dispatch(num: u64, arg0: u64, arg1: u64, arg2: u64)
             return -2;
         }
         let cur_len: usize = raw(Mem) { g_l1_stdout_len };
-        let avail: usize = 256 - cur_len;
-        var to_copy: usize = arg2 as usize;
+        let avail = 256 - cur_len;
+        var to_copy = arg2 as usize;
         if to_copy > avail {
             to_copy = avail;
         }
@@ -1684,7 +1684,7 @@ fn build_elf64_image_bytes(img_addr: usize, vaddr: u64, p_flags: u32, code_addr:
     write_le64(img_addr, 112, 4096);
 
     raw(FFI) { hal_memcpy(img_addr + 128, code_addr, code_len); }
-    let total_len: u64 = (128 + code_len) as u64;
+    let total_len = (128 + code_len) as u64;
     write_le64(img_addr, 1024, total_len);
 }
 
@@ -1776,14 +1776,14 @@ fn init_and_verify_k8_ring3_and_caps() using (Mem, Asm, FFI) {
     }
 
     let sys_stack_base: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_syscall_stack[0])) };
-    let sys_stack_top: u64 = (sys_stack_base + 8192) as u64;
+    let sys_stack_top = (sys_stack_base + 8192) as u64;
     raw(FFI) { hal_percpu_set_syscall_stack(sys_stack_top); }
     raw(Mem) { g_syscall_count = 0; }
 
     let efer: u64 = raw(FFI) { hal_rdmsr(0xC0000080) };
     let star_hi: u64 = 0x0010;
     let star_lo: u64 = 0x0008;
-    let star_val: u64 = (star_hi << 48) | (star_lo << 32);
+    let star_val = (star_hi << 48) | (star_lo << 32);
     var sys_entry_addr: u64 = 0;
     raw(Asm) {
         @asm("leaq syscall_entry(%%rip), %0", out("=r", sys_entry_addr));
@@ -1796,7 +1796,7 @@ fn init_and_verify_k8_ring3_and_caps() using (Mem, Asm, FFI) {
     }
 
     let exit_code: i64 = raw(FFI) { hal_enter_ring3(plan.entry_va, user_stack_va + 4080) };
-    let expected: i64 = ((0x12345678 ^ 0x464D5800) + 1) as i64;
+    let expected = ((0x12345678 ^ 0x464D5800) + 1) as i64;
     let sc: u64 = raw(Mem) { g_syscall_count };
     if exit_code != expected || sc != 2 {
         raw(FFI) {
@@ -1902,7 +1902,7 @@ fn init_and_verify_k10_proc() using (Mem, Asm, FFI) {
     let user_code_va: u64 = 0x40000000;
     let user_data_va: u64 = 0x40001000;
     let user_stack_va: u64 = 0x40002000;
-    let user_rsp_top: u64 = user_stack_va + 4080;
+    let user_rsp_top = user_stack_va + 4080;
 
     let k_proc_a_code: [u8; 142] = [
         0x41, 0xBC, 0x00, 0x10, 0x00, 0x40, 0x41, 0xBD, 0x01, 0x00, 0xFE, 0xCA,
@@ -1943,8 +1943,8 @@ fn init_and_verify_k10_proc() using (Mem, Asm, FFI) {
     let img_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ring3_elf_img)) };
 
     let kernel_cr3: i64 = raw(FFI) { fermix_vmm_cr3(vmm_addr) };
-    let cr3_a: i64 = vmm_a_addr as i64;
-    let cr3_b: i64 = vmm_b_addr as i64;
+    let cr3_a = vmm_a_addr as i64;
+    let cr3_b = vmm_b_addr as i64;
     let _raw_v55: i64 = raw(FFI) { fermix_vmm_clone_kernel(vmm_a_addr, vmm_addr, cr3_a) };
     let _raw_v56: i64 = raw(FFI) { fermix_vmm_clone_kernel(vmm_b_addr, vmm_addr, cr3_b) };
     if _raw_v55 != 0 ||
@@ -2071,7 +2071,7 @@ fn init_and_verify_k10_proc() using (Mem, Asm, FFI) {
     kthread_prepare_stack(tid_b, proc_fn);
 
     let ksys_base: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_kthread_syscall_stacks[0])) };
-    let ksys_top0: u64 = (ksys_base + K5_STACK_SIZE) as u64;
+    let ksys_top0 = (ksys_base + K5_STACK_SIZE) as u64;
     raw(FFI) { hal_percpu_set_syscall_stack(ksys_top0); }
     raw(Mem) { g_k10_ring3_sched_active = 1; }
     while true {
@@ -2115,8 +2115,8 @@ fn init_and_verify_k10_proc() using (Mem, Asm, FFI) {
         raw(FFI) { fermix_os_panic("K10 double wait unexpectedly succeeded"); }
     }
 
-    let phys_val_a: u64 = k10_read_u64_phys_frame(data_pa_a);
-    let phys_val_b: u64 = k10_read_u64_phys_frame(data_pa_b);
+    let phys_val_a = k10_read_u64_phys_frame(data_pa_a);
+    let phys_val_b = k10_read_u64_phys_frame(data_pa_b);
     if phys_val_a != 0xCAFE0001 || phys_val_b != 0xBEEF0002 {
         raw(FFI) { fermix_os_panic("K10 physical memory isolation readback mismatch"); }
     }
@@ -2225,7 +2225,7 @@ fn k11_vfs_mount_from_disk(vfs_addr: usize) using (Mem, FFI) {
 fn k11_bind_shell_cap(name: str, cap_slot: i64, cap_gen: u32, kind: u32, obj_id: u64, rights: u32, one_shot: u32) using (Mem, FFI) {
     var nb: ShellNameBuf = @zeroed;
     let name_addr: usize = raw(Mem) { @ptr_to_int(name) };
-    let nlen: usize = cstr_len(name_addr);
+    let nlen = cstr_len(name_addr);
     if nlen > 16 {
         raw(FFI) { fermix_os_panic("K11 shell cap name too long"); }
     }
@@ -2261,7 +2261,7 @@ fn k11_shell_exec(cmd_str: str, out_bytes_addr: usize, out_len_ptr: usize) -> i6
 
     raw(FFI) { hal_memzero(line_addr, 136); }
     let cmd_str_addr: usize = raw(Mem) { @ptr_to_int(cmd_str) };
-    let clen: usize = cstr_len(cmd_str_addr);
+    let clen = cstr_len(cmd_str_addr);
     if clen > 128 {
         return -99;
     }
@@ -2370,7 +2370,7 @@ fn k11_shell_exec(cmd_str: str, out_bytes_addr: usize, out_len_ptr: usize) -> i6
         if rlen < 0 {
             return rlen;
         }
-        let n: usize = rlen as usize;
+        let n = rlen as usize;
         raw(FFI) {
             hal_memcpy(out_bytes_addr, txt_out_addr, n);
             hal_mmio_w64(out_len_ptr, n as u64);
@@ -2436,7 +2436,7 @@ fn k11_shell_exec(cmd_str: str, out_bytes_addr: usize, out_len_ptr: usize) -> i6
             return fslot;
         }
         let dsec: i64 = raw(FFI) { fermix_vfs_file_sector(vfs_addr, fslot) };
-        let ft_sec: u64 = (4 + (fslot / 8)) as u64;
+        let ft_sec = (4 + (fslot / 8)) as u64;
         hal_virtio_write_sector(dsec as u64, sec_a_addr);
         hal_virtio_write_sector(ft_sec, sec_b_addr);
         hal_virtio_write_sector(2, sec_c_addr);
@@ -2471,7 +2471,7 @@ fn k11_shell_exec(cmd_str: str, out_bytes_addr: usize, out_len_ptr: usize) -> i6
             return burn_rc;
         }
         let _mr: i64 = raw(FFI) { fermix_shell_mark_revoked(sh_addr, cap_b as i64) };
-        var vwt1: Fmx1Vwt = Fmx1Vwt.{
+        var vwt1 = Fmx1Vwt.{
             magic: 827870534,
             abi_version: 1,
             struct_size: 40,
@@ -2479,7 +2479,7 @@ fn k11_shell_exec(cmd_str: str, out_bytes_addr: usize, out_len_ptr: usize) -> i6
             field_count: 5,
             base_field_count: 5,
         };
-        var vwt2: Fmx1Vwt = Fmx1Vwt.{
+        var vwt2 = Fmx1Vwt.{
             magic: 827870534,
             abi_version: 2,
             struct_size: 56,
@@ -2614,7 +2614,7 @@ fn init_and_verify_k11_vfs_and_shell() using (Mem, FFI) {
         raw(FFI) { fermix_os_panic("K11 post-remount `cat @tmp/out.txt` mismatch"); }
     }
 
-    let up1: i64 = k11_shell_exec("upgrade @drv0 @drv_cap", ob_addr, ol_addr);
+    let up1 = k11_shell_exec("upgrade @drv0 @drv_cap", ob_addr, ol_addr);
     let drv_ver: u32 = raw(Mem) { g_k11_drv_v2.version };
     let drv_rx: u64 = raw(Mem) { g_k11_drv_v2.rx_packets };
     if up1 != 0 || drv_ver != 2 || drv_rx != 4 {
@@ -2662,13 +2662,13 @@ fn acpi_sig_eq(addr: usize, expected: str, n: usize) -> i32 using (Mem, FFI) {
 }
 
 fn acpi_scan_rsdp_range(start: u32, end: u32) -> usize using (Mem, FFI) {
-    var addr: u32 = start;
+    var addr = start;
     while addr + 20 <= end {
-        let a: usize = addr as usize;
+        let a = addr as usize;
         if acpi_sig_eq(a, "RSD PTR ", 8) != 0 && acpi_checksum_ok(a, 20) != 0 {
             let rev: u8 = raw(FFI) { hal_mmio_r8(a + 15) };
             if rev >= 2 {
-                let len: u32 = read_le32(a + 20);
+                let len = read_le32(a + 20);
                 if len >= 36 && acpi_checksum_ok(a, len as usize) != 0 {
                     return a;
                 }
@@ -2683,9 +2683,9 @@ fn acpi_scan_rsdp_range(start: u32, end: u32) -> usize using (Mem, FFI) {
 
 fn acpi_find_rsdp() -> usize using (Mem, FFI) {
     let ebda_seg: u16 = raw(FFI) { hal_mmio_r16(0x040E) };
-    let ebda_phys: u32 = (ebda_seg as u32) << 4;
+    let ebda_phys = (ebda_seg as u32) << 4;
     if ebda_phys >= 0x80000 && ebda_phys < 0xA0000 {
-        let r: usize = acpi_scan_rsdp_range(ebda_phys, ebda_phys + 1024);
+        let r = acpi_scan_rsdp_range(ebda_phys, ebda_phys + 1024);
         if r != 0 {
             return r;
         }
@@ -2697,28 +2697,28 @@ fn acpi_parse_madt() -> i32 using (Mem, FFI) {
     let out_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_madt)) };
     raw(FFI) { hal_memzero(out_addr, 32); }
 
-    let rsdp: usize = acpi_find_rsdp();
+    let rsdp = acpi_find_rsdp();
     if rsdp == 0 {
         return 0;
     }
-    let rsdt_addr32: u32 = read_le32(rsdp + 16);
+    let rsdt_addr32 = read_le32(rsdp + 16);
     if rsdt_addr32 == 0 || rsdt_addr32 >= 0x3FF00000 {
         return 0;
     }
-    let rsdt: usize = rsdt_addr32 as usize;
-    let rsdt_len: u32 = read_le32(rsdt + 4);
+    let rsdt = rsdt_addr32 as usize;
+    let rsdt_len = read_le32(rsdt + 4);
     if acpi_sig_eq(rsdt, "RSDT", 4) == 0 || rsdt_len < 36 || acpi_checksum_ok(rsdt, rsdt_len as usize) == 0 {
         return 0;
     }
 
-    let entry_count: u32 = (rsdt_len - 36) / 4;
+    let entry_count = (rsdt_len - 36) / 4;
     var madt: usize = 0;
     var i: u32 = 0;
     while i < entry_count {
-        let tbl_phys: u32 = read_le32(rsdt + 36 + (i as usize) * 4);
+        let tbl_phys = read_le32(rsdt + 36 + (i as usize) * 4);
         if tbl_phys != 0 && tbl_phys < 0x3FF00000 {
-            let hdr: usize = tbl_phys as usize;
-            let hlen: u32 = read_le32(hdr + 4);
+            let hdr = tbl_phys as usize;
+            let hlen = read_le32(hdr + 4);
             if acpi_sig_eq(hdr, "APIC", 4) != 0 && hlen >= 44 && acpi_checksum_ok(hdr, hlen as usize) != 0 {
                 madt = hdr;
                 break;
@@ -2730,8 +2730,8 @@ fn acpi_parse_madt() -> i32 using (Mem, FFI) {
         return 0;
     }
 
-    let madt_len: u32 = read_le32(madt + 4);
-    let lapic_addr32: u32 = read_le32(madt + 36);
+    let madt_len = read_le32(madt + 4);
+    let lapic_addr32 = read_le32(madt + 36);
     raw(Mem) { g_madt.lapic_phys = lapic_addr32 as u64; }
 
     var off: u32 = 44;
@@ -2743,10 +2743,10 @@ fn acpi_parse_madt() -> i32 using (Mem, FFI) {
         }
         if rec_type == 0 && rec_len >= 8 {
             let apic_id: u8 = raw(FFI) { hal_mmio_r8(madt + (off as usize) + 3) };
-            let cpu_flags: u32 = read_le32(madt + (off as usize) + 4);
+            let cpu_flags = read_le32(madt + (off as usize) + 4);
             let cur_cnt: u32 = raw(Mem) { g_madt.cpu_count };
             if (cpu_flags & 3) != 0 && cur_cnt < 8 {
-                let idx: usize = cur_cnt as usize;
+                let idx = cur_cnt as usize;
                 raw(Mem) {
                     g_madt.cpu_lapic_ids[idx] = apic_id;
                     g_madt.cpu_count = cur_cnt + 1;
@@ -2756,14 +2756,14 @@ fn acpi_parse_madt() -> i32 using (Mem, FFI) {
             let cur_io: u64 = raw(Mem) { g_madt.ioapic_phys };
             if cur_io == 0 {
                 let io_id: u8 = raw(FFI) { hal_mmio_r8(madt + (off as usize) + 2) };
-                let io_addr32: u32 = read_le32(madt + (off as usize) + 4);
+                let io_addr32 = read_le32(madt + (off as usize) + 4);
                 raw(Mem) {
                     g_madt.ioapic_id = io_id;
                     g_madt.ioapic_phys = io_addr32 as u64;
                 }
             }
         } else if rec_type == 5 && rec_len >= 12 {
-            let ov: u64 = read_le64(madt + (off as usize) + 4);
+            let ov = read_le64(madt + (off as usize) + 4);
             raw(Mem) { g_madt.lapic_phys = ov; }
         }
         off = off + (rec_len as u32);
@@ -2779,26 +2779,26 @@ fn acpi_parse_madt() -> i32 using (Mem, FFI) {
 }
 
 fn lapic_read(reg: u32) -> u32 using (FFI) {
-    let addr: usize = (K12_LAPIC_VA as usize) + (reg as usize);
+    let addr = (K12_LAPIC_VA as usize) + (reg as usize);
     let _raw_v5: u32 = raw(FFI) { hal_mmio_r32(addr) };
     return _raw_v5;
 }
 
 fn lapic_write(reg: u32, val: u32) using (FFI) {
-    let addr: usize = (K12_LAPIC_VA as usize) + (reg as usize);
+    let addr = (K12_LAPIC_VA as usize) + (reg as usize);
     raw(FFI) { hal_mmio_w32(addr, val); }
-    let _id: u32 = lapic_read(0x020);
+    let _id = lapic_read(0x020);
 }
 
 fn ioapic_read(reg: u32) -> u32 using (FFI) {
-    let base: usize = K12_IOAPIC_VA as usize;
+    let base = K12_IOAPIC_VA as usize;
     raw(FFI) { hal_mmio_w32(base, reg); }
     let _raw_v6: u32 = raw(FFI) { hal_mmio_r32(base + 0x10) };
     return _raw_v6;
 }
 
 fn ioapic_write(reg: u32, val: u32) using (FFI) {
-    let base: usize = K12_IOAPIC_VA as usize;
+    let base = K12_IOAPIC_VA as usize;
     raw(FFI) {
         hal_mmio_w32(base, reg);
         hal_mmio_w32(base + 0x10, val);
@@ -2825,7 +2825,7 @@ fn lapic_timer_stop() using (FFI) {
 }
 
 export "C" fn x86_64_apic_timer_handler() using (Mem, FFI) {
-    let my_id: u32 = lapic_read(0x020) >> 24;
+    let my_id = lapic_read(0x020) >> 24;
     let bsp_id_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_bsp_lapic_id)) };
     let bsp_id: u32 = raw(FFI) { hal_atomic_load32(bsp_id_addr) };
     if my_id == bsp_id {
@@ -2872,7 +2872,7 @@ export "C" fn ap_entry() using (Mem, FFI) {
     }
     lapic_enable_local();
 
-    let my_lapic: u32 = lapic_read(0x020) >> 24;
+    let my_lapic = lapic_read(0x020) >> 24;
     let obs_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_observed_lapic_id)) };
     raw(FFI) { hal_atomic_store32(obs_addr, my_lapic); }
 
@@ -2898,7 +2898,7 @@ export "C" fn ap_entry() using (Mem, FFI) {
         }
         let tid: u64 = raw(Mem) { g_xcore_task_id[i as usize] };
         let payload: u64 = raw(Mem) { g_xcore_task_payload[i as usize] };
-        let computed: u64 = payload ^ (((my_lapic as u64) + 1) << 16);
+        let computed = payload ^ (((my_lapic as u64) + 1) << 16);
 
         raw(FFI) { hal_spin_lock(lock_addr); }
         let _c: i64 = raw(FFI) { fermix_smp_complete_task(smp_addr, 1, tid, computed) };
@@ -3000,34 +3000,34 @@ fn init_and_verify_k12_smp() using (Mem, Asm, FFI) {
     let lapic_pte: u64 = raw(FFI) { fermix_vmm_get_pte(vmm_addr, K12_LAPIC_VA as i64) };
     let ioapic_pte: u64 = raw(FFI) { fermix_vmm_get_pte(vmm_addr, K12_IOAPIC_VA as i64) };
     let b1: u64 = 1;
-    let uc_nx_bits: u64 = (b1 << 0) | (b1 << 1) | (b1 << 3) | (b1 << 4) | (b1 << 63);
+    let uc_nx_bits = (b1 << 0) | (b1 << 1) | (b1 << 3) | (b1 << 4) | (b1 << 63);
     if (lapic_pte & uc_nx_bits) != uc_nx_bits || (ioapic_pte & uc_nx_bits) != uc_nx_bits {
         raw(FFI) { fermix_os_panic("K12 VMM LAPIC/IOAPIC UC+NX PTE flags mismatch"); }
     }
 
-    let ioapic_ver_reg: u32 = ioapic_read(0x01);
-    let ioapic_ver: i64 = (ioapic_ver_reg & 0xFF) as i64;
-    let ioapic_max_redir: i64 = (((ioapic_ver_reg >> 16) & 0xFF) + 1) as i64;
+    let ioapic_ver_reg = ioapic_read(0x01);
+    let ioapic_ver = (ioapic_ver_reg & 0xFF) as i64;
+    let ioapic_max_redir = (((ioapic_ver_reg >> 16) & 0xFF) + 1) as i64;
     if ioapic_ver == 0 || ioapic_max_redir <= 0 || ioapic_max_redir > 240 {
         raw(FFI) { fermix_os_panic("K12 IOAPIC version/max_redir invalid"); }
     }
     var r: i64 = 0;
     while r < ioapic_max_redir {
-        let lo_reg: u32 = 0x10 + (r as u32) * 2;
+        let lo_reg = 0x10 + (r as u32) * 2;
         ioapic_write(lo_reg, 0x00010000);
         ioapic_write(lo_reg + 1, 0);
         r = r + 1;
     }
 
     lapic_enable_local();
-    let bsp_id: u32 = lapic_read(0x020) >> 24;
+    let bsp_id = lapic_read(0x020) >> 24;
     let bsp_id_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_bsp_lapic_id)) };
     raw(FFI) { hal_atomic_store32(bsp_id_addr, bsp_id); }
 
     var ap_target_id: i32 = -1;
     var ci: u32 = 0;
     while ci < madt.cpu_count {
-        let cid: u32 = madt.cpu_lapic_ids[ci as usize] as u32;
+        let cid = madt.cpu_lapic_ids[ci as usize] as u32;
         if cid != bsp_id {
             ap_target_id = cid as i32;
             break;
@@ -3064,7 +3064,7 @@ fn init_and_verify_k12_smp() using (Mem, Asm, FFI) {
 
     let tramp_s: usize = raw(Mem) { @ptr_to_int(@ptr_of(ap_trampoline_start[0])) };
     let tramp_e: usize = raw(Mem) { @ptr_to_int(@ptr_of(ap_trampoline_end[0])) };
-    let tramp_len: usize = tramp_e - tramp_s;
+    let tramp_len = tramp_e - tramp_s;
     if tramp_len == 0 || tramp_len > 0x0E00 {
         raw(FFI) { fermix_os_panic("K12 AP trampoline size out of bounds"); }
     }
@@ -3115,7 +3115,7 @@ fn init_and_verify_k12_smp() using (Mem, Asm, FFI) {
         raw(FFI) { hal_hlt(); }
     }
 
-    let sipi_vec: u8 = (K12_TRAMP_PHYS >> 12) as u8;
+    let sipi_vec = (K12_TRAMP_PHYS >> 12) as u8;
     lapic_send_sipi(ap_target_id as u8, sipi_vec);
     var wait: u32 = 0;
     while wait < 2000000 {
@@ -3159,9 +3159,9 @@ fn init_and_verify_k12_smp() using (Mem, Asm, FFI) {
 
     var ti: u32 = 0;
     while ti < K12_TASKS_PER_CPU {
-        let ap_tid: u64 = 100 + (ti as u64);
-        let bsp_tid: u64 = 200 + (ti as u64);
-        let payload: u64 = 0x4B313200 + (ti as u64);
+        let ap_tid = 100 + (ti as u64);
+        let bsp_tid = 200 + (ti as u64);
+        let payload = 0x4B313200 + (ti as u64);
         raw(Mem) {
             g_xcore_task_id[ti as usize] = ap_tid;
             g_xcore_task_payload[ti as usize] = payload;
@@ -3359,14 +3359,14 @@ fn init_and_verify_k13_virtio_net() using (Mem, FFI) {
         raw(FFI) { fermix_os_panic("K13 VIRTIO-NET invalid MMIO BAR physical address"); }
     }
 
-    var max_off: u32 = common_off;
+    var max_off = common_off;
     if notify_off > max_off {
         max_off = notify_off;
     }
     if device_off > max_off {
         max_off = device_off;
     }
-    let mmio_pages: u32 = (max_off / 4096) + 1;
+    let mmio_pages = (max_off / 4096) + 1;
     if mmio_pages > 8 {
         raw(FFI) { fermix_os_panic("K13 VIRTIO-NET MMIO span exceeds 8-page window"); }
     }
@@ -3375,8 +3375,8 @@ fn init_and_verify_k13_virtio_net() using (Mem, FFI) {
     let net_mmio_va: i64 = 0x00430000;
     var p: u32 = 0;
     while p < mmio_pages {
-        let va: i64 = net_mmio_va + (p as i64) * 4096;
-        let pa: i64 = (bar_pa + (p as u64) * 4096) as i64;
+        let va = net_mmio_va + (p as i64) * 4096;
+        let pa = (bar_pa + (p as u64) * 4096) as i64;
         let _raw_v98: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, va, pa, 3) };
         if _raw_v98 != 0 {
             raw(FFI) { fermix_os_panic("K13 VIRTIO-NET VMM MMIO map failed"); }
@@ -3400,9 +3400,9 @@ fn init_and_verify_k13_virtio_net() using (Mem, FFI) {
 
     let local_ip: u32 = 0x0A00020F;
     let gw_ip: u32 = 0x0A000202;
-    let cva: usize = (net_mmio_va as usize) + (common_off as usize);
-    let nva: usize = (net_mmio_va as usize) + (notify_off as usize);
-    let dva: usize = (net_mmio_va as usize) + (device_off as usize);
+    let cva = (net_mmio_va as usize) + (common_off as usize);
+    let nva = (net_mmio_va as usize) + (notify_off as usize);
+    let dva = (net_mmio_va as usize) + (device_off as usize);
     let init_rc: i64 = raw(FFI) {
         fermix_virtio_net_init(net_addr, cva, nva, notify_off_mul, dva, rx_vq, tx_vq, rx_dma, tx_dma, local_ip, gw_ip)
     };
@@ -3527,8 +3527,8 @@ fn init_and_verify_p2_fmxpkg_assets() using (Mem, FFI) {
     if pkg_phys == 0 || pkg_sz < 32 {
         raw(FFI) { fermix_os_panic("P2 FMXPKG Multiboot module missing"); }
     }
-    let pkg_ptr: usize = pkg_phys as usize;
-    let pkg_len: usize = pkg_sz as usize;
+    let pkg_ptr = pkg_phys as usize;
+    let pkg_len = pkg_sz as usize;
 
     let hdr: FmxPkgHeader = raw(FFI) { fmxpkg_validate_header(pkg_ptr, pkg_len) };
     if hdr.err != 0 {
@@ -3551,9 +3551,9 @@ fn init_and_verify_p2_fmxpkg_assets() using (Mem, FFI) {
     let p_aa: usize = raw(Mem) { @ptr_to_int(path_aa_str) };
     let p_zh: usize = raw(Mem) { @ptr_to_int(path_zh_str) };
     let p_bad: usize = raw(Mem) { @ptr_to_int(path_bad_str) };
-    let l_aa: usize = cstr_len(p_aa);
-    let l_zh: usize = cstr_len(p_zh);
-    let l_bad: usize = cstr_len(p_bad);
+    let l_aa = cstr_len(p_aa);
+    let l_zh = cstr_len(p_zh);
+    let l_bad = cstr_len(p_bad);
 
     let ro_deny: i64 = raw(FFI) { fermix_vfs_assets_authorize(mnt_addr, 3, 1 | 2, 2, p_aa, l_aa) };
     let esc_deny: i64 = raw(FFI) { fermix_vfs_assets_authorize(mnt_addr, 3, 1, 1, p_bad, l_bad) };
@@ -3577,10 +3577,10 @@ fn init_and_verify_p2_fmxpkg_assets() using (Mem, FFI) {
         raw(FFI) { fermix_os_panic("P2 FMXPKG font slice lookup failed"); }
     }
 
-    let aa_ptr: usize = pkg_ptr + (aa_b.offset as usize);
-    let zh_ptr: usize = pkg_ptr + (zh_b.offset as usize);
-    let aa_glyphs: u32 = read_le32(aa_ptr + 8);
-    let zh_glyphs: u32 = read_le32(zh_ptr + 8);
+    let aa_ptr = pkg_ptr + (aa_b.offset as usize);
+    let zh_ptr = pkg_ptr + (zh_b.offset as usize);
+    let aa_glyphs = read_le32(aa_ptr + 8);
+    let zh_glyphs = read_le32(zh_ptr + 8);
     let a0: u8 = raw(FFI) { hal_mmio_r8(aa_ptr + 0) };
     let a1: u8 = raw(FFI) { hal_mmio_r8(aa_ptr + 1) };
     let a2: u8 = raw(FFI) { hal_mmio_r8(aa_ptr + 2) };
@@ -3616,13 +3616,13 @@ fn init_and_verify_l1_elf64_exec() using (Mem, FFI) {
     if pkg_phys == 0 || pkg_sz < 32 {
         raw(FFI) { fermix_os_panic("L1 EXEC @assets Multiboot module missing"); }
     }
-    let pkg_ptr: usize = pkg_phys as usize;
-    let pkg_len: usize = pkg_sz as usize;
+    let pkg_ptr = pkg_phys as usize;
+    let pkg_len = pkg_sz as usize;
     let mnt_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_assets_mnt[0])) };
 
     let bin_path_str: str = "bin/hello_l1.elf";
     let bp_ptr: usize = raw(Mem) { @ptr_to_int(bin_path_str) };
-    let bp_len: usize = cstr_len(bp_ptr);
+    let bp_len = cstr_len(bp_ptr);
 
     let _raw_v106: i64 = raw(FFI) { fermix_vfs_assets_authorize(mnt_addr, 3, 1, 1, bp_ptr, bp_len) };
     if _raw_v106 != 0 {
@@ -3656,7 +3656,7 @@ fn init_and_verify_l1_elf64_exec() using (Mem, FFI) {
     let vmm_a_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_proc_vmm_a[0])) };
     let pmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_pmm[0])) };
     let kernel_cr3: i64 = raw(FFI) { fermix_vmm_cr3(vmm_addr) };
-    let l1_cr3: i64 = vmm_a_addr as i64;
+    let l1_cr3 = vmm_a_addr as i64;
     let _raw_v107: i64 = raw(FFI) { fermix_vmm_clone_kernel(vmm_a_addr, vmm_addr, l1_cr3) };
     if _raw_v107 != 0 {
         raw(FFI) { fermix_os_panic("L1 EXEC VMM clone_kernel failed"); }
@@ -3665,20 +3665,20 @@ fn init_and_verify_l1_elf64_exec() using (Mem, FFI) {
     var mapped_pas: [i64; 32] = @zeroed;
     var mapped_count: usize = 0;
     let one64: u64 = 1;
-    let nx_bit: u64 = one64 << 63;
+    let nx_bit = one64 << 63;
 
     var s: i64 = 0;
     while s < multi.seg_count {
-        let su: usize = s as usize;
-        let seg_va: u64 = multi.seg_vaddr[su];
-        let seg_off: u64 = multi.seg_offset[su];
-        let seg_filesz: u64 = multi.seg_filesz[su];
-        let seg_memsz: u64 = multi.seg_memsz[su];
-        let seg_perm: i64 = multi.seg_vmm_perm[su];
+        let su = s as usize;
+        let seg_va = multi.seg_vaddr[su];
+        let seg_off = multi.seg_offset[su];
+        let seg_filesz = multi.seg_filesz[su];
+        let seg_memsz = multi.seg_memsz[su];
+        let seg_perm = multi.seg_vmm_perm[su];
         if seg_va < 0x40000000 || seg_perm < 5 || seg_perm > 7 {
             raw(FFI) { fermix_os_panic("L1 EXEC segment VA or W^X perm invalid"); }
         }
-        let num_pages: u64 = (seg_memsz + 4095) / 4096;
+        let num_pages = (seg_memsz + 4095) / 4096;
         var p: u64 = 0;
         while p < num_pages {
             if mapped_count >= 32 {
@@ -3691,9 +3691,9 @@ fn init_and_verify_l1_elf64_exec() using (Mem, FFI) {
             mapped_pas[mapped_count] = pa;
             mapped_count = mapped_count + 1;
 
-            let page_off: u64 = p * 4096;
+            let page_off = p * 4096;
             if page_off < seg_filesz {
-                let rem: u64 = seg_filesz - page_off;
+                let rem = seg_filesz - page_off;
                 var copy_len: usize = 4096;
                 if rem < 4096 {
                     copy_len = rem as usize;
@@ -3703,7 +3703,7 @@ fn init_and_verify_l1_elf64_exec() using (Mem, FFI) {
                 k10_copy_to_phys_frame(pa, 0, 0);
             }
 
-            let page_va: u64 = seg_va + page_off;
+            let page_va = seg_va + page_off;
             let _raw_v108: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_a_addr, page_va as i64, pa, seg_perm) };
             if _raw_v108 != 0 {
                 raw(FFI) { fermix_os_panic("L1 EXEC VMM map segment page failed"); }
@@ -3718,8 +3718,8 @@ fn init_and_verify_l1_elf64_exec() using (Mem, FFI) {
     }
 
     let page_mask: u64 = 0xFFFFFFFFFFFFF000;
-    let user_stack_va: u64 = ((multi.max_vaddr + 4095) & page_mask) + 0x1000;
-    let user_rsp_top: u64 = user_stack_va + 4080;
+    let user_stack_va = ((multi.max_vaddr + 4095) & page_mask) + 0x1000;
+    let user_rsp_top = user_stack_va + 4080;
     let stack_pa: i64 = raw(FFI) { fermix_pmm_alloc(pmm_addr) };
     if stack_pa <= 0 {
         raw(FFI) { fermix_os_panic("L1 EXEC PMM stack frame alloc failed"); }
@@ -3743,7 +3743,7 @@ fn init_and_verify_l1_elf64_exec() using (Mem, FFI) {
 
     let out_buf_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_l1_stdout_buf[0])) };
     let sys_stack_base: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_syscall_stack[0])) };
-    let sys_stack_top: u64 = (sys_stack_base + 8192) as u64;
+    let sys_stack_top = (sys_stack_base + 8192) as u64;
     raw(FFI) {
         hal_memzero(out_buf_addr, 256);
         hal_percpu_set_syscall_stack(sys_stack_top);
@@ -3782,7 +3782,7 @@ fn init_and_verify_l1_elf64_exec() using (Mem, FFI) {
 
     let out_len: usize = raw(Mem) { g_l1_stdout_len };
     let sc: u64 = raw(Mem) { g_syscall_count };
-    let stdout_ok: i32 = bytes_eq_str(out_buf_addr, out_len, "hello from Fermix OS L1 Ring-3 ELF64\n");
+    let stdout_ok = bytes_eq_str(out_buf_addr, out_len, "hello from Fermix OS L1 Ring-3 ELF64\n");
     if reaped_status != 0 || sc != 2 || stdout_ok == 0 {
         raw(FFI) {
             hal_serial_puts("[fermix-os] L1 EXEC mismatch exit=");

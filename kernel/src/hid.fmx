@@ -36,7 +36,7 @@ pub resilient struct HidState {
 
 @no_recursion
 fn sign_extend_i8(v: u8) -> i64 {
-    let val: i64 = v as i64;
+    let val = v as i64;
     if val >= 128 {
         return val - 256;
     }
@@ -117,10 +117,10 @@ export "C" fn fermix_hid_hit_test(inout h: HidState, x: i64, y: i64) -> i64 {
         if i >= h.btn_count || i >= HID_MAX_BUTTONS {
             break;
         }
-        let bx: i64 = h.btn_x[i];
-        let by: i64 = h.btn_y[i];
-        let bw: i64 = h.btn_w[i];
-        let bh: i64 = h.btn_h[i];
+        let bx = h.btn_x[i];
+        let by = h.btn_y[i];
+        let bw = h.btn_w[i];
+        let bh = h.btn_h[i];
         if bw > 0 && bh > 0 && x >= bx && x < bx + bw && y >= by && y < by + bh {
             return i;
         }
@@ -143,10 +143,10 @@ export "C" fn fermix_hid_decode_mouse(
     if report_len < 3 {
         return -2;
     }
-    let dx: i64 = sign_extend_i8(b1);
-    let dy: i64 = sign_extend_i8(b2);
-    var nx: i64 = h.cursor_x + dx;
-    var ny: i64 = h.cursor_y + dy;
+    let dx = sign_extend_i8(b1);
+    let dy = sign_extend_i8(b2);
+    var nx = h.cursor_x + dx;
+    var ny = h.cursor_y + dy;
 
     if nx < 0 {
         nx = 0;
@@ -172,12 +172,12 @@ export "C" fn fermix_hid_decode_mouse(
     }
     h.mouse_packets = h.mouse_packets + 1;
 
-    let hit: i64 = fermix_hid_hit_test(inout h, nx, ny);
+    let hit = h.inout.hit_test(nx, ny);
     h.hovered_btn = hit;
     h.clicked_btn = -1;
 
-    let left_now: u32 = h.buttons & 1;
-    let left_prev: u32 = h.prev_buttons & 1;
+    let left_now = h.buttons & 1;
+    let left_prev = h.prev_buttons & 1;
     if left_now != 0 && left_prev == 0 && hit >= 0 {
         h.clicked_btn = hit;
         return hit;
@@ -205,8 +205,8 @@ fn hid_usage_to_ascii(usage: u8, shift: u32, caps_lock: u32) -> u8 {
         if caps_lock != 0 {
             c_bit = 1;
         }
-        let upper: u32 = s_bit ^ c_bit;
-        let base: u8 = pick_shift(upper, 65, 97);
+        let upper = s_bit ^ c_bit;
+        let base = pick_shift(upper, 65, 97);
         return base + (usage - 4);
     }
     // Digits '1'..'9' (0x1E..0x26) and '0' (0x27)
@@ -267,7 +267,7 @@ export "C" fn fermix_hid_decode_kbd(
     k4: u8,
     k5: u8,
 ) -> u8 {
-    let shift: u32 = (modifiers as u32) & 0x22;
+    let shift = (modifiers as u32) & 0x22;
     var keys: [u8; 6] = @zeroed();
     keys[0] = k0;
     keys[1] = k1;
@@ -282,11 +282,11 @@ export "C" fn fermix_hid_decode_kbd(
         if i >= 6 {
             break;
         }
-        let u: u8 = keys[i];
-        if u == 57 && key_was_held(inout h, u) == 0 {
+        let u = keys[i];
+        if u == 57 && h.inout.was_held(u) == 0 {
             // USB HID Caps Lock (0x39 = 57) toggles caps_lock state
             h.caps_lock = h.caps_lock ^ 1;
-        } else if u >= 4 && key_was_held(inout h, u) == 0 && emitted == 0 {
+        } else if u >= 4 && h.inout.was_held(u) == 0 && emitted == 0 {
             emitted = hid_usage_to_ascii(u, shift, h.caps_lock);
         }
         i = i + 1;
@@ -310,41 +310,41 @@ export "C" fn fermix_hid_decode_kbd(
 @no_recursion
 export "C" fn fermix_hid_self_test() -> i64 {
     var h: HidState = @zeroed();
-    if fermix_hid_init(inout h, 1280, 800) != 0 {
+    if h.inout.init(1280, 800) != 0 {
         return -10;
     }
-    if fermix_hid_register_button(inout h, 0, 620, 380, 120, 40) != 0 {
+    if h.inout.register_button(0, 620, 380, 120, 40) != 0 {
         return -11;
     }
     // Cursor starts at (640, 400), inside button 0. Move +10, -5 with left button pressed.
-    let clicked: i64 = fermix_hid_decode_mouse(inout h, 1, 10, 251, 1, 4);
+    let clicked = h.inout.decode_mouse(1, 10, 251, 1, 4);
     if clicked != 0 || h.cursor_x != 650 || h.cursor_y != 395 || h.wheel_accum != 1 {
         return -12;
     }
     // Holding left button should not re-trigger click.
-    if fermix_hid_decode_mouse(inout h, 1, 0, 0, 0, 4) != -1 {
+    if h.inout.decode_mouse(1, 0, 0, 0, 4) != -1 {
         return -13;
     }
     // Keyboard decode: Shift + '2' -> '@' (64).
-    let ch: u8 = fermix_hid_decode_kbd(inout h, 0x02, 31, 0, 0, 0, 0, 0);
+    let ch = h.inout.decode_kbd(0x02, 31, 0, 0, 0, 0, 0);
     if ch != 64 {
         return -14;
     }
     // Holding same key does not repeat.
-    if fermix_hid_decode_kbd(inout h, 0x02, 31, 0, 0, 0, 0, 0) != 0 {
+    if h.inout.decode_kbd(0x02, 31, 0, 0, 0, 0, 0) != 0 {
         return -15;
     }
     // Release, then press Caps Lock (57) -> 'a' (4) becomes 'A' (65), Shift+'a' becomes 'a' (97).
-    if fermix_hid_decode_kbd(inout h, 0, 0, 0, 0, 0, 0, 0) != 0 {
+    if h.inout.decode_kbd(0, 0, 0, 0, 0, 0, 0) != 0 {
         return -15;
     }
-    if fermix_hid_decode_kbd(inout h, 0, 57, 0, 0, 0, 0, 0) != 0 {
+    if h.inout.decode_kbd(0, 57, 0, 0, 0, 0, 0) != 0 {
         return -15;
     }
-    if fermix_hid_decode_kbd(inout h, 0, 4, 0, 0, 0, 0, 0) != 65 {
+    if h.inout.decode_kbd(0, 4, 0, 0, 0, 0, 0) != 65 {
         return -16;
     }
-    if fermix_hid_decode_kbd(inout h, 0x02, 5, 0, 0, 0, 0, 0) != 98 {
+    if h.inout.decode_kbd(0x02, 5, 0, 0, 0, 0, 0) != 98 {
         return -17;
     }
     return 0;

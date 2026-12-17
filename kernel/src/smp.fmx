@@ -34,7 +34,7 @@ pub resilient struct SmpState {
 
 @no_recursion
 fn mix_checksum(acc: u64, cpu_idx: i64, task_id: u64, payload: u64) -> u64 {
-    let tag: u64 = ((cpu_idx as u64) << 48) ^ (task_id << 24) ^ payload;
+    let tag = ((cpu_idx as u64) << 48) ^ (task_id << 24) ^ payload;
     return (acc ^ tag) * 0x100000001B3;
 }
 
@@ -251,7 +251,7 @@ export "C" fn fermix_smp_verify(
     if s.cpu_sched_tasks[0] <= 0 || s.cpu_sched_tasks[1] <= 0 {
         return -6;
     }
-    let total_tasks: i64 = fermix_smp_total_sched_tasks(inout s);
+    let total_tasks = s.inout.total_sched_tasks();
     if total_tasks != expected_tasks || s.xcore_dispatched != expected_tasks || s.xcore_completed != expected_tasks {
         return -7;
     }
@@ -264,43 +264,43 @@ export "C" fn fermix_smp_verify(
 @no_recursion
 export "C" fn fermix_smp_self_test() -> i64 {
     var s: SmpState = @zeroed();
-    if fermix_smp_init(inout s, 0) != 0 {
+    if s.inout.init(0) != 0 {
         return -10;
     }
-    if fermix_smp_record_acpi(inout s, 1, 1, 17, 24, 2) != 0 {
+    if s.inout.record_acpi(1, 1, 17, 24, 2) != 0 {
         return -11;
     }
-    if fermix_smp_register_cpu(inout s, 1, 1) != 2 {
+    if s.inout.register_cpu(1, 1) != 2 {
         return -12;
     }
     // Duplicate registration on same CPU index must fail.
-    if fermix_smp_register_cpu(inout s, 1, 1) != -2 {
+    if s.inout.register_cpu(1, 1) != -2 {
         return -13;
     }
-    if fermix_smp_record_ticks(inout s, 0, 4) != 0 || fermix_smp_record_ticks(inout s, 1, 3) != 0 {
+    if s.inout.record_ticks(0, 4) != 0 || s.inout.record_ticks(1, 3) != 0 {
         return -14;
     }
-    if fermix_smp_total_apic_ticks(inout s) != 7 {
+    if s.inout.total_apic_ticks() != 7 {
         return -15;
     }
     // Dispatch & complete tasks across BSP (cpu 0) and AP (cpu 1).
-    if fermix_smp_dispatch_task(inout s, 0, 1) != 1 || fermix_smp_dispatch_task(inout s, 1, 2) != 2 {
+    if s.inout.dispatch_task(0, 1) != 1 || s.inout.dispatch_task(1, 2) != 2 {
         return -16;
     }
-    if fermix_smp_complete_task(inout s, 0, 1, 0x1111) != 1 || fermix_smp_complete_task(inout s, 1, 2, 0x2222) != 2 {
+    if s.inout.complete_task(0, 1, 0x1111) != 1 || s.inout.complete_task(1, 2, 0x2222) != 2 {
         return -17;
     }
     // Verify cross-core CapTable revocation check rejects bad post-revoke status, accepts CAP_ERR_REVOKED.
-    if fermix_smp_record_cap_grant(inout s, 0, 1) != 0 {
+    if s.inout.record_cap_grant(0, 1) != 0 {
         return -18;
     }
-    if fermix_smp_record_cap_revoke_check(inout s, CAP_OK, CAP_OK, CAP_OK) != -2 {
+    if s.inout.record_cap_revoke_check(CAP_OK, CAP_OK, CAP_OK) != -2 {
         return -19;
     }
-    if fermix_smp_record_cap_revoke_check(inout s, CAP_OK, CAP_OK, CAP_ERR_REVOKED) != 0 {
+    if s.inout.record_cap_revoke_check(CAP_OK, CAP_OK, CAP_ERR_REVOKED) != 0 {
         return -20;
     }
-    if fermix_smp_verify(inout s, 2, 2) != 0 {
+    if s.inout.verify(2, 2) != 0 {
         return -21;
     }
     return 0;

@@ -88,10 +88,10 @@ pub resilient struct VfsState {
 }
 
 fn read_le32(inout buf: VfsSectorBuf, off: i64) -> u32 {
-    let b0: u32 = buf.bytes[off] as u32;
-    let b1: u32 = buf.bytes[off + 1] as u32;
-    let b2: u32 = buf.bytes[off + 2] as u32;
-    let b3: u32 = buf.bytes[off + 3] as u32;
+    let b0 = buf.bytes[off] as u32;
+    let b1 = buf.bytes[off + 1] as u32;
+    let b2 = buf.bytes[off + 2] as u32;
+    let b3 = buf.bytes[off + 3] as u32;
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
 }
 
@@ -116,7 +116,7 @@ fn clear_sector_buf(inout buf: VfsSectorBuf) {
 //   - rejects `..` traversal and `.` segments
 //   - rejects `/` nested path separators (flat confined directory entries, no symlinks)
 export "C" fn fermix_vfs_path_is_safe(inout p: VfsPathBuf) -> i64 {
-    let len: i64 = p.len;
+    let len = p.len;
     if len <= 0 || len > FILE_NAME_MAX {
         return VFS_ERR_PATH_ESCAPE;
     }
@@ -131,7 +131,7 @@ export "C" fn fermix_vfs_path_is_safe(inout p: VfsPathBuf) -> i64 {
     }
     var i: i64 = 0;
     while i < len {
-        let ch: u8 = p.bytes[i];
+        let ch = p.bytes[i];
         if ch == 0 || ch == 47 || ch == 92 { // NUL, '/', '\'
             return VFS_ERR_PATH_ESCAPE;
         }
@@ -179,14 +179,14 @@ export "C" fn fermix_vfs_init(inout vfs: VfsState) {
 }
 
 export "C" fn fermix_vfs_load_superblock(inout vfs: VfsState, inout sb: VfsSectorBuf) -> i64 {
-    let magic_lo: u32 = read_le32(inout sb, 0);
-    let magic_hi: u32 = read_le32(inout sb, 4);
+    let magic_lo = read_le32(inout sb, 0);
+    let magic_hi = read_le32(inout sb, 4);
     if magic_lo != FMXFS_MAGIC_LO || magic_hi != FMXFS_MAGIC_HI {
         return VFS_ERR_BAD_MAGIC;
     }
-    let ver: u32 = read_le32(inout sb, 8);
-    let sec_sz: u32 = read_le32(inout sb, 12);
-    let total_sec: u32 = read_le32(inout sb, 16);
+    let ver = read_le32(inout sb, 8);
+    let sec_sz = read_le32(inout sb, 12);
+    let total_sec = read_le32(inout sb, 16);
     if ver != FMXFS_VERSION || sec_sz != FMXFS_SECTOR_SIZE || total_sec < 32 {
         return VFS_ERR_BAD_MAGIC;
     }
@@ -203,10 +203,10 @@ export "C" fn fermix_vfs_load_superblock(inout vfs: VfsState, inout sb: VfsSecto
 export "C" fn fermix_vfs_load_dir_table(inout vfs: VfsState, inout sec: VfsSectorBuf) -> i64 {
     var d: i64 = 0;
     while d < MAX_DIRS {
-        let base: i64 = d * 64;
+        let base = d * 64;
         vfs.dir_id[d] = read_le32(inout sec, base);
         vfs.dir_flags[d] = read_le32(inout sec, base + 4);
-        var nlen: u32 = read_le32(inout sec, base + 8);
+        var nlen = read_le32(inout sec, base + 8);
         if nlen > 24 {
             nlen = 24;
         }
@@ -229,20 +229,20 @@ export "C" fn fermix_vfs_load_file_table_half(
     if half_idx < 0 || half_idx > 1 {
         return VFS_ERR_BAD_SECTOR;
     }
-    let start_slot: i64 = half_idx * 8;
+    let start_slot = half_idx * 8;
     var i: i64 = 0;
     while i < 8 {
-        let slot: i64 = start_slot + i;
-        let base: i64 = i * 64;
+        let slot = start_slot + i;
+        let base = i * 64;
         vfs.file_in_use[slot] = read_le32(inout sec, base);
         vfs.file_dir_id[slot] = read_le32(inout sec, base + 4);
         vfs.file_data_sector[slot] = read_le32(inout sec, base + 8);
-        var fsz: u32 = read_le32(inout sec, base + 12);
+        var fsz = read_le32(inout sec, base + 12);
         if fsz > 512 {
             fsz = 512;
         }
         vfs.file_size[slot] = fsz;
-        var nlen: u32 = read_le32(inout sec, base + 16);
+        var nlen = read_le32(inout sec, base + 16);
         if nlen > 32 {
             nlen = 32;
         }
@@ -261,7 +261,7 @@ export "C" fn fermix_vfs_load_file_table_half(
 }
 
 export "C" fn fermix_vfs_serialize_superblock(inout vfs: VfsState, inout sb: VfsSectorBuf) {
-    clear_sector_buf(inout sb);
+    sb.inout.sector_buf();
     write_le32(inout sb, 0, FMXFS_MAGIC_LO);
     write_le32(inout sb, 4, FMXFS_MAGIC_HI);
     write_le32(inout sb, 8, FMXFS_VERSION);
@@ -283,12 +283,12 @@ export "C" fn fermix_vfs_serialize_file_table_half(
     if half_idx < 0 || half_idx > 1 {
         return VFS_ERR_BAD_SECTOR;
     }
-    clear_sector_buf(inout sec);
-    let start_slot: i64 = half_idx * 8;
+    sec.inout.sector_buf();
+    let start_slot = half_idx * 8;
     var i: i64 = 0;
     while i < 8 {
-        let slot: i64 = start_slot + i;
-        let base: i64 = i * 64;
+        let slot = start_slot + i;
+        let base = i * 64;
         write_le32(inout sec, base, vfs.file_in_use[slot]);
         write_le32(inout sec, base + 4, vfs.file_dir_id[slot]);
         write_le32(inout sec, base + 8, vfs.file_data_sector[slot]);
@@ -319,11 +319,11 @@ fn dir_exists(inout vfs: VfsState, target_dir_id: u32) -> i64 {
 }
 
 fn file_name_equals(inout vfs: VfsState, slot: i64, inout p: VfsPathBuf) -> i64 {
-    let nlen: i64 = vfs.file_name_len[slot] as i64;
+    let nlen = vfs.file_name_len[slot] as i64;
     if nlen != p.len {
         return 0;
     }
-    let base: i64 = slot * FILE_NAME_MAX;
+    let base = slot * FILE_NAME_MAX;
     var i: i64 = 0;
     while i < nlen {
         if vfs.file_names[base + i] != p.bytes[i] {
@@ -356,19 +356,19 @@ export "C" fn fermix_vfs_open_at(
     if create_if_missing != 0 && (dir_cap_rights & RIGHT_WRITE) == 0 {
         return VFS_ERR_CAP_DENIED;
     }
-    if fermix_vfs_path_is_safe(inout rel_path) != VFS_OK {
+    if rel_path.inout.path_is_safe() != VFS_OK {
         return VFS_ERR_PATH_ESCAPE;
     }
 
-    let did: u32 = dir_cap_obj_id as u32;
-    if dir_exists(inout vfs, did) == 0 {
+    let did = dir_cap_obj_id as u32;
+    if vfs.inout.exists(did) == 0 {
         return VFS_ERR_BAD_DIR;
     }
 
     var i: i64 = 0;
     while i < MAX_FILES {
         if vfs.file_in_use[i] != 0 && vfs.file_dir_id[i] == did {
-            if file_name_equals(inout vfs, i, inout rel_path) != 0 {
+            if vfs.inout.name_equals(i, inout rel_path) != 0 {
                 return i;
             }
         }
@@ -402,7 +402,7 @@ export "C" fn fermix_vfs_open_at(
     vfs.next_data_sector = vfs.next_data_sector + 1;
     vfs.file_size[free_slot] = 0;
     vfs.file_name_len[free_slot] = rel_path.len as u32;
-    let base: i64 = free_slot * FILE_NAME_MAX;
+    let base = free_slot * FILE_NAME_MAX;
     var k: i64 = 0;
     while k < FILE_NAME_MAX {
         if k < rel_path.len {
@@ -431,8 +431,8 @@ export "C" fn fermix_vfs_list_dir(
     if (dir_cap_rights & RIGHT_READ) == 0 {
         return VFS_ERR_CAP_DENIED;
     }
-    let did: u32 = dir_cap_obj_id as u32;
-    if dir_exists(inout vfs, did) == 0 {
+    let did = dir_cap_obj_id as u32;
+    if vfs.inout.exists(did) == 0 {
         return VFS_ERR_BAD_DIR;
     }
 
@@ -445,8 +445,8 @@ export "C" fn fermix_vfs_list_dir(
                 out.bytes[pos] = 32; // ' '
                 pos = pos + 1;
             }
-            let nlen: i64 = vfs.file_name_len[i] as i64;
-            let base: i64 = i * FILE_NAME_MAX;
+            let nlen = vfs.file_name_len[i] as i64;
+            let base = i * FILE_NAME_MAX;
             var k: i64 = 0;
             while k < nlen && pos < 511 {
                 out.bytes[pos] = vfs.file_names[base + k];
@@ -486,7 +486,7 @@ export "C" fn fermix_vfs_read_file_extract(
     if file_slot < 0 || file_slot >= MAX_FILES || vfs.file_in_use[file_slot] == 0 {
         return VFS_ERR_NOT_FOUND;
     }
-    let sz: i64 = vfs.file_size[file_slot] as i64;
+    let sz = vfs.file_size[file_slot] as i64;
     var i: i64 = 0;
     while i < sz && i < MAX_FILE_BYTES {
         out.bytes[i] = sec.bytes[i];
@@ -514,8 +514,7 @@ export "C" fn fermix_vfs_write_file_stage(
     if payload.len < 0 || payload.len > MAX_FILE_BYTES {
         return VFS_ERR_TOO_LARGE;
     }
-    let slot: i64 = fermix_vfs_open_at(
-        inout vfs,
+    let slot = vfs.inout.open_at(
         dir_cap_obj_id,
         dir_cap_rights,
         RIGHT_WRITE,
@@ -527,26 +526,26 @@ export "C" fn fermix_vfs_write_file_stage(
     }
 
     vfs.file_size[slot] = payload.len as u32;
-    clear_sector_buf(inout data_sec);
+    data_sec.inout.sector_buf();
     var i: i64 = 0;
     while i < payload.len && i < MAX_FILE_BYTES {
         data_sec.bytes[i] = payload.bytes[i];
         i = i + 1;
     }
 
-    let half_idx: i64 = slot / 8;
-    let ft_rc: i64 = fermix_vfs_serialize_file_table_half(inout vfs, half_idx, inout ftab_sec);
+    let half_idx = slot / 8;
+    let ft_rc = vfs.inout.serialize_file_table_half(half_idx, inout ftab_sec);
     if ft_rc != VFS_OK {
         return ft_rc;
     }
-    fermix_vfs_serialize_superblock(inout vfs, inout sb_sec);
+    vfs.inout.serialize_superblock(inout sb_sec);
     return slot;
 }
 
 // Pure-Fermix unit self-test for K11 VFS invariants (confinement, monotonic rights, serialization).
 export "C" fn fermix_vfs_self_test() -> i64 {
     var vfs: VfsState = @zeroed();
-    fermix_vfs_init(inout vfs);
+    vfs.inout.init();
 
     // Build in-memory superblock + dir table (1="docs", 2="tmp") + empty file tables.
     var sb: VfsSectorBuf = @zeroed();
@@ -574,21 +573,21 @@ export "C" fn fermix_vfs_self_test() -> i64 {
 
     var ft0: VfsSectorBuf = @zeroed();
     var ft1: VfsSectorBuf = @zeroed();
-    if fermix_vfs_load_superblock(inout vfs, inout sb) != VFS_OK { return -10; }
-    if fermix_vfs_load_dir_table(inout vfs, inout dt) != VFS_OK { return -11; }
-    if fermix_vfs_load_file_table_half(inout vfs, 0, inout ft0) != VFS_OK { return -12; }
-    if fermix_vfs_load_file_table_half(inout vfs, 1, inout ft1) != VFS_OK { return -13; }
+    if vfs.inout.load_superblock(inout sb) != VFS_OK { return -10; }
+    if vfs.inout.load_dir_table(inout dt) != VFS_OK { return -11; }
+    if vfs.inout.load_file_table_half(0, inout ft0) != VFS_OK { return -12; }
+    if vfs.inout.load_file_table_half(1, inout ft1) != VFS_OK { return -13; }
 
     // 1. Reject leading `/` and `..` traversal.
     var bad_abs: VfsPathBuf = @zeroed();
     bad_abs.bytes[0] = 47; bad_abs.bytes[1] = 97; bad_abs.len = 2; // "/a"
-    if fermix_vfs_open_at(inout vfs, 1, RIGHT_READ, RIGHT_READ, 0, inout bad_abs) != VFS_ERR_PATH_ESCAPE {
+    if vfs.inout.open_at(1, RIGHT_READ, RIGHT_READ, 0, inout bad_abs) != VFS_ERR_PATH_ESCAPE {
         return -14;
     }
     var bad_dotdot: VfsPathBuf = @zeroed();
     bad_dotdot.bytes[0] = 46; bad_dotdot.bytes[1] = 46; bad_dotdot.bytes[2] = 47; bad_dotdot.bytes[3] = 120;
     bad_dotdot.len = 4; // "../x"
-    if fermix_vfs_open_at(inout vfs, 1, RIGHT_READ, RIGHT_READ, 0, inout bad_dotdot) != VFS_ERR_PATH_ESCAPE {
+    if vfs.inout.open_at(1, RIGHT_READ, RIGHT_READ, 0, inout bad_dotdot) != VFS_ERR_PATH_ESCAPE {
         return -15;
     }
 
@@ -600,29 +599,27 @@ export "C" fn fermix_vfs_self_test() -> i64 {
     var data_sec: VfsSectorBuf = @zeroed();
     var ftab_sec: VfsSectorBuf = @zeroed();
     var sb_sec: VfsSectorBuf = @zeroed();
-    if fermix_vfs_write_file_stage(
-        inout vfs, 2, RIGHT_READ, inout p_ok, inout payload, inout data_sec, inout ftab_sec, inout sb_sec
+    if vfs.inout.write_file_stage(2, RIGHT_READ, inout p_ok, inout payload, inout data_sec, inout ftab_sec, inout sb_sec
     ) != VFS_ERR_CAP_DENIED {
         return -16;
     }
 
     // 3. Authorized write to dir 2 ("tmp"), then remount into a fresh VfsState and verify readback.
-    let slot: i64 = fermix_vfs_write_file_stage(
-        inout vfs, 2, RIGHT_READ | RIGHT_WRITE, inout p_ok, inout payload, inout data_sec, inout ftab_sec, inout sb_sec
+    let slot = vfs.inout.write_file_stage(2, RIGHT_READ | RIGHT_WRITE, inout p_ok, inout payload, inout data_sec, inout ftab_sec, inout sb_sec
     );
     if slot != 0 { return -17; }
 
     var vfs2: VfsState = @zeroed();
-    fermix_vfs_init(inout vfs2);
-    if fermix_vfs_load_superblock(inout vfs2, inout sb_sec) != VFS_OK { return -18; }
-    if fermix_vfs_load_dir_table(inout vfs2, inout dt) != VFS_OK { return -19; }
-    if fermix_vfs_load_file_table_half(inout vfs2, 0, inout ftab_sec) != VFS_OK { return -20; }
-    if fermix_vfs_load_file_table_half(inout vfs2, 1, inout ft1) != VFS_OK { return -21; }
+    vfs2.inout.init();
+    if vfs2.inout.load_superblock(inout sb_sec) != VFS_OK { return -18; }
+    if vfs2.inout.load_dir_table(inout dt) != VFS_OK { return -19; }
+    if vfs2.inout.load_file_table_half(0, inout ftab_sec) != VFS_OK { return -20; }
+    if vfs2.inout.load_file_table_half(1, inout ft1) != VFS_OK { return -21; }
 
-    let rslot: i64 = fermix_vfs_open_at(inout vfs2, 2, RIGHT_READ, RIGHT_READ, 0, inout p_ok);
+    let rslot = vfs2.inout.open_at(2, RIGHT_READ, RIGHT_READ, 0, inout p_ok);
     if rslot != 0 { return -22; }
     var rd_out: VfsTextBuf = @zeroed();
-    if fermix_vfs_read_file_extract(inout vfs2, rslot, inout data_sec, inout rd_out) != 2 {
+    if vfs2.inout.read_file_extract(rslot, inout data_sec, inout rd_out) != 2 {
         return -23;
     }
     if rd_out.bytes[0] != 79 || rd_out.bytes[1] != 75 {
@@ -652,7 +649,7 @@ pub resilient struct VfsAssetsMount {
 
 @no_recursion
 fn assets_path_is_confined(rel_path: [u8]) -> i64 {
-    let plen: u32 = rel_path.len as u32;
+    let plen = rel_path.len as u32;
     if plen == 0 || plen > ASSETS_PATH_MAX {
         return VFS_ERR_PATH_ESCAPE;
     }
@@ -665,12 +662,12 @@ fn assets_path_is_confined(rel_path: [u8]) -> i64 {
         if i >= plen {
             break;
         }
-        let ch: u8 = rel_path[i];
+        let ch = rel_path[i];
         if ch < 32 || ch == 92 {
             return VFS_ERR_PATH_ESCAPE;
         }
         if ch == 47 {
-            let seg_len: u32 = i - seg_start;
+            let seg_len = i - seg_start;
             if seg_len == 0 {
                 return VFS_ERR_PATH_ESCAPE;
             }
@@ -684,7 +681,7 @@ fn assets_path_is_confined(rel_path: [u8]) -> i64 {
         }
         i = i + 1;
     }
-    let tail_len: u32 = plen - seg_start;
+    let tail_len = plen - seg_start;
     if tail_len == 0 {
         return VFS_ERR_PATH_ESCAPE;
     }
@@ -717,8 +714,8 @@ export "C" fn fermix_vfs_assets_mount(
     crc32: u32,
     pkg: [u8],
 ) -> i64 {
-    fermix_vfs_assets_init(inout mnt);
-    let buf_len: u32 = pkg.len as u32;
+    mnt.inout.assets_init();
+    let buf_len = pkg.len as u32;
     if dir_cap_id == 0 || buf_len < ASSETS_HEADER_SIZE {
         return VFS_ERR_BAD_MAGIC;
     }
@@ -732,7 +729,7 @@ export "C" fn fermix_vfs_assets_mount(
        pkg[4] != 0x4B || pkg[5] != 0x47 || pkg[6] != 0x31 || pkg[7] != 0x00 {
         return VFS_ERR_BAD_MAGIC;
     }
-    let min_toc_end: u32 = ASSETS_HEADER_SIZE + entry_count * ASSETS_TOC_ENTRY_SIZE;
+    let min_toc_end = ASSETS_HEADER_SIZE + entry_count * ASSETS_TOC_ENTRY_SIZE;
     if min_toc_end > total_size {
         return VFS_ERR_BAD_MAGIC;
     }
@@ -786,7 +783,7 @@ export "C" fn fermix_vfs_assets_list_dir(
     if (dir_cap_rights & RIGHT_READ) == 0 {
         return VFS_ERR_CAP_DENIED;
     }
-    let buf_len: u32 = pkg.len as u32;
+    let buf_len = pkg.len as u32;
     var count: i64 = 0;
     var pos: i64 = 0;
     var idx: u32 = 0;
@@ -794,13 +791,13 @@ export "C" fn fermix_vfs_assets_list_dir(
         if idx >= mnt.entry_count {
             break;
         }
-        let ent_off: u32 = ASSETS_HEADER_SIZE + idx * ASSETS_TOC_ENTRY_SIZE;
+        let ent_off = ASSETS_HEADER_SIZE + idx * ASSETS_TOC_ENTRY_SIZE;
         if ent_off + ASSETS_TOC_ENTRY_SIZE > buf_len {
             break;
         }
-        let plen_lo: u32 = pkg[ent_off + 14] as u32;
-        let plen_hi: u32 = (pkg[ent_off + 15] as u32) << 8;
-        var plen: u32 = plen_lo | plen_hi;
+        let plen_lo = pkg[ent_off + 14] as u32;
+        let plen_hi = (pkg[ent_off + 15] as u32) << 8;
+        var plen = plen_lo | plen_hi;
         if plen > ASSETS_PATH_MAX {
             plen = ASSETS_PATH_MAX;
         }

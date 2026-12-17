@@ -105,7 +105,7 @@ export "C" fn fermix_cap_mint(
     if kind == CAP_KIND_NONE {
         return CAP_ERR_BAD_KIND;
     }
-    let slot: i64 = find_free_slot(inout tbl);
+    let slot = tbl.inout.free_slot();
     if slot < 0 {
         return CAP_ERR_FULL;
     }
@@ -158,11 +158,11 @@ export "C" fn fermix_cap_attenuate(
     if tbl.in_use[parent_slot] == 0 || tbl.generation[parent_slot] != parent_gen {
         return CAP_ERR_REVOKED;
     }
-    let parent_r: u32 = tbl.rights[parent_slot];
+    let parent_r = tbl.rights[parent_slot];
     if (new_rights & parent_r) != new_rights {
         return CAP_ERR_AMPLIFY;
     }
-    let child_slot: i64 = find_free_slot(inout tbl);
+    let child_slot = tbl.inout.free_slot();
     if child_slot < 0 {
         return CAP_ERR_FULL;
     }
@@ -189,14 +189,14 @@ export "C" fn fermix_cap_delegate_sink(
     if src.in_use[src_slot] == 0 || src.generation[src_slot] != src_gen {
         return CAP_ERR_REVOKED;
     }
-    let cur_r: u32 = src.rights[src_slot];
+    let cur_r = src.rights[src_slot];
     if (cur_r & RIGHT_DELEGATE) == 0 {
         return CAP_ERR_DENIED;
     }
     if (attenuated_rights & cur_r) != attenuated_rights {
         return CAP_ERR_AMPLIFY;
     }
-    let dst_slot: i64 = find_free_slot(inout dst);
+    let dst_slot = dst.inout.free_slot();
     if dst_slot < 0 {
         return CAP_ERR_FULL;
     }
@@ -240,7 +240,7 @@ pub resilient struct DirPathBuf {
 
 // C2 DirCap path confinement: physically rejects `..` escape segments and leading `/`.
 export "C" fn fermix_cap_dir_path_safe(inout p: DirPathBuf) -> i64 {
-    let len: i64 = p.len;
+    let len = p.len;
     if len <= 0 || len > 32 {
         return CAP_ERR_PATH_ESCAPE;
     }
@@ -251,8 +251,8 @@ export "C" fn fermix_cap_dir_path_safe(inout p: DirPathBuf) -> i64 {
     while i < len {
         if p.bytes[i] == 46 { // '.'
             if i + 1 < len && p.bytes[i + 1] == 46 { // '..'
-                let prev_sep: bool = (i == 0) || (p.bytes[i - 1] == 47);
-                let next_sep: bool = (i + 2 == len) || (p.bytes[i + 2] == 47);
+                let prev_sep = (i == 0) || (p.bytes[i - 1] == 47);
+                let next_sep = (i + 2 == len) || (p.bytes[i + 2] == 47);
                 if prev_sep && next_sep {
                     return CAP_ERR_PATH_ESCAPE;
                 }
@@ -270,32 +270,31 @@ export "C" fn fermix_cap_ephemeral_use_and_burn(
     handle_gen: u32,
     req_rights: u32
 ) -> i64 {
-    let rc: i64 = fermix_cap_check(inout tbl, slot, handle_gen, CAP_KIND_EPHEMERAL_ADMIN, req_rights);
+    let rc = tbl.inout.check(slot, handle_gen, CAP_KIND_EPHEMERAL_ADMIN, req_rights);
     if rc != CAP_OK {
         return rc;
     }
     // Burn immediately on use (deterministic Drop).
-    return fermix_cap_revoke(inout tbl, slot);
+    return tbl.inout.revoke(slot);
 }
 
 // End-to-end pure-Fermix self-test for #11 C1-C4 inside QEMU.
 export "C" fn fermix_cap_self_test() -> i64 {
     var session_mgr: CapTable = @zeroed();
     var shell_task: CapTable = @zeroed();
-    fermix_cap_table_init(inout session_mgr, 1, 2);
-    fermix_cap_table_init(inout shell_task, 2, 2);
+    session_mgr.inout.table_init(1, 2);
+    shell_task.inout.table_init(2, 2);
 
     // C1: Newly spawned task starts in zero-authority vacuum.
-    if fermix_cap_active_count(inout shell_task) != 0 {
+    if shell_task.inout.active_count() != 0 {
         return -10;
     }
-    if fermix_cap_check(inout shell_task, 0, 1, CAP_KIND_DIR, RIGHT_READ) != CAP_ERR_REVOKED {
+    if shell_task.inout.check(0, 1, CAP_KIND_DIR, RIGHT_READ) != CAP_ERR_REVOKED {
         return -11;
     }
 
     // C2 + C4: SessionManager mints DirCap(READ|WRITE|DELEGATE) & NetCap(BIND).
-    let dir_slot: i64 = fermix_cap_mint(
-        inout session_mgr,
+    let dir_slot = session_mgr.inout.mint(
         CAP_KIND_DIR,
         0xD100,
         RIGHT_READ | RIGHT_WRITE | RIGHT_DELEGATE
@@ -303,25 +302,24 @@ export "C" fn fermix_cap_self_test() -> i64 {
     if dir_slot < 0 {
         return -12;
     }
-    let dir_gen: u32 = fermix_cap_slot_gen(inout session_mgr, dir_slot);
+    let dir_gen = session_mgr.inout.slot_gen(dir_slot);
 
     // C3 Law 1: Attenuation must reject amplification (RIGHT_EXEC not in parent).
-    if fermix_cap_attenuate(inout session_mgr, dir_slot, dir_gen, RIGHT_READ | RIGHT_EXEC) != CAP_ERR_AMPLIFY {
+    if session_mgr.inout.attenuate(dir_slot, dir_gen, RIGHT_READ | RIGHT_EXEC) != CAP_ERR_AMPLIFY {
         return -13;
     }
     // Valid attenuation: READ-only child.
-    let ro_slot: i64 = fermix_cap_attenuate(inout session_mgr, dir_slot, dir_gen, RIGHT_READ);
+    let ro_slot = session_mgr.inout.attenuate(dir_slot, dir_gen, RIGHT_READ);
     if ro_slot < 0 {
         return -14;
     }
-    let ro_gen: u32 = fermix_cap_slot_gen(inout session_mgr, ro_slot);
-    if fermix_cap_check(inout session_mgr, ro_slot, ro_gen, CAP_KIND_DIR, RIGHT_WRITE) != CAP_ERR_DENIED {
+    let ro_gen = session_mgr.inout.slot_gen(ro_slot);
+    if session_mgr.inout.check(ro_slot, ro_gen, CAP_KIND_DIR, RIGHT_WRITE) != CAP_ERR_DENIED {
         return -15;
     }
 
     // C3 Law 2: Explicit sink delegation moves DirCap from session_mgr to shell_task (READ|WRITE).
-    let shell_dir: i64 = fermix_cap_delegate_sink(
-        inout session_mgr,
+    let shell_dir = session_mgr.inout.delegate_sink(
         dir_slot,
         dir_gen,
         inout shell_task,
@@ -331,11 +329,11 @@ export "C" fn fermix_cap_self_test() -> i64 {
         return -16;
     }
     // Old handle in session_mgr is now revoked (moved).
-    if fermix_cap_check(inout session_mgr, dir_slot, dir_gen, CAP_KIND_DIR, RIGHT_READ) != CAP_ERR_REVOKED {
+    if session_mgr.inout.check(dir_slot, dir_gen, CAP_KIND_DIR, RIGHT_READ) != CAP_ERR_REVOKED {
         return -17;
     }
-    let shell_dir_gen: u32 = fermix_cap_slot_gen(inout shell_task, shell_dir);
-    if fermix_cap_check(inout shell_task, shell_dir, shell_dir_gen, CAP_KIND_DIR, RIGHT_READ | RIGHT_WRITE) != CAP_OK {
+    let shell_dir_gen = shell_task.inout.slot_gen(shell_dir);
+    if shell_task.inout.check(shell_dir, shell_dir_gen, CAP_KIND_DIR, RIGHT_READ | RIGHT_WRITE) != CAP_OK {
         return -18;
     }
 
@@ -346,7 +344,7 @@ export "C" fn fermix_cap_self_test() -> i64 {
     bad_path.bytes[2] = 47; // '/'
     bad_path.bytes[3] = 97; // 'a'
     bad_path.len = 4;
-    if fermix_cap_dir_path_safe(inout bad_path) != CAP_ERR_PATH_ESCAPE {
+    if bad_path.inout.dir_path_safe() != CAP_ERR_PATH_ESCAPE {
         return -19;
     }
     var ok_path: DirPathBuf = @zeroed();
@@ -354,28 +352,28 @@ export "C" fn fermix_cap_self_test() -> i64 {
     ok_path.bytes[1] = 47;  // '/'
     ok_path.bytes[2] = 97;  // 'a'
     ok_path.len = 3;
-    if fermix_cap_dir_path_safe(inout ok_path) != CAP_OK {
+    if ok_path.inout.dir_path_safe() != CAP_OK {
         return -20;
     }
 
     // C3 Law 3: O(1) generational revocation invalidates shell_dir immediately.
-    if fermix_cap_revoke(inout shell_task, shell_dir) != CAP_OK {
+    if shell_task.inout.revoke(shell_dir) != CAP_OK {
         return -21;
     }
-    if fermix_cap_check(inout shell_task, shell_dir, shell_dir_gen, CAP_KIND_DIR, RIGHT_READ) != CAP_ERR_REVOKED {
+    if shell_task.inout.check(shell_dir, shell_dir_gen, CAP_KIND_DIR, RIGHT_READ) != CAP_ERR_REVOKED {
         return -22;
     }
 
     // C4: Single-action ephemeral capability (replaces sudo): succeeds once, burns on Drop.
-    let eph_slot: i64 = fermix_cap_mint(inout shell_task, CAP_KIND_EPHEMERAL_ADMIN, 0xE901, RIGHT_UPGRADE);
+    let eph_slot = shell_task.inout.mint(CAP_KIND_EPHEMERAL_ADMIN, 0xE901, RIGHT_UPGRADE);
     if eph_slot < 0 {
         return -23;
     }
-    let eph_gen: u32 = fermix_cap_slot_gen(inout shell_task, eph_slot);
-    if fermix_cap_ephemeral_use_and_burn(inout shell_task, eph_slot, eph_gen, RIGHT_UPGRADE) != CAP_OK {
+    let eph_gen = shell_task.inout.slot_gen(eph_slot);
+    if shell_task.inout.ephemeral_use_and_burn(eph_slot, eph_gen, RIGHT_UPGRADE) != CAP_OK {
         return -24;
     }
-    if fermix_cap_ephemeral_use_and_burn(inout shell_task, eph_slot, eph_gen, RIGHT_UPGRADE) != CAP_ERR_REVOKED {
+    if shell_task.inout.ephemeral_use_and_burn(eph_slot, eph_gen, RIGHT_UPGRADE) != CAP_ERR_REVOKED {
         return -25;
     }
 

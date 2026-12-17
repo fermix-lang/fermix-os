@@ -19,14 +19,52 @@ static var g_pt_pool_used: usize = 0;
 static var g_pat_wc_active: i32 = 0;
 static var g_pat_msr_val: u64 = 0;
 static var g_pat_wc_pages: u64 = 0;
+static var g_simd_avx2: i32 = 0;
 
 // ============================================================================
 // Freestanding Memory Primitives (Clang PE32+ & HAL shared helpers)
 // ============================================================================
 
-export "C" fn memset(dst: usize, c: i32, n: usize) -> usize using (Mem) {
+export "C" fn memset(dst: usize, c: i32, n: usize) -> usize using (Mem, Asm) {
     let b = (c & 0xFF) as u8;
+    let b64 = b as u64;
+    let pat = b64 | (b64 << 8) | (b64 << 16) | (b64 << 24)
+        | (b64 << 32) | (b64 << 40) | (b64 << 48) | (b64 << 56);
     var i: usize = 0;
+    let use_avx2: i32 = raw(Mem) { g_simd_avx2 };
+    if use_avx2 != 0 && n >= 128 {
+        var cur = dst;
+        let end128 = dst + (n & (~127));
+        raw(Asm) {
+            @asm(
+                "vmovq %1, %%xmm0\n\tvpbroadcastq %%xmm0, %%ymm0\n\t1:\n\tvmovdqu %%ymm0, (%0)\n\tvmovdqu %%ymm0, 32(%0)\n\tvmovdqu %%ymm0, 64(%0)\n\tvmovdqu %%ymm0, 96(%0)\n\taddq $128, %0\n\tcmpq %2, %0\n\tjb 1b\n\tvzeroupper",
+                inout("+r", cur),
+                in("r", pat),
+                in("r", end128),
+                clobber("xmm0", "cc", "memory")
+            );
+        }
+        i = end128 - dst;
+    } else if n >= 64 {
+        var cur = dst;
+        let end64 = dst + (n & (~63));
+        raw(Asm) {
+            @asm(
+                "movq %1, %%xmm0\n\tpunpcklqdq %%xmm0, %%xmm0\n\t1:\n\tmovdqu %%xmm0, (%0)\n\tmovdqu %%xmm0, 16(%0)\n\tmovdqu %%xmm0, 32(%0)\n\tmovdqu %%xmm0, 48(%0)\n\taddq $64, %0\n\tcmpq %2, %0\n\tjb 1b",
+                inout("+r", cur),
+                in("r", pat),
+                in("r", end64),
+                clobber("xmm0", "cc", "memory")
+            );
+        }
+        i = end64 - dst;
+    }
+    while i + 8 <= n {
+        raw(Mem) {
+            @mmio_write.[u64](dst + i, pat);
+        }
+        i = i + 8;
+    }
     while i < n {
         raw(Mem) {
             @mmio_write.[u8](dst + i, b);
@@ -36,8 +74,45 @@ export "C" fn memset(dst: usize, c: i32, n: usize) -> usize using (Mem) {
     return dst;
 }
 
-export "C" fn memcpy(dst: usize, src: usize, n: usize) -> usize using (Mem) {
+export "C" fn memcpy(dst: usize, src: usize, n: usize) -> usize using (Mem, Asm) {
     var i: usize = 0;
+    let use_avx2: i32 = raw(Mem) { g_simd_avx2 };
+    if use_avx2 != 0 && n >= 128 {
+        var d = dst;
+        var s = src;
+        let end128 = dst + (n & (~127));
+        raw(Asm) {
+            @asm(
+                "1:\n\tvmovdqu (%1), %%ymm0\n\tvmovdqu 32(%1), %%ymm1\n\tvmovdqu 64(%1), %%ymm2\n\tvmovdqu 96(%1), %%ymm3\n\tvmovdqu %%ymm0, (%0)\n\tvmovdqu %%ymm1, 32(%0)\n\tvmovdqu %%ymm2, 64(%0)\n\tvmovdqu %%ymm3, 96(%0)\n\taddq $128, %1\n\taddq $128, %0\n\tcmpq %2, %0\n\tjb 1b\n\tvzeroupper",
+                inout("+r", d),
+                inout("+r", s),
+                in("r", end128),
+                clobber("xmm0", "xmm1", "xmm2", "xmm3", "cc", "memory")
+            );
+        }
+        i = end128 - dst;
+    } else if n >= 64 {
+        var d = dst;
+        var s = src;
+        let end64 = dst + (n & (~63));
+        raw(Asm) {
+            @asm(
+                "1:\n\tmovdqu (%1), %%xmm0\n\tmovdqu 16(%1), %%xmm1\n\tmovdqu 32(%1), %%xmm2\n\tmovdqu 48(%1), %%xmm3\n\tmovdqu %%xmm0, (%0)\n\tmovdqu %%xmm1, 16(%0)\n\tmovdqu %%xmm2, 32(%0)\n\tmovdqu %%xmm3, 48(%0)\n\taddq $64, %1\n\taddq $64, %0\n\tcmpq %2, %0\n\tjb 1b",
+                inout("+r", d),
+                inout("+r", s),
+                in("r", end64),
+                clobber("xmm0", "xmm1", "xmm2", "xmm3", "cc", "memory")
+            );
+        }
+        i = end64 - dst;
+    }
+    while i + 8 <= n {
+        let v: u64 = raw(Mem) { @mmio_read.[u64](src + i) };
+        raw(Mem) {
+            @mmio_write.[u64](dst + i, v);
+        }
+        i = i + 8;
+    }
     while i < n {
         let b: u8 = raw(Mem) { @mmio_read.[u8](src + i) };
         raw(Mem) {
@@ -71,11 +146,11 @@ export "C" fn memmove(dst: usize, src: usize, n: usize) -> usize using (Mem) {
     return dst;
 }
 
-export "C" fn uefi_memzero(dst: usize, n: usize) using (Mem) {
+export "C" fn uefi_memzero(dst: usize, n: usize) using (Mem, Asm) {
     let _r = memset(dst, 0, n);
 }
 
-export "C" fn uefi_memcpy(dst: usize, src: usize, n: usize) using (Mem) {
+export "C" fn uefi_memcpy(dst: usize, src: usize, n: usize) using (Mem, Asm) {
     let _r = memcpy(dst, src, n);
 }
 
@@ -227,6 +302,116 @@ export "C" fn uefi_write_cr3(val: u64) using (Asm) {
     raw(Asm) {
         @asm("mov %0, %%cr3", in("r", val), clobber("memory"));
     }
+}
+
+export "C" fn uefi_read_cr4() -> u64 using (Asm) {
+    var v: u64 = 0;
+    raw(Asm) {
+        @asm("mov %%cr4, %0", out("=r", v));
+    }
+    return v;
+}
+
+export "C" fn uefi_write_cr4(val: u64) using (Asm) {
+    raw(Asm) {
+        @asm("mov %0, %%cr4", in("r", val), clobber("memory"));
+    }
+}
+
+fn xgetbv0() -> u64 using (Asm) {
+    var lo: u32 = 0;
+    var hi: u32 = 0;
+    let idx: u32 = 0;
+    raw(Asm) {
+        @asm("xgetbv", out("=a", lo), out("=d", hi), in("c", idx));
+    }
+    return ((hi as u64) << 32) | (lo as u64);
+}
+
+fn xsetbv0(val: u64) using (Asm) {
+    let lo = (val & 0xFFFFFFFF) as u32;
+    let hi = (val >> 32) as u32;
+    let idx: u32 = 0;
+    raw(Asm) {
+        @asm("xsetbv", in("c", idx), in("a", lo), in("d", hi), clobber("memory"));
+    }
+}
+
+export "C" fn uefi_simd_init() -> i32 using (Mem, Asm) {
+    var a0: u32 = 0;
+    var b0: u32 = 0;
+    var c0: u32 = 0;
+    var d0: u32 = 0;
+    let pa0: usize = raw(Mem) { @ptr_to_int(@ptr_mut(a0)) };
+    let pb0: usize = raw(Mem) { @ptr_to_int(@ptr_mut(b0)) };
+    let pc0: usize = raw(Mem) { @ptr_to_int(@ptr_mut(c0)) };
+    let pd0: usize = raw(Mem) { @ptr_to_int(@ptr_mut(d0)) };
+    uefi_cpuid(0, 0, pa0, pb0, pc0, pd0);
+    if a0 < 7 {
+        raw(Mem) { g_simd_avx2 = 0; }
+        return 0;
+    }
+
+    var a1: u32 = 0;
+    var b1: u32 = 0;
+    var c1: u32 = 0;
+    var d1: u32 = 0;
+    let pa1: usize = raw(Mem) { @ptr_to_int(@ptr_mut(a1)) };
+    let pb1: usize = raw(Mem) { @ptr_to_int(@ptr_mut(b1)) };
+    let pc1: usize = raw(Mem) { @ptr_to_int(@ptr_mut(c1)) };
+    let pd1: usize = raw(Mem) { @ptr_to_int(@ptr_mut(d1)) };
+    uefi_cpuid(1, 0, pa1, pb1, pc1, pd1);
+
+    // Require XSAVE (bit 26) and AVX (bit 28) in CPUID.1:ECX
+    let has_xsave = (c1 & (1 << 26)) != 0;
+    let has_avx = (c1 & (1 << 28)) != 0;
+    if !has_xsave || !has_avx {
+        raw(Mem) { g_simd_avx2 = 0; }
+        return 0;
+    }
+
+    var a7: u32 = 0;
+    var b7: u32 = 0;
+    var c7: u32 = 0;
+    var d7: u32 = 0;
+    let pa7: usize = raw(Mem) { @ptr_to_int(@ptr_mut(a7)) };
+    let pb7: usize = raw(Mem) { @ptr_to_int(@ptr_mut(b7)) };
+    let pc7: usize = raw(Mem) { @ptr_to_int(@ptr_mut(c7)) };
+    let pd7: usize = raw(Mem) { @ptr_to_int(@ptr_mut(d7)) };
+    uefi_cpuid(7, 0, pa7, pb7, pc7, pd7);
+    if (b7 & (1 << 5)) == 0 {
+        raw(Mem) { g_simd_avx2 = 0; }
+        return 0;
+    }
+
+    // Ensure SSE + OSXSAVE enabled in CR0/CR4 before touching XCR0
+    let cr0 = uefi_read_cr0();
+    let new_cr0 = (cr0 & (~((1 as u64) << 2)) & (~((1 as u64) << 3))) | ((1 as u64) << 1);
+    if new_cr0 != cr0 {
+        uefi_write_cr0(new_cr0);
+    }
+    let cr4 = uefi_read_cr4();
+    let new_cr4 = cr4 | ((1 as u64) << 9) | ((1 as u64) << 10) | ((1 as u64) << 18);
+    if new_cr4 != cr4 {
+        uefi_write_cr4(new_cr4);
+    }
+
+    let xcr0 = xgetbv0();
+    if (xcr0 & 0x07) != 0x07 {
+        xsetbv0(xcr0 | 0x07);
+    }
+    let verified = xgetbv0();
+    if (verified & 0x06) == 0x06 {
+        raw(Mem) { g_simd_avx2 = 1; }
+        return 1;
+    }
+    raw(Mem) { g_simd_avx2 = 0; }
+    return 0;
+}
+
+export "C" fn uefi_simd_avx2_active() -> i32 using (Mem) {
+    let v: i32 = raw(Mem) { g_simd_avx2 };
+    return v;
 }
 
 export "C" fn uefi_cpuid(
@@ -386,6 +571,59 @@ export "C" fn fermix_os_trap(code: i32) using (Mem, Asm) {
 // ============================================================================
 
 export "C" fn uefi_tsc_calibrate() using (Mem, Asm) {
+    // Prefer architectural CPUID 0x15 (TSC/Crystal) or 0x16 (Base MHz) on modern Intel CPUs (Lunar Lake)
+    var max_leaf: u32 = 0;
+    var b0: u32 = 0;
+    var c0: u32 = 0;
+    var d0: u32 = 0;
+    let pml: usize = raw(Mem) { @ptr_to_int(@ptr_mut(max_leaf)) };
+    let pb0: usize = raw(Mem) { @ptr_to_int(@ptr_mut(b0)) };
+    let pc0: usize = raw(Mem) { @ptr_to_int(@ptr_mut(c0)) };
+    let pd0: usize = raw(Mem) { @ptr_to_int(@ptr_mut(d0)) };
+    uefi_cpuid(0, 0, pml, pb0, pc0, pd0);
+    if max_leaf >= 0x15 {
+        var denom: u32 = 0;
+        var numer: u32 = 0;
+        var crystal: u32 = 0;
+        var r15d: u32 = 0;
+        let pden: usize = raw(Mem) { @ptr_to_int(@ptr_mut(denom)) };
+        let pnum: usize = raw(Mem) { @ptr_to_int(@ptr_mut(numer)) };
+        let pcry: usize = raw(Mem) { @ptr_to_int(@ptr_mut(crystal)) };
+        let prd: usize = raw(Mem) { @ptr_to_int(@ptr_mut(r15d)) };
+        uefi_cpuid(0x15, 0, pden, pnum, pcry, prd);
+        if denom != 0 && numer != 0 && crystal != 0 {
+            let tsc_hz = ((crystal as u64) * (numer as u64)) / (denom as u64);
+            let per_us_cpuid = tsc_hz / 1000000;
+            if per_us_cpuid >= 500 && per_us_cpuid <= 10000 {
+                let now_tsc: u64 = uefi_rdtsc();
+                raw(Mem) {
+                    g_tsc_per_us = per_us_cpuid;
+                    g_boot_tsc = now_tsc;
+                }
+                return;
+            }
+        }
+    }
+    if max_leaf >= 0x16 {
+        var base_mhz: u32 = 0;
+        var max_mhz: u32 = 0;
+        var bus_mhz: u32 = 0;
+        var r16d: u32 = 0;
+        let pbm: usize = raw(Mem) { @ptr_to_int(@ptr_mut(base_mhz)) };
+        let pmm: usize = raw(Mem) { @ptr_to_int(@ptr_mut(max_mhz)) };
+        let pbus: usize = raw(Mem) { @ptr_to_int(@ptr_mut(bus_mhz)) };
+        let prd6: usize = raw(Mem) { @ptr_to_int(@ptr_mut(r16d)) };
+        uefi_cpuid(0x16, 0, pbm, pmm, pbus, prd6);
+        if base_mhz >= 500 && base_mhz <= 10000 {
+            let now_tsc: u64 = uefi_rdtsc();
+            raw(Mem) {
+                g_tsc_per_us = base_mhz as u64;
+                g_boot_tsc = now_tsc;
+            }
+            return;
+        }
+    }
+
     let p61 = uefi_inb(0x61);
     if p61 == 0xFF {
         raw(Mem) {
@@ -474,7 +712,7 @@ export "C" fn uefi_pt_pool_init(base: usize, pages: usize) using (Mem) {
     }
 }
 
-fn pt_pool_alloc_page() -> usize using (Mem) {
+fn pt_pool_alloc_page() -> usize using (Mem, Asm) {
     let base: usize = raw(Mem) { g_pt_pool_base };
     let used: usize = raw(Mem) { g_pt_pool_used };
     let pages: usize = raw(Mem) { g_pt_pool_pages };

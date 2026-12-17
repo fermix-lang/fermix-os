@@ -1485,10 +1485,34 @@ fn scan_root_hub_ports() using (Mem, Asm, FFI) {
         }
         p = p + 1;
     }
+    // USB 2.0 T_ATTDB requires >= 100ms debounce after HCRST/PP; USB 3.x link training can take 150-250ms.
+    // Wait at least 120ms, then poll up to 260ms until at least one root port asserts CCS (bit 0).
+    var min_wait_ms: u32 = 120;
     if powered_any {
-        delay_us(60000);
-    } else {
-        delay_us(15000);
+        min_wait_ms = 160;
+    }
+    let max_wait_ms: u32 = 260;
+    var waited_ms: u32 = 0;
+    var any_ccs = false;
+    while waited_ms < max_wait_ms {
+        delay_us(10000);
+        waited_ms = waited_ms + 10;
+        if waited_ms >= min_wait_ms {
+            var chk_p: u32 = 1;
+            while chk_p <= max_ports {
+                let c_addr = op_base + 0x400 + ((chk_p - 1) as usize) * 0x10;
+                if (mmio_r32(c_addr) & 1) != 0 {
+                    any_ccs = true;
+                    break;
+                }
+                chk_p = chk_p + 1;
+            }
+            if any_ccs {
+                // Allow sibling ports / SuperSpeed links a brief settle window
+                delay_us(40000);
+                break;
+            }
+        }
     }
 
     p = 1;
@@ -1822,7 +1846,7 @@ export "C" fn xhci_init(info_out: usize) -> i32 using (Mem, Asm, FFI) {
             return 0;
         }
         let active_ports: u32 = raw(Mem) { g_info.active_ports };
-        if active_ports >= best_ports {
+        if active_ports > best_ports {
             best_ports = active_ports;
             best_idx = idx;
         }
@@ -1848,7 +1872,36 @@ export "C" fn xhci_rescan(info_out: usize) -> i32 using (Mem, Asm, FFI) {
     }
     let active_idx: u32 = raw(Mem) { g_active_ctrl_idx };
     let active_loc: XhciPciLoc = raw(Mem) { g_controllers[active_idx] };
-    let _ = init_single_controller(active_loc, ctrl_count);
+
+    // First try a non-destructive port scan if the controller is already running (avoids HCRST dropping ports)
+    let is_init: i32 = raw(Mem) { g_info.initialized };
+    let op_base: usize = raw(Mem) { g_op_base };
+    var did_soft = false;
+    if is_init != 0 && op_base != 0 && (mmio_r32(op_base + 0x04) & 1) == 0 {
+        let meps_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_mouse_eps)) };
+        let keps_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_kbd_eps)) };
+        memzero(meps_addr, @sizeof.[XhciHidEndpoint]() * (XHCI_MAX_MOUSE_EPS as usize));
+        memzero(keps_addr, @sizeof.[XhciHidEndpoint]() * (XHCI_MAX_KBD_EPS as usize));
+        raw(Mem) {
+            g_mouse_ep_count = 0;
+            g_kbd_ep_count = 0;
+            g_info.active_ports = 0;
+            g_info.hubs_found = 0;
+            g_info.devices_enumerated = 0;
+            g_info.dev_log_count = 0;
+            g_info.mouse_bound = 0;
+            g_info.mouse_ep_count = 0;
+            g_info.kbd_bound = 0;
+            g_info.kbd_ep_count = 0;
+        }
+        scan_root_hub_ports();
+        did_soft = true;
+    }
+    let soft_ports: u32 = raw(Mem) { g_info.active_ports };
+    let soft_bound: i32 = raw(Mem) { g_info.mouse_bound };
+    if !did_soft || (soft_bound == 0 && soft_ports == 0) {
+        let _ = init_single_controller(active_loc, ctrl_count);
+    }
 
     let bound: i32 = raw(Mem) { g_info.mouse_bound };
     if bound == 0 && ctrl_count > 1 {

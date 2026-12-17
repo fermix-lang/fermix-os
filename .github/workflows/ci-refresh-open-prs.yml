@@ -4,18 +4,10 @@ run-name: CI Refresh Open PRs · ${{ github.sha }}
 on:
   push:
     branches: [main]
-    paths:
-      - '.github/workflows/ci.yml'
-      - '.github/workflows/pr-governance.yml'
-      - 'scripts/verify_governance.py'
-      - 'scripts/build_and_boot_qemu.py'
-      - 'TOOLCHAIN.toml'
   workflow_dispatch:
 
 permissions:
   contents: read
-  pull-requests: write
-  actions: write
 
 concurrency:
   group: ci-refresh-open-prs
@@ -24,10 +16,14 @@ concurrency:
 jobs:
   refresh-open-prs:
     name: Refresh Stale Open PRs
-    uses: fermix-lang/.github/.github/workflows/ci-refresh-open-prs.yml@2d98bc79cede081d50c0c7912e68e2a1cc6278d3
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: write
+    uses: fermix-lang/.github/.github/workflows/ci-refresh-open-prs.yml@1a3d7a20fc82dbd8d8a95389556c2d5fcf1c468c
     with:
       base_branch: main
       ci_workflow: ci.yml
-      control_plane_ref: 2d98bc79cede081d50c0c7912e68e2a1cc6278d3
+      control_plane_ref: 1a3d7a20fc82dbd8d8a95389556c2d5fcf1c468c
     secrets:
-      ci_bot_token: ${{ secrets.CI_BOT_TOKEN }}
+      ci_bot_token: ${{ secrets.CI_BOT_TOKEN || secrets.FERMIX_ORG_SYNC_TOKEN }}

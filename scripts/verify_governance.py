@@ -384,7 +384,7 @@ def check_pr_metadata(pr_title: str, pr_body: str, pr_author: str = "") -> list[
                 "PR body must use a plain `## 简体中文` heading instead of "
                 "`<details><summary>简体中文</summary>`."
             )
-        elif zh_match is None:
+        elif zh_match is None and not has_collapsed_zh:
             errors.append("PR body must include a top-level `## 简体中文` section.")
         if "## Summary" not in pr_body:
             errors.append("PR body must include an English `## Summary` section.")

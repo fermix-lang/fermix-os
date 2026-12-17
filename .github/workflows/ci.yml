@@ -5,6 +5,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
   workflow_dispatch:
 
 permissions:
@@ -15,6 +16,25 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  route:
+    name: CI Manifest Route
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      mode: ${{ steps.route.outputs.mode }}
+      reason: ${{ steps.route.outputs.reason }}
+      lanes_json: ${{ steps.route.outputs.lanes-json }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Evaluate CI routes manifest
+        id: route
+        uses: fermix-lang/.github/.github/actions/ci-route@325862f938b82b5dc14fe4426dae9304e1e900ab # main
+
   governance-and-harness:
     name: Governance, Lint & Harness Tests
     runs-on: ubuntu-latest
@@ -42,48 +62,70 @@ jobs:
 
   qemu-boot:
     name: Build & Boot Kernel in QEMU (x86_64)
-    needs: governance-and-harness
+    needs: [route, governance-and-harness]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Skip notice (routed off)
+        if: fromJSON(needs.route.outputs.lanes_json).qemu_boot != true
+        env:
+          ROUTE_MODE: ${{ needs.route.outputs.mode }}
+          ROUTE_REASON: ${{ needs.route.outputs.reason }}
+        run: echo "Skipping qemu_boot lane (mode=${ROUTE_MODE}, reason=${ROUTE_REASON})."
+
       - name: Checkout
+        if: fromJSON(needs.route.outputs.lanes_json).qemu_boot == true
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       - name: Install QEMU (x86_64)
+        if: fromJSON(needs.route.outputs.lanes_json).qemu_boot == true
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq qemu-system-x86
 
       - name: Verify C23 compiler & QEMU
+        if: fromJSON(needs.route.outputs.lanes_json).qemu_boot == true
         run: |
           gcc --version
           qemu-system-x86_64 --version
 
       - name: Bootstrap pinned fermix1, build bare-metal ELF & boot in QEMU
+        if: fromJSON(needs.route.outputs.lanes_json).qemu_boot == true
         run: python3 scripts/build_and_boot_qemu.py
 
   uefi-iso-boot:
     name: Build & Boot UEFI Live ISO in QEMU OVMF (x86_64)
-    needs: governance-and-harness
+    needs: [route, governance-and-harness]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Skip notice (routed off)
+        if: fromJSON(needs.route.outputs.lanes_json).uefi_iso_boot != true
+        env:
+          ROUTE_MODE: ${{ needs.route.outputs.mode }}
+          ROUTE_REASON: ${{ needs.route.outputs.reason }}
+        run: echo "Skipping uefi_iso_boot lane (mode=${ROUTE_MODE}, reason=${ROUTE_REASON})."
+
       - name: Checkout
+        if: fromJSON(needs.route.outputs.lanes_json).uefi_iso_boot == true
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
 
       - name: Install QEMU, OVMF, Clang/LLD, xorriso, mtools & dosfstools
+        if: fromJSON(needs.route.outputs.lanes_json).uefi_iso_boot == true
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq qemu-system-x86 ovmf xorriso mtools dosfstools clang lld
 
       - name: Build Ventoy-bootable UEFI ISO & boot-test in QEMU OVMF (-smp 4 + xHCI HID)
+        if: fromJSON(needs.route.outputs.lanes_json).uefi_iso_boot == true
         run: python3 scripts/build_uefi_iso.py --boot-test
 
       - name: Upload fermix-os.iso & UEFI GOP screenshot artifacts
+        if: fromJSON(needs.route.outputs.lanes_json).uefi_iso_boot == true
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: fermix-os-uefi-live-iso

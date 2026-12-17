@@ -1,0 +1,74 @@
+{
+  "schema": "fermix-ci-routes-v1",
+  "always_full_events": [
+    "push",
+    "merge_group",
+    "workflow_dispatch"
+  ],
+  "always_full_paths": [
+    ".github/ci-routes.json",
+    ".github/workflows/ci.yml",
+    "TOOLCHAIN.toml"
+  ],
+  "known_top_level_paths": [
+    ".gitattributes",
+    ".github",
+    ".gitignore",
+    ".trae",
+    "AGENTS.md",
+    "LICENSE",
+    "LICENSE-MULAN",
+    "README.md",
+    "README.zh-CN.md",
+    "TOOLCHAIN.toml",
+    "assets",
+    "boot",
+    "docs",
+    "hal",
+    "kernel",
+    "pyproject.toml",
+    "scripts",
+    "tests",
+    "user",
+    "uv.lock"
+  ],
+  "lanes": {
+    "governance": {
+      "always_run": true,
+      "description": "Governance checks, Ruff lint, Mypy strict typecheck, and Python unit tests."
+    },
+    "qemu_boot": {
+      "description": "Bootstrap pinned fermix1, build bare-metal ELF kernel, and boot in QEMU (x86_64).",
+      "patterns": [
+        "assets/**",
+        "boot/**",
+        "hal/**",
+        "kernel/**",
+        "user/**",
+        "scripts/bootstrap_compiler.py",
+        "scripts/build_and_boot_qemu.py",
+        "scripts/pack_fmxpkg.py",
+        "TOOLCHAIN.toml",
+        "pyproject.toml",
+        "uv.lock"
+      ]
+    },
+    "uefi_iso_boot": {
+      "description": "Build Ventoy-bootable UEFI Live ISO and boot-test in QEMU OVMF (x86_64).",
+      "patterns": [
+        "assets/**",
+        "boot/**",
+        "hal/**",
+        "kernel/**",
+        "user/**",
+        "scripts/bootstrap_compiler.py",
+        "scripts/build_uefi_iso.py",
+        "scripts/gen_aa_font.py",
+        "scripts/pack_fmxpkg.py",
+        "TOOLCHAIN.toml",
+        "pyproject.toml",
+        "uv.lock"
+      ]
+    }
+  }
+}

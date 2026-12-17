@@ -23,6 +23,39 @@ const COLOR_RED: u32 = 0xF85149;
 const COLOR_TEXT: u32 = 0xF0F6FC;
 const COLOR_MUTED: u32 = 0x8B949E;
 
+// Pure value color triple with operator-overloaded channel arithmetic (#98a).
+pub struct Rgb {
+    r: i64,
+    g: i64,
+    b: i64,
+}
+
+impl Rgb {
+    fn add(self: Rgb, rhs: Rgb) -> Rgb {
+        return Rgb.{ r: self.r + rhs.r, g: self.g + rhs.g, b: self.b + rhs.b };
+    }
+
+    fn sub(self: Rgb, rhs: Rgb) -> Rgb {
+        return Rgb.{ r: self.r - rhs.r, g: self.g - rhs.g, b: self.b - rhs.b };
+    }
+
+    fn mul(self: Rgb, rhs: Rgb) -> Rgb {
+        return Rgb.{ r: self.r * rhs.r, g: self.g * rhs.g, b: self.b * rhs.b };
+    }
+
+    fn div(self: Rgb, rhs: Rgb) -> Rgb {
+        return Rgb.{ r: self.r / rhs.r, g: self.g / rhs.g, b: self.b / rhs.b };
+    }
+
+    fn eq(self: Rgb, rhs: Rgb) -> bool {
+        return self.r == rhs.r && self.g == rhs.g && self.b == rhs.b;
+    }
+
+    fn neg(self: Rgb) -> Rgb {
+        return Rgb.{ r: -self.r, g: -self.g, b: -self.b };
+    }
+}
+
 // Reserved surface/window descriptor for Mini-Xfce compositor (`wm_comp.fmx`, #20).
 pub resilient struct FbSurfaceDesc {
     id: i64,
@@ -70,16 +103,86 @@ pub resilient struct FbConsoleLog {
     chars: [u8; 4096],
 }
 
+// Unpack a 32-bit GOP pixel (BGRX or RGBX) into an `Rgb` value triple.
+@no_recursion
+fn rgb_from_packed(fmt: u32, packed: u32) -> Rgb {
+    if fmt == FB_FMT_RGBX {
+        return Rgb.{
+            r: (packed & 0xFF) as i64,
+            g: ((packed >> 8) & 0xFF) as i64,
+            b: ((packed >> 16) & 0xFF) as i64,
+        };
+    }
+    return Rgb.{
+        r: ((packed >> 16) & 0xFF) as i64,
+        g: ((packed >> 8) & 0xFF) as i64,
+        b: (packed & 0xFF) as i64,
+    };
+}
+
+// Pack an `Rgb` value into BGRX/RGBX using 4-lane `Simd[i64, 4]` masks and bitfield merge.
+@no_recursion
+fn rgb_pack(sink c: Rgb, fmt: u32) -> u32 {
+    let v = Simd[i64, 4].{ c.r, c.g, c.b, 0 };
+    let mask = Simd[i64, 4].splat(0xFF);
+    let clamped = v & mask;
+    let r = clamped & Simd[i64, 4].{ 0xFF, 0, 0, 0 };
+    let g = clamped & Simd[i64, 4].{ 0, 0xFF, 0, 0 };
+    let b = clamped & Simd[i64, 4].{ 0, 0, 0xFF, 0 };
+    let g_shift = g * 256;
+    let rgbx = r | g_shift | (b * 65536);
+    let bgrx = b | g_shift | (r * 65536);
+    let all_ones = Simd[i64, 4].splat(-1);
+    var choose = Simd[i64, 4].splat(0);
+    if fmt == FB_FMT_RGBX {
+        choose = all_ones;
+    }
+    let selected = (rgbx & choose) | (bgrx & (choose ^ all_ones));
+    return selected.reduce_add() as u32;
+}
+
+// Blend two `Rgb` colors with integer alpha using pure math operator overloads.
+@no_recursion
+fn rgb_blend(bg: Rgb, fg: Rgb, alpha: i64) -> Rgb {
+    let a = Rgb.{ r: alpha, g: alpha, b: alpha };
+    let inv = Rgb.{ r: 255, g: 255, b: 255 } - a;
+    let bias = Rgb.{ r: 127, g: 127, b: 127 };
+    let scale = Rgb.{ r: 255, g: 255, b: 255 };
+    let bg_scaled = bg * inv;
+    let fg_scaled = fg * a;
+    let mixed = bg_scaled + fg_scaled + bias;
+    return mixed / scale;
+}
+
+// `Simd[i64, 4]` lane-parallel alpha blend (exercises add/sub/mul/reduce_add).
+@no_recursion
+fn simd_blend(bg: Rgb, fg: Rgb, alpha: i64) -> Rgb {
+    let bgv = Simd[i64, 4].{ bg.r, bg.g, bg.b, 0 };
+    let fgv = Simd[i64, 4].{ fg.r, fg.g, fg.b, 0 };
+    let a = Simd[i64, 4].splat(alpha);
+    let inv = Simd[i64, 4].splat(255) - a;
+    let mixed = bgv * inv + fgv * a + Simd[i64, 4].splat(127);
+    return Rgb.{
+        r: ((mixed[0] / 255) & 0xFF) as i64,
+        g: ((mixed[1] / 255) & 0xFF) as i64,
+        b: ((mixed[2] / 255) & 0xFF) as i64,
+    };
+}
+
 // Pack canonical 0x00RRGGBB color into 32-bit UEFI GOP pixel format (BGRX or RGBX).
 @no_recursion
 export "C" fn fermix_fb_pack_color(pixel_format: u32, rgb: u32) -> u32 {
-    let r: u32 = (rgb >> 16) & 0xFF;
-    let g: u32 = (rgb >> 8) & 0xFF;
-    let b: u32 = rgb & 0xFF;
-    if pixel_format == FB_FMT_RGBX {
-        return r | (g << 8) | (b << 16);
-    }
-    return b | (g << 8) | (r << 16);
+    let color = rgb_from_packed(FB_FMT_BGRX, rgb);
+    return color.sink.pack(pixel_format);
+}
+
+// Alpha-blend two packed GOP pixels in canonical format.
+@no_recursion
+export "C" fn fermix_fb_blend_color(pixel_format: u32, bg: u32, fg: u32, alpha: u32) -> u32 {
+    let bg_c = rgb_from_packed(pixel_format, bg);
+    let fg_c = rgb_from_packed(pixel_format, fg);
+    let blended = rgb_blend(bg_c, fg_c, alpha as i64);
+    return blended.sink.pack(pixel_format);
 }
 
 // Auto-scale 2x on >= 1920px wide screens (e.g. 2880x1800 Mechrevo Unbounded 14).
@@ -122,10 +225,10 @@ export "C" fn fermix_fb_dirty_union(
     if fb_w <= 0 || fb_h <= 0 || w <= 0 || h <= 0 {
         return 0;
     }
-    var nx0: i64 = x;
-    var ny0: i64 = y;
-    var nx1: i64 = x + w;
-    var ny1: i64 = y + h;
+    var nx0 = x;
+    var ny0 = y;
+    var nx1 = x + w;
+    var ny1 = y + h;
 
     if nx0 < 0 {
         nx0 = 0;
@@ -221,7 +324,7 @@ export "C" fn fermix_fb_compute_layout(
     if width < 640 || height < 480 {
         return -1;
     }
-    let sc: i64 = fermix_fb_calc_scale(width, height);
+    let sc = fermix_fb_calc_scale(width, height);
     lay.width = width;
     lay.height = height;
     lay.scale = sc;
@@ -237,40 +340,40 @@ export "C" fn fermix_fb_compute_layout(
     lay.term_h = height - lay.topbar_h;
 
     // 5 compact panel action items on the top bar: [@docs] [hello] [能力] [压测] [重启]
-    let btn_y: i64 = 4 * sc;
-    let btn_h: i64 = 22 * sc;
-    let gap: i64 = 6 * sc;
-    var cur_x: i64 = 108 * sc;
+    let btn_y = 4 * sc;
+    let btn_h = 22 * sc;
+    let gap = 6 * sc;
+    var cur_x = 108 * sc;
 
-    let w0: i64 = 58 * sc;
+    let w0 = 58 * sc;
     lay.btn_x[0] = cur_x;
     lay.btn_y[0] = btn_y;
     lay.btn_w[0] = w0;
     lay.btn_h[0] = btn_h;
     cur_x = cur_x + w0 + gap;
 
-    let w1: i64 = 58 * sc;
+    let w1 = 58 * sc;
     lay.btn_x[1] = cur_x;
     lay.btn_y[1] = btn_y;
     lay.btn_w[1] = w1;
     lay.btn_h[1] = btn_h;
     cur_x = cur_x + w1 + gap;
 
-    let w2: i64 = 52 * sc;
+    let w2 = 52 * sc;
     lay.btn_x[2] = cur_x;
     lay.btn_y[2] = btn_y;
     lay.btn_w[2] = w2;
     lay.btn_h[2] = btn_h;
     cur_x = cur_x + w2 + gap;
 
-    let w3: i64 = 52 * sc;
+    let w3 = 52 * sc;
     lay.btn_x[3] = cur_x;
     lay.btn_y[3] = btn_y;
     lay.btn_w[3] = w3;
     lay.btn_h[3] = btn_h;
     cur_x = cur_x + w3 + gap;
 
-    let w4: i64 = 52 * sc;
+    let w4 = 52 * sc;
     lay.btn_x[4] = cur_x;
     lay.btn_y[4] = btn_y;
     lay.btn_w[4] = w4;
@@ -385,8 +488,8 @@ export "C" fn fermix_fb_glyph_row(ch: u8, row: i64) -> u8 {
     if row < 0 || row >= 16 {
         return 0;
     }
-    let packed: u64 = glyph_packed_8x8(ch);
-    let r8: u64 = (row / 2) as u64;
+    let packed = glyph_packed_8x8(ch);
+    let r8 = (row / 2) as u64;
     return ((packed >> (r8 * 8)) & 0xFF) as u8;
 }
 
@@ -419,8 +522,8 @@ export "C" fn fermix_fb_cursor_pixel(cx: i64, cy: i64) -> u8 {
     if cx < 0 || cx >= 12 || cy < 0 || cy >= 18 {
         return 0;
     }
-    let packed: u32 = cursor_row_packed(cy);
-    let bit: u32 = 1 << (cx as u32);
+    let packed = cursor_row_packed(cy);
+    let bit = 1 << (cx as u32);
     if (packed & bit) != 0 {
         return 1;
     }
@@ -466,7 +569,7 @@ export "C" fn fermix_fb_log_push_char(inout log: FbConsoleLog, line_idx: i64, ch
     if line_idx < 0 || line_idx >= FB_LOG_LINES {
         return -1;
     }
-    let cur: i64 = log.line_len[line_idx];
+    let cur = log.line_len[line_idx];
     if cur >= FB_LOG_COLS {
         return -2;
     }
@@ -479,7 +582,7 @@ export "C" fn fermix_fb_log_push_char(inout log: FbConsoleLog, line_idx: i64, ch
 @no_recursion
 export "C" fn fermix_fb_log_next_line(inout log: FbConsoleLog) -> i64 {
     if log.line_count < FB_LOG_LINES {
-        let idx: i64 = log.line_count;
+        let idx = log.line_count;
         log.line_count = log.line_count + 1;
         log.line_len[idx] = 0;
         log.line_kind[idx] = 0;
@@ -503,7 +606,7 @@ export "C" fn fermix_fb_log_next_line(inout log: FbConsoleLog) -> i64 {
         }
         row = row + 1;
     }
-    let last: i64 = FB_LOG_LINES - 1;
+    let last = FB_LOG_LINES - 1;
     log.line_len[last] = 0;
     log.line_kind[last] = 0;
     var c: i64 = 0;
@@ -532,7 +635,7 @@ export "C" fn fermix_fb_self_test() -> i64 {
     }
     // 3. Minimal topbar + fullscreen terminal geometry sanity
     var lay: FbLayout = @zeroed();
-    if fermix_fb_compute_layout(inout lay, 2880, 1800, FB_FMT_BGRX) != 0 {
+    if lay.inout.compute_layout(2880, 1800, FB_FMT_BGRX) != 0 {
         return -13;
     }
     if lay.scale != 2 || lay.topbar_h != 60 || lay.term_y != 60 || lay.term_h != 1740 {
@@ -543,28 +646,28 @@ export "C" fn fermix_fb_self_test() -> i64 {
     }
     // 4. Dirty-rect union, clipping, and 2px (8-byte) horizontal alignment
     var dr: FbDirtyRect = @zeroed();
-    fermix_fb_dirty_reset(inout dr);
-    if fermix_fb_dirty_is_empty(inout dr) != 1 {
+    dr.inout.dirty_reset();
+    if dr.inout.is_empty() != 1 {
         return -16;
     }
-    if fermix_fb_dirty_union(inout dr, 2880, 1800, 13, 10, 15, 20) != 1 {
+    if dr.inout.dirty_union(2880, 1800, 13, 10, 15, 20) != 1 {
         return -17;
     }
     if dr.x0 != 12 || dr.x1 != 28 || dr.y0 != 10 || dr.y1 != 30 {
         return -18;
     }
-    if fermix_fb_dirty_union(inout dr, 2880, 1800, 2875, 1790, 20, 20) != 1 {
+    if dr.inout.dirty_union(2880, 1800, 2875, 1790, 20, 20) != 1 {
         return -19;
     }
-    if dr.x0 != 12 || dr.x1 != 2880 || dr.y1 != 1800 || fermix_fb_dirty_is_empty(inout dr) != 0 {
+    if dr.x0 != 12 || dr.x1 != 2880 || dr.y1 != 1800 || dr.inout.is_empty() != 0 {
         return -20;
     }
     // 5. Mini-Xfce surface descriptor hit-test contract
     var surf: FbSurfaceDesc = @zeroed();
-    if fermix_fb_surface_init(inout surf, 1, 100, 80, 640, 480, 1) != 0 {
+    if surf.inout.surface_init(1, 100, 80, 640, 480, 1) != 0 {
         return -21;
     }
-    if fermix_fb_surface_hit_test(inout surf, 150, 120) != 1 || fermix_fb_surface_hit_test(inout surf, 50, 50) != 0 {
+    if surf.inout.surface_hit_test(150, 120) != 1 || surf.inout.surface_hit_test(50, 50) != 0 {
         return -22;
     }
     // 6. Font and cursor sanity
@@ -573,20 +676,42 @@ export "C" fn fermix_fb_self_test() -> i64 {
     }
     // 7. Fullscreen UTF-8 console log ring scrolling (32 lines)
     var log: FbConsoleLog = @zeroed();
-    fermix_fb_log_init(inout log);
+    log.inout.log_init();
     var n: i64 = 0;
     loop(max = 36) {
         if n >= 36 {
             break;
         }
-        let idx: i64 = fermix_fb_log_next_line(inout log);
-        if fermix_fb_log_push_char(inout log, idx, 65) != 1 {
+        let idx = log.inout.next_line();
+        if log.inout.push_char(idx, 65) != 1 {
             return -24;
         }
         n = n + 1;
     }
     if log.line_count != FB_LOG_LINES {
         return -25;
+    }
+    // 8. Operator-overloaded Rgb arithmetic and Simd blend parity (#98a)
+    let a = Rgb.{ r: 3, g: 4, b: 5 };
+    let b = Rgb.{ r: 1, g: 2, b: 3 };
+    let sum = a + b;
+    let diff = a - b;
+    let prod = a * b;
+    let quot = prod / a;
+    let neg = -b;
+    if !(sum == Rgb.{ r: 4, g: 6, b: 8 }) || !(diff == Rgb.{ r: 2, g: 2, b: 2 }) {
+        return -26;
+    }
+    if !(quot == Rgb.{ r: 1, g: 2, b: 3 }) || neg.r != -1 || neg.g != -2 || neg.b != -3 {
+        return -27;
+    }
+    let bg_c = Rgb.{ r: 0, g: 0, b: 0 };
+    let fg_c = Rgb.{ r: 255, g: 255, b: 255 };
+    if !(rgb_blend(bg_c, fg_c, 128) == simd_blend(bg_c, fg_c, 128)) {
+        return -28;
+    }
+    if fermix_fb_blend_color(FB_FMT_BGRX, 0x000000, 0xFFFFFF, 128) != 0x00808080 {
+        return -29;
     }
     return 0;
 }

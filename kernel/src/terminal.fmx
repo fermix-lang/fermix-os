@@ -106,14 +106,14 @@ fn recompute_grid(inout vp: FbTermViewport) -> i64 {
     if vp.client_w < 128 || vp.client_h < 64 {
         return TERM_ERR_BAD_VIEWPORT;
     }
-    var sc: i64 = vp.scale;
+    var sc = vp.scale;
     if sc < 1 {
         sc = 1;
     }
-    let cell_w: i64 = 8 * sc;
-    let cell_h: i64 = 16 * sc;
-    var cols: i64 = vp.client_w / cell_w;
-    var rows: i64 = vp.client_h / cell_h;
+    let cell_w = 8 * sc;
+    let cell_h = 16 * sc;
+    var cols = vp.client_w / cell_w;
+    var rows = vp.client_h / cell_h;
     if cols < 16 {
         cols = 16;
     }
@@ -142,7 +142,7 @@ export "C" fn fermix_term_viewport_maximized(
     if screen_w < 320 || screen_h < 240 || topbar_h < 0 || topbar_h >= screen_h {
         return TERM_ERR_BAD_VIEWPORT;
     }
-    var sc: i64 = scale;
+    var sc = scale;
     if sc < 1 {
         sc = 1;
     }
@@ -157,7 +157,7 @@ export "C" fn fermix_term_viewport_maximized(
     vp.client_y = topbar_h;
     vp.client_w = screen_w;
     vp.client_h = screen_h - topbar_h;
-    return recompute_grid(inout vp);
+    return vp.inout.grid();
 }
 
 @no_recursion
@@ -173,11 +173,11 @@ export "C" fn fermix_term_viewport_floating(
     if win_w < 200 || win_h < 120 || titlebar_h < 16 || titlebar_h >= win_h {
         return TERM_ERR_BAD_VIEWPORT;
     }
-    var sc: i64 = scale;
+    var sc = scale;
     if sc < 1 {
         sc = 1;
     }
-    let pad: i64 = 4 * sc;
+    let pad = 4 * sc;
     vp.mode = TERM_MODE_FLOATING;
     vp.win_x = win_x;
     vp.win_y = win_y;
@@ -189,7 +189,7 @@ export "C" fn fermix_term_viewport_floating(
     vp.client_y = win_y + titlebar_h;
     vp.client_w = win_w - (2 * pad);
     vp.client_h = win_h - titlebar_h - pad;
-    return recompute_grid(inout vp);
+    return vp.inout.grid();
 }
 
 @no_recursion
@@ -200,7 +200,7 @@ export "C" fn fermix_term_init(
     topbar_h: i64,
     scale: i64,
 ) -> i64 {
-    let rc: i64 = fermix_term_viewport_maximized(inout t.vp, screen_w, screen_h, topbar_h, scale);
+    let rc = t.vp.inout.viewport_maximized(screen_w, screen_h, topbar_h, scale);
     if rc != 0 {
         return rc;
     }
@@ -260,7 +260,7 @@ export "C" fn fermix_term_set_viewport(inout t: TerminalState, inout vp: FbTermV
     if t.cursor_row >= t.vp.rows {
         t.cursor_row = t.vp.rows - 1;
     }
-    let max_scroll: i64 = t.ring_count - t.vp.rows;
+    let max_scroll = t.ring_count - t.vp.rows;
     if max_scroll <= 0 {
         t.scroll_offset = 0;
     } else if t.scroll_offset > max_scroll {
@@ -297,7 +297,7 @@ export "C" fn fermix_term_bind_cap(
     t.cap_used[slot] = 1;
     t.cap_rights[slot] = rights;
     t.cap_name_len[slot] = name.len;
-    let base: i64 = slot * TERM_CAP_NAME_MAX;
+    let base = slot * TERM_CAP_NAME_MAX;
     var k: i64 = 0;
     loop(max = 16) {
         if k >= TERM_CAP_NAME_MAX {
@@ -344,15 +344,15 @@ export "C" fn fermix_term_push_line(
     inout txt: TermTextBuf,
     kind: u8,
 ) -> i64 {
-    let slot: i64 = alloc_ring_slot(inout t, kind);
-    var n: i64 = txt.len;
+    let slot = t.inout.ring_slot(kind);
+    var n = txt.len;
     if n < 0 {
         n = 0;
     }
     if n > TERM_LINE_BYTES {
         n = TERM_LINE_BYTES;
     }
-    let base: i64 = slot * TERM_LINE_BYTES;
+    let base = slot * TERM_LINE_BYTES;
     var i: i64 = 0;
     loop(max = 128) {
         if i >= n {
@@ -379,12 +379,12 @@ export "C" fn fermix_term_scroll_up(inout t: TerminalState, lines: i64) -> i64 {
     if lines <= 0 {
         return t.scroll_offset;
     }
-    let max_scroll: i64 = t.ring_count - t.vp.rows;
+    let max_scroll = t.ring_count - t.vp.rows;
     if max_scroll <= 0 {
         t.scroll_offset = 0;
         return 0;
     }
-    var next_off: i64 = t.scroll_offset + lines;
+    var next_off = t.scroll_offset + lines;
     if next_off > max_scroll {
         next_off = max_scroll;
     }
@@ -398,7 +398,7 @@ export "C" fn fermix_term_scroll_down(inout t: TerminalState, lines: i64) -> i64
     if lines <= 0 {
         return t.scroll_offset;
     }
-    var next_off: i64 = t.scroll_offset - lines;
+    var next_off = t.scroll_offset - lines;
     if next_off < 0 {
         next_off = 0;
     }
@@ -432,7 +432,7 @@ fn recompute_input_cursor(inout t: TerminalState) {
         if i >= t.input_len {
             break;
         }
-        let w: i64 = utf8_cell_width_for_lead(t.input_buf[i]);
+        let w = utf8_cell_width_for_lead(t.input_buf[i]);
         if w > 0 {
             if col + w > t.vp.cols {
                 col = w;
@@ -464,7 +464,7 @@ export "C" fn fermix_term_input_byte(inout t: TerminalState, ch: u8) -> i64 {
             if t.input_len <= 0 {
                 break;
             }
-            let last_b: u8 = t.input_buf[t.input_len - 1];
+            let last_b = t.input_buf[t.input_len - 1];
             t.input_buf[t.input_len - 1] = 0;
             t.input_len = t.input_len - 1;
             popped = popped + 1;
@@ -473,7 +473,7 @@ export "C" fn fermix_term_input_byte(inout t: TerminalState, ch: u8) -> i64 {
                 break;
             }
         }
-        recompute_input_cursor(inout t);
+        t.inout.input_cursor();
         t.dirty = 1;
         return popped;
     }
@@ -485,7 +485,7 @@ export "C" fn fermix_term_input_byte(inout t: TerminalState, ch: u8) -> i64 {
         }
         t.input_buf[t.input_len] = ch;
         t.input_len = t.input_len + 1;
-        recompute_input_cursor(inout t);
+        t.inout.input_cursor();
         t.dirty = 1;
         return t.input_len;
     }
@@ -518,7 +518,7 @@ fn find_term_cap(inout t: TerminalState, start: i64, len: i64) -> i64 {
             break;
         }
         if t.cap_used[i] != 0 && t.cap_name_len[i] == len {
-            let base: i64 = i * TERM_CAP_NAME_MAX;
+            let base = i * TERM_CAP_NAME_MAX;
             var ok: i64 = 1;
             var k: i64 = 0;
             loop(max = 16) {
@@ -552,7 +552,7 @@ fn push_short_tag(inout t: TerminalState, kind: u8, b0: u8, b1: u8, b2: u8, b3: 
     msg.bytes[6] = b6;
     msg.bytes[7] = b7;
     msg.len = n;
-    fermix_term_push_line(inout t, inout msg, kind);
+    t.inout.push_line(inout msg, kind);
 }
 
 // Dispatch the current input buffer as a capability-scoped terminal command.
@@ -584,17 +584,17 @@ export "C" fn fermix_term_dispatch_cmd(inout t: TerminalState) -> i64 {
         ei = ei + 1;
     }
     echo.len = t.input_len;
-    fermix_term_push_line(inout t, inout echo, TERM_KIND_PROMPT);
+    t.inout.push_line(inout echo, TERM_KIND_PROMPT);
 
     // Parse command verb
-    let cmd_start: i64 = pos;
+    let cmd_start = pos;
     loop(max = 128) {
         if pos >= t.input_len || t.input_buf[pos] == 32 {
             break;
         }
         pos = pos + 1;
     }
-    let cmd_len: i64 = pos - cmd_start;
+    let cmd_len = pos - cmd_start;
 
     // Skip spaces before optional argument
     loop(max = 128) {
@@ -603,38 +603,38 @@ export "C" fn fermix_term_dispatch_cmd(inout t: TerminalState) -> i64 {
         }
         pos = pos + 1;
     }
-    let arg_start: i64 = pos;
+    let arg_start = pos;
     loop(max = 128) {
         if pos >= t.input_len || t.input_buf[pos] == 32 {
             break;
         }
         pos = pos + 1;
     }
-    let arg_len: i64 = pos - arg_start;
+    let arg_len = pos - arg_start;
 
-    var rc: i64 = TERM_ERR_UNKNOWN_CMD;
+    var rc = TERM_ERR_UNKNOWN_CMD;
     t.last_ls_cap_idx = -1;
 
     // Reject `sudo` physically (115, 117, 100, 111)
-    if eq_input_token(inout t, cmd_start, cmd_len, 115, 117, 100, 111, 0, 0, 0, 4) == 1 {
-        push_short_tag(inout t, TERM_KIND_ERR, 78, 79, 95, 83, 85, 68, 79, 0, 7);
+    if t.inout.input_token(cmd_start, cmd_len, 115, 117, 100, 111, 0, 0, 0, 4) == 1 {
+        t.inout.short_tag(TERM_KIND_ERR, 78, 79, 95, 83, 85, 68, 79, 0, 7);
         rc = TERM_ERR_NO_SUDO;
-    } else if eq_input_token(inout t, cmd_start, cmd_len, 104, 101, 108, 112, 0, 0, 0, 4) == 1 {
+    } else if t.inout.input_token(cmd_start, cmd_len, 104, 101, 108, 112, 0, 0, 0, 4) == 1 {
         // `help`
-        push_short_tag(inout t, TERM_KIND_ACCENT, 72, 69, 76, 80, 95, 79, 75, 0, 7);
+        t.inout.short_tag(TERM_KIND_ACCENT, 72, 69, 76, 80, 95, 79, 75, 0, 7);
         t.cmd_executed = t.cmd_executed + 1;
         rc = TERM_CMD_HELP;
-    } else if eq_input_token(inout t, cmd_start, cmd_len, 99, 97, 112, 115, 0, 0, 0, 4) == 1 {
+    } else if t.inout.input_token(cmd_start, cmd_len, 99, 97, 112, 115, 0, 0, 0, 4) == 1 {
         // `caps`
-        push_short_tag(inout t, TERM_KIND_OK, 67, 65, 80, 83, 95, 79, 75, 0, 7);
+        t.inout.short_tag(TERM_KIND_OK, 67, 65, 80, 83, 95, 79, 75, 0, 7);
         t.cmd_executed = t.cmd_executed + 1;
         rc = TERM_CMD_CAPS;
-    } else if eq_input_token(inout t, cmd_start, cmd_len, 115, 121, 115, 105, 110, 102, 111, 7) == 1 {
+    } else if t.inout.input_token(cmd_start, cmd_len, 115, 121, 115, 105, 110, 102, 111, 7) == 1 {
         // `sysinfo`
-        push_short_tag(inout t, TERM_KIND_ACCENT, 83, 89, 83, 73, 78, 70, 79, 0, 7);
+        t.inout.short_tag(TERM_KIND_ACCENT, 83, 89, 83, 73, 78, 70, 79, 0, 7);
         t.cmd_executed = t.cmd_executed + 1;
         rc = TERM_CMD_SYSINFO;
-    } else if eq_input_token(inout t, cmd_start, cmd_len, 99, 108, 101, 97, 114, 0, 0, 5) == 1 {
+    } else if t.inout.input_token(cmd_start, cmd_len, 99, 108, 101, 97, 114, 0, 0, 5) == 1 {
         // `clear`
         t.ring_head = 0;
         t.ring_count = 0;
@@ -642,43 +642,43 @@ export "C" fn fermix_term_dispatch_cmd(inout t: TerminalState) -> i64 {
         t.cursor_row = 0;
         t.cmd_executed = t.cmd_executed + 1;
         rc = TERM_CMD_CLEAR;
-    } else if eq_input_token(inout t, cmd_start, cmd_len, 108, 115, 0, 0, 0, 0, 0, 2) == 1 {
+    } else if t.inout.input_token(cmd_start, cmd_len, 108, 115, 0, 0, 0, 0, 0, 2) == 1 {
         // `ls @<cap>` — zero ambient root `/`
         if arg_len <= 0 || t.input_buf[arg_start] == 47 {
             // Missing target or starts with '/' (ASCII 47) -> reject ambient root
-            push_short_tag(inout t, TERM_KIND_ERR, 78, 79, 95, 82, 79, 79, 84, 0, 7);
+            t.inout.short_tag(TERM_KIND_ERR, 78, 79, 95, 82, 79, 79, 84, 0, 7);
             rc = TERM_ERR_NO_AMBIENT_ROOT;
         } else if t.input_buf[arg_start] != 64 || arg_len < 2 {
             // Must start with '@' (ASCII 64)
-            push_short_tag(inout t, TERM_KIND_ERR, 78, 69, 69, 68, 95, 67, 65, 80, 8);
+            t.inout.short_tag(TERM_KIND_ERR, 78, 69, 69, 68, 95, 67, 65, 80, 8);
             rc = TERM_ERR_UNKNOWN_CAP;
         } else {
-            let cap_idx: i64 = find_term_cap(inout t, arg_start + 1, arg_len - 1);
+            let cap_idx = t.inout.term_cap(arg_start + 1, arg_len - 1);
             if cap_idx < 0 {
-                push_short_tag(inout t, TERM_KIND_ERR, 66, 65, 68, 95, 67, 65, 80, 0, 7);
+                t.inout.short_tag(TERM_KIND_ERR, 66, 65, 68, 95, 67, 65, 80, 0, 7);
                 rc = TERM_ERR_UNKNOWN_CAP;
             } else if (t.cap_rights[cap_idx] & TERM_CAP_READ) == 0 {
-                push_short_tag(inout t, TERM_KIND_ERR, 68, 69, 78, 73, 69, 68, 0, 0, 6);
+                t.inout.short_tag(TERM_KIND_ERR, 68, 69, 78, 73, 69, 68, 0, 0, 6);
                 rc = TERM_ERR_DENIED;
             } else {
                 t.last_ls_cap_idx = cap_idx;
-                push_short_tag(inout t, TERM_KIND_OK, 76, 83, 95, 79, 75, 0, 0, 0, 5);
+                t.inout.short_tag(TERM_KIND_OK, 76, 83, 95, 79, 75, 0, 0, 0, 5);
                 t.cmd_executed = t.cmd_executed + 1;
                 rc = TERM_CMD_LS;
             }
         }
-    } else if eq_input_token(inout t, cmd_start, cmd_len, 114, 117, 110, 45, 108, 49, 0, 6) == 1 {
+    } else if t.inout.input_token(cmd_start, cmd_len, 114, 117, 110, 45, 108, 49, 0, 6) == 1 {
         // `run-l1` — L1 static ELF64 W^X validation & status
-        push_short_tag(inout t, TERM_KIND_OK, 76, 49, 95, 79, 75, 0, 0, 0, 5);
+        t.inout.short_tag(TERM_KIND_OK, 76, 49, 95, 79, 75, 0, 0, 0, 5);
         t.cmd_executed = t.cmd_executed + 1;
         rc = TERM_CMD_RUN_L1;
-    } else if cmd_len == 11 && eq_input_token(inout t, cmd_start, 7, 104, 111, 116, 45, 117, 112, 103, 7) == 1 && eq_input_token(inout t, cmd_start + 7, 4, 114, 97, 100, 101, 0, 0, 0, 4) == 1 {
+    } else if cmd_len == 11 && t.inout.input_token(cmd_start, 7, 104, 111, 116, 45, 117, 112, 103, 7) == 1 && t.inout.input_token(cmd_start + 7, 4, 114, 97, 100, 101, 0, 0, 0, 4) == 1 {
         // `hot-upgrade` — D4 "FMX1" resilient VWT live version bump
-        push_short_tag(inout t, TERM_KIND_OK, 70, 77, 88, 49, 95, 79, 75, 0, 7);
+        t.inout.short_tag(TERM_KIND_OK, 70, 77, 88, 49, 95, 79, 75, 0, 7);
         t.cmd_executed = t.cmd_executed + 1;
         rc = TERM_CMD_HOT_UPGRADE;
     } else {
-        push_short_tag(inout t, TERM_KIND_ERR, 85, 78, 75, 95, 67, 77, 68, 0, 7);
+        t.inout.short_tag(TERM_KIND_ERR, 85, 78, 75, 95, 67, 77, 68, 0, 7);
         rc = TERM_ERR_UNKNOWN_CMD;
     }
 
@@ -701,11 +701,11 @@ export "C" fn fermix_term_dispatch_cmd(inout t: TerminalState) -> i64 {
 
 @no_recursion
 fn feed_cmd_4(inout t: TerminalState, b0: u8, b1: u8, b2: u8, b3: u8) -> i64 {
-    fermix_term_input_byte(inout t, b0);
-    fermix_term_input_byte(inout t, b1);
-    fermix_term_input_byte(inout t, b2);
-    fermix_term_input_byte(inout t, b3);
-    return fermix_term_dispatch_cmd(inout t);
+    t.inout.input_byte(b0);
+    t.inout.input_byte(b1);
+    t.inout.input_byte(b2);
+    t.inout.input_byte(b3);
+    return t.inout.dispatch_cmd();
 }
 
 // Deterministic pure-Fermix self-test for Mini-Xfce D2 windowed capability terminal.
@@ -713,7 +713,7 @@ fn feed_cmd_4(inout t: TerminalState, b0: u8, b1: u8, b2: u8, b3: u8) -> i64 {
 export "C" fn fermix_terminal_self_test() -> i64 {
     // 1. Maximized viewport on 2880x1800 @ 2x scale (60px topbar)
     var term: TerminalState = @zeroed();
-    if fermix_term_init(inout term, 2880, 1800, 60, 2) != 0 {
+    if term.inout.init(2880, 1800, 60, 2) != 0 {
         return -10;
     }
     if term.vp.mode != TERM_MODE_MAXIMIZED || term.vp.client_y != 60 || term.vp.client_h != 1740 {
@@ -725,13 +725,13 @@ export "C" fn fermix_terminal_self_test() -> i64 {
 
     // 2. Switch to floating window viewport (640x400 at (80, 100), titlebar 32px, scale 1)
     var flt: FbTermViewport = @zeroed();
-    if fermix_term_viewport_floating(inout flt, 80, 100, 640, 400, 32, 1) != 0 {
+    if flt.inout.viewport_floating(80, 100, 640, 400, 32, 1) != 0 {
         return -13;
     }
     if flt.mode != TERM_MODE_FLOATING || flt.client_x != 84 || flt.client_y != 132 || flt.cols != 79 || flt.rows != 22 {
         return -14;
     }
-    if fermix_term_set_viewport(inout term, inout flt) != 0 {
+    if term.inout.set_viewport(inout flt) != 0 {
         return -15;
     }
 
@@ -742,7 +742,7 @@ export "C" fn fermix_terminal_self_test() -> i64 {
     docs_name.bytes[2] = 99;  // c
     docs_name.bytes[3] = 115; // s
     docs_name.len = 4;
-    if fermix_term_bind_cap(inout term, inout docs_name, TERM_CAP_READ) != 0 {
+    if term.inout.bind_cap(inout docs_name, TERM_CAP_READ) != 0 {
         return -16;
     }
     var tmp_name: TermTextBuf = @zeroed();
@@ -750,24 +750,24 @@ export "C" fn fermix_terminal_self_test() -> i64 {
     tmp_name.bytes[1] = 109; // m
     tmp_name.bytes[2] = 112; // p
     tmp_name.len = 3;
-    if fermix_term_bind_cap(inout term, inout tmp_name, TERM_CAP_READ | TERM_CAP_WRITE) != 1 {
+    if term.inout.bind_cap(inout tmp_name, TERM_CAP_READ | TERM_CAP_WRITE) != 1 {
         return -17;
     }
 
     // 4. UTF-8 line editing + 3-byte CJK char ("中" = 0xE4 0xB8 0xAD) + multibyte Backspace
-    fermix_term_input_byte(inout term, 65);   // 'A' -> col 1
-    fermix_term_input_byte(inout term, 0xE4); // CJK lead -> col 3
-    fermix_term_input_byte(inout term, 0xB8); // continuation
-    fermix_term_input_byte(inout term, 0xAD); // continuation
+    term.inout.input_byte(65);   // 'A' -> col 1
+    term.inout.input_byte(0xE4); // CJK lead -> col 3
+    term.inout.input_byte(0xB8); // continuation
+    term.inout.input_byte(0xAD); // continuation
     if term.input_len != 4 || term.cursor_col != 3 {
         return -18;
     }
     // Single Backspace must erase all 3 bytes of "中" and return cursor to col 1
-    if fermix_term_input_byte(inout term, 8) != 3 || term.input_len != 1 || term.cursor_col != 1 {
+    if term.inout.input_byte(8) != 3 || term.input_len != 1 || term.cursor_col != 1 {
         return -19;
     }
     // Erase 'A'
-    if fermix_term_input_byte(inout term, 127) != 1 || term.input_len != 0 || term.cursor_col != 0 {
+    if term.inout.input_byte(127) != 1 || term.input_len != 0 || term.cursor_col != 0 {
         return -20;
     }
 
@@ -777,95 +777,95 @@ export "C" fn fermix_terminal_self_test() -> i64 {
         if wi >= 85 {
             break;
         }
-        fermix_term_input_byte(inout term, 120); // 'x'
+        term.inout.input_byte(120); // 'x'
         wi = wi + 1;
     }
     if term.wrap_count != 1 || term.cursor_col != 6 {
         return -21;
     }
     // Clear input by dispatching unknown command
-    if fermix_term_dispatch_cmd(inout term) != TERM_ERR_UNKNOWN_CMD || term.input_len != 0 {
+    if term.inout.dispatch_cmd() != TERM_ERR_UNKNOWN_CMD || term.input_len != 0 {
         return -22;
     }
 
     // 6. Capability-scoped command dispatch: help, caps, ls @docs, sysinfo
-    if feed_cmd_4(inout term, 104, 101, 108, 112) != TERM_CMD_HELP {
+    if term.inout.cmd_4(104, 101, 108, 112) != TERM_CMD_HELP {
         return -23;
     }
-    if feed_cmd_4(inout term, 99, 97, 112, 115) != TERM_CMD_CAPS {
+    if term.inout.cmd_4(99, 97, 112, 115) != TERM_CMD_CAPS {
         return -24;
     }
     // `ls @docs`
-    fermix_term_input_byte(inout term, 108); // l
-    fermix_term_input_byte(inout term, 115); // s
-    fermix_term_input_byte(inout term, 32);  // ' '
-    fermix_term_input_byte(inout term, 64);  // '@'
-    fermix_term_input_byte(inout term, 100); // d
-    fermix_term_input_byte(inout term, 111); // o
-    fermix_term_input_byte(inout term, 99);  // c
-    fermix_term_input_byte(inout term, 115); // s
-    if fermix_term_dispatch_cmd(inout term) != TERM_CMD_LS {
+    term.inout.input_byte(108); // l
+    term.inout.input_byte(115); // s
+    term.inout.input_byte(32);  // ' '
+    term.inout.input_byte(64);  // '@'
+    term.inout.input_byte(100); // d
+    term.inout.input_byte(111); // o
+    term.inout.input_byte(99);  // c
+    term.inout.input_byte(115); // s
+    if term.inout.dispatch_cmd() != TERM_CMD_LS {
         return -25;
     }
     // `sysinfo`
-    fermix_term_input_byte(inout term, 115);
-    fermix_term_input_byte(inout term, 121);
-    fermix_term_input_byte(inout term, 115);
-    fermix_term_input_byte(inout term, 105);
-    fermix_term_input_byte(inout term, 110);
-    fermix_term_input_byte(inout term, 102);
-    fermix_term_input_byte(inout term, 111);
-    if fermix_term_dispatch_cmd(inout term) != TERM_CMD_SYSINFO {
+    term.inout.input_byte(115);
+    term.inout.input_byte(121);
+    term.inout.input_byte(115);
+    term.inout.input_byte(105);
+    term.inout.input_byte(110);
+    term.inout.input_byte(102);
+    term.inout.input_byte(111);
+    if term.inout.dispatch_cmd() != TERM_CMD_SYSINFO {
         return -26;
     }
     // `run-l1`
-    fermix_term_input_byte(inout term, 114);
-    fermix_term_input_byte(inout term, 117);
-    fermix_term_input_byte(inout term, 110);
-    fermix_term_input_byte(inout term, 45);
-    fermix_term_input_byte(inout term, 108);
-    fermix_term_input_byte(inout term, 49);
-    if fermix_term_dispatch_cmd(inout term) != TERM_CMD_RUN_L1 {
+    term.inout.input_byte(114);
+    term.inout.input_byte(117);
+    term.inout.input_byte(110);
+    term.inout.input_byte(45);
+    term.inout.input_byte(108);
+    term.inout.input_byte(49);
+    if term.inout.dispatch_cmd() != TERM_CMD_RUN_L1 {
         return -36;
     }
     // `hot-upgrade`
-    fermix_term_input_byte(inout term, 104);
-    fermix_term_input_byte(inout term, 111);
-    fermix_term_input_byte(inout term, 116);
-    fermix_term_input_byte(inout term, 45);
-    fermix_term_input_byte(inout term, 117);
-    fermix_term_input_byte(inout term, 112);
-    fermix_term_input_byte(inout term, 103);
-    fermix_term_input_byte(inout term, 114);
-    fermix_term_input_byte(inout term, 97);
-    fermix_term_input_byte(inout term, 100);
-    fermix_term_input_byte(inout term, 101);
-    if fermix_term_dispatch_cmd(inout term) != TERM_CMD_HOT_UPGRADE {
+    term.inout.input_byte(104);
+    term.inout.input_byte(111);
+    term.inout.input_byte(116);
+    term.inout.input_byte(45);
+    term.inout.input_byte(117);
+    term.inout.input_byte(112);
+    term.inout.input_byte(103);
+    term.inout.input_byte(114);
+    term.inout.input_byte(97);
+    term.inout.input_byte(100);
+    term.inout.input_byte(101);
+    if term.inout.dispatch_cmd() != TERM_CMD_HOT_UPGRADE {
         return -37;
     }
 
     // 7. Zero ambient root `/` and zero `sudo` enforcement
     // `ls /` -> TERM_ERR_NO_AMBIENT_ROOT
-    fermix_term_input_byte(inout term, 108);
-    fermix_term_input_byte(inout term, 115);
-    fermix_term_input_byte(inout term, 32);
-    fermix_term_input_byte(inout term, 47); // '/'
-    if fermix_term_dispatch_cmd(inout term) != TERM_ERR_NO_AMBIENT_ROOT {
+    term.inout.input_byte(108);
+    term.inout.input_byte(115);
+    term.inout.input_byte(32);
+    term.inout.input_byte(47); // '/'
+    if term.inout.dispatch_cmd() != TERM_ERR_NO_AMBIENT_ROOT {
         return -27;
     }
     // `sudo` -> TERM_ERR_NO_SUDO
-    if feed_cmd_4(inout term, 115, 117, 100, 111) != TERM_ERR_NO_SUDO {
+    if term.inout.cmd_4(115, 117, 100, 111) != TERM_ERR_NO_SUDO {
         return -28;
     }
     // `ls @etc` (unbound cap) -> TERM_ERR_UNKNOWN_CAP
-    fermix_term_input_byte(inout term, 108);
-    fermix_term_input_byte(inout term, 115);
-    fermix_term_input_byte(inout term, 32);
-    fermix_term_input_byte(inout term, 64);
-    fermix_term_input_byte(inout term, 101);
-    fermix_term_input_byte(inout term, 116);
-    fermix_term_input_byte(inout term, 99);
-    if fermix_term_dispatch_cmd(inout term) != TERM_ERR_UNKNOWN_CAP {
+    term.inout.input_byte(108);
+    term.inout.input_byte(115);
+    term.inout.input_byte(32);
+    term.inout.input_byte(64);
+    term.inout.input_byte(101);
+    term.inout.input_byte(116);
+    term.inout.input_byte(99);
+    if term.inout.dispatch_cmd() != TERM_ERR_UNKNOWN_CAP {
         return -29;
     }
 
@@ -878,30 +878,30 @@ export "C" fn fermix_terminal_self_test() -> i64 {
         if li >= 70 {
             break;
         }
-        fermix_term_push_line(inout term, inout line_msg, TERM_KIND_NORMAL);
+        term.inout.push_line(inout line_msg, TERM_KIND_NORMAL);
         li = li + 1;
     }
     if term.ring_count != TERM_HISTORY_LINES {
         return -30;
     }
     // 64 history lines, 22 visible rows -> max scroll offset = 42
-    if fermix_term_scroll_up(inout term, 100) != 42 {
+    if term.inout.scroll_up(100) != 42 {
         return -31;
     }
-    if fermix_term_scroll_down(inout term, 12) != 30 {
+    if term.inout.scroll_down(12) != 30 {
         return -32;
     }
-    if fermix_term_scroll_down(inout term, 50) != 0 {
+    if term.inout.scroll_down(50) != 0 {
         return -33;
     }
 
     // 9. `clear` resets scrollback ring
-    fermix_term_input_byte(inout term, 99);
-    fermix_term_input_byte(inout term, 108);
-    fermix_term_input_byte(inout term, 101);
-    fermix_term_input_byte(inout term, 97);
-    fermix_term_input_byte(inout term, 114);
-    if fermix_term_dispatch_cmd(inout term) != TERM_CMD_CLEAR || term.ring_count != 0 || term.scroll_offset != 0 {
+    term.inout.input_byte(99);
+    term.inout.input_byte(108);
+    term.inout.input_byte(101);
+    term.inout.input_byte(97);
+    term.inout.input_byte(114);
+    if term.inout.dispatch_cmd() != TERM_CMD_CLEAR || term.ring_count != 0 || term.scroll_offset != 0 {
         return -34;
     }
     if term.cmd_executed != 7 {

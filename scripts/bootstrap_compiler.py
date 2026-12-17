@@ -10,6 +10,7 @@ import shlex
 import shutil
 import subprocess
 import tomllib
+import urllib.error
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
@@ -83,6 +84,26 @@ def _download_raw(repo: str, ref: str, rel_path: str, dest: Path) -> None:
         dest.write_bytes(resp.read())
 
 
+def _download_raw_with_fallback(
+    repo: str,
+    ref: str,
+    rel_paths: tuple[str, ...],
+    dest: Path,
+) -> None:
+    last_err: Exception | None = None
+    for rel_path in rel_paths:
+        try:
+            _download_raw(repo, ref, rel_path, dest)
+            return
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                last_err = exc
+                continue
+            raise
+    if last_err is not None:
+        raise last_err
+
+
 def bootstrap_fermix1(
     root: Path = ROOT,
     fermix_dir: Path | None = None,
@@ -98,7 +119,12 @@ def bootstrap_fermix1(
     if local_dir is not None:
         resolved_local = local_dir.resolve()
         seed_c = resolved_local / "bootstrap" / "seed" / "fermix1.c"
-        runtime_dir = resolved_local / "crates" / "fermix-std" / "runtime"
+        top_runtime = resolved_local / "runtime"
+        runtime_dir = (
+            top_runtime
+            if (top_runtime / "fermix_std.c").is_file() and (top_runtime / "fermix_std.h").is_file()
+            else resolved_local / "crates" / "fermix-std" / "runtime"
+        )
         std_c = runtime_dir / "fermix_std.c"
         std_h = runtime_dir / "fermix_std.h"
         for required in (seed_c, std_c, std_h):
@@ -122,17 +148,17 @@ def bootstrap_fermix1(
             print(f"[bootstrap] downloading fermix1.c from {source_label}...")
             _download_raw(contract.repo, contract.ref, "bootstrap/seed/fermix1.c", seed_c)
         if not std_c.is_file():
-            _download_raw(
+            _download_raw_with_fallback(
                 contract.repo,
                 contract.ref,
-                "crates/fermix-std/runtime/fermix_std.c",
+                ("runtime/fermix_std.c", "crates/fermix-std/runtime/fermix_std.c"),
                 std_c,
             )
         if not std_h.is_file():
-            _download_raw(
+            _download_raw_with_fallback(
                 contract.repo,
                 contract.ref,
-                "crates/fermix-std/runtime/fermix_std.h",
+                ("runtime/fermix_std.h", "crates/fermix-std/runtime/fermix_std.h"),
                 std_h,
             )
 

@@ -86,8 +86,8 @@ pub frozen struct FmxPkgSliceBounds {
 fn read_le16(buf: [u8], pos: u32) -> u16
 where requires(pos + 2 <= buf.len)
 {
-    let b0: u16 = buf[pos] as u16;
-    let b1: u16 = (buf[pos + 1] as u16) << 8;
+    let b0 = buf[pos] as u16;
+    let b1 = (buf[pos + 1] as u16) << 8;
     return b0 | b1;
 }
 
@@ -95,16 +95,16 @@ where requires(pos + 2 <= buf.len)
 fn read_le32(buf: [u8], pos: u32) -> u32
 where requires(pos + 4 <= buf.len)
 {
-    let b0: u32 = buf[pos] as u32;
-    let b1: u32 = (buf[pos + 1] as u32) << 8;
-    let b2: u32 = (buf[pos + 2] as u32) << 16;
-    let b3: u32 = (buf[pos + 3] as u32) << 24;
+    let b0 = buf[pos] as u32;
+    let b1 = (buf[pos + 1] as u32) << 8;
+    let b2 = (buf[pos + 2] as u32) << 16;
+    let b3 = (buf[pos + 3] as u32) << 24;
     return b0 | b1 | b2 | b3;
 }
 
 @no_recursion
 fn crc32_update_byte(crc_in: u32, byte_val: u8) -> u32 {
-    var crc: u32 = crc_in ^ (byte_val as u32);
+    var crc = crc_in ^ (byte_val as u32);
     var bit: u32 = 0;
     loop(max = 8) {
         if bit >= 8 {
@@ -122,7 +122,7 @@ fn crc32_update_byte(crc_in: u32, byte_val: u8) -> u32 {
 
 @no_recursion
 fn crc32_update_range(crc_in: u32, buf: [u8], start: u32, len: u32) -> u32 {
-    let total_len: u32 = buf.len as u32;
+    let total_len = buf.len as u32;
     var end: u32 = 0;
     if !@checked_add.[u32](start, len, inout end) {
         return crc_in;
@@ -131,8 +131,8 @@ fn crc32_update_range(crc_in: u32, buf: [u8], start: u32, len: u32) -> u32 {
         return crc_in;
     }
 
-    var crc: u32 = crc_in;
-    var pos: u32 = start;
+    var crc = crc_in;
+    var pos = start;
     var blk: u32 = 0;
     loop(max = 4096) {
         if pos >= end || blk >= FMXPKG_CRC_MAX_BLOCKS {
@@ -154,7 +154,7 @@ fn crc32_update_range(crc_in: u32, buf: [u8], start: u32, len: u32) -> u32 {
 
 @no_recursion
 export "C" fn fmxpkg_crc32(data: [u8], start: u32, len: u32) -> u32 {
-    let total_len: u32 = data.len as u32;
+    let total_len = data.len as u32;
     var end: u32 = 0;
     if !@checked_add.[u32](start, len, inout end) {
         return 0;
@@ -162,7 +162,7 @@ export "C" fn fmxpkg_crc32(data: [u8], start: u32, len: u32) -> u32 {
     if end > total_len {
         return 0;
     }
-    let acc: u32 = crc32_update_range(0xFFFFFFFF, data, start, len);
+    let acc = crc32_update_range(0xFFFFFFFF, data, start, len);
     return acc ^ 0xFFFFFFFF;
 }
 
@@ -171,7 +171,7 @@ fn path_slice_is_safe(buf: [u8], start: u32, path_len: u32) -> u8 {
     if path_len == 0 || path_len > FMXPKG_PATH_MAX {
         return 0;
     }
-    let total_len: u32 = buf.len as u32;
+    let total_len = buf.len as u32;
     var end: u32 = 0;
     if !@checked_add.[u32](start, path_len, inout end) {
         return 0;
@@ -179,8 +179,8 @@ fn path_slice_is_safe(buf: [u8], start: u32, path_len: u32) -> u8 {
     if end > total_len {
         return 0;
     }
-    let first: u8 = buf[start];
-    let last: u8 = buf[start + path_len - 1];
+    let first = buf[start];
+    let last = buf[start + path_len - 1];
     // Reject leading or trailing '/' (47)
     if first == 47 || last == 47 {
         return 0;
@@ -192,13 +192,13 @@ fn path_slice_is_safe(buf: [u8], start: u32, path_len: u32) -> u8 {
         if i >= path_len {
             break;
         }
-        let ch: u8 = buf[start + i];
+        let ch = buf[start + i];
         // Reject NUL (0), control chars (< 32), and backslash '\' (92)
         if ch < 32 || ch == 92 {
             return 0;
         }
         if ch == 47 { // '/'
-            let seg_len: u32 = i - seg_start;
+            let seg_len = i - seg_start;
             if seg_len == 0 {
                 return 0; // empty segment "//"
             }
@@ -213,7 +213,7 @@ fn path_slice_is_safe(buf: [u8], start: u32, path_len: u32) -> u8 {
         i = i + 1;
     }
 
-    let final_len: u32 = path_len - seg_start;
+    let final_len = path_len - seg_start;
     if final_len == 0 {
         return 0;
     }
@@ -237,8 +237,8 @@ fn compare_paths(
     off_b: u32,
     len_b: u32
 ) -> i64 {
-    let total_a: u32 = buf_a.len as u32;
-    let total_b: u32 = buf_b.len as u32;
+    let total_a = buf_a.len as u32;
+    let total_b = buf_b.len as u32;
     var end_a: u32 = 0;
     var end_b: u32 = 0;
     if !@checked_add.[u32](off_a, len_a, inout end_a) || end_a > total_a {
@@ -248,7 +248,7 @@ fn compare_paths(
         return 1;
     }
 
-    var min_len: u32 = len_a;
+    var min_len = len_a;
     if len_b < min_len {
         min_len = len_b;
     }
@@ -258,8 +258,8 @@ fn compare_paths(
         if i >= min_len {
             break;
         }
-        let ca: u8 = buf_a[off_a + i];
-        let cb: u8 = buf_b[off_b + i];
+        let ca = buf_a[off_a + i];
+        let cb = buf_b[off_b + i];
         if ca < cb {
             return -1;
         }
@@ -281,44 +281,44 @@ fn compare_paths(
 @no_recursion
 export "C" fn fmxpkg_validate_header(pkg: [u8]) -> FmxPkgHeader {
     var hdr: FmxPkgHeader = @zeroed();
-    let buf_len: u32 = pkg.len as u32;
+    let buf_len = pkg.len as u32;
     if buf_len < FMXPKG_HEADER_SIZE {
         hdr.err = FmxPkgError.TruncatedHeader;
         return hdr;
     }
 
-    let magic_lo: u32 = read_le32(pkg, 0);
-    let magic_hi: u32 = read_le32(pkg, 4);
+    let magic_lo = read_le32(pkg, 0);
+    let magic_hi = read_le32(pkg, 4);
     if magic_lo != FMXPKG_MAGIC_LO || magic_hi != FMXPKG_MAGIC_HI {
         hdr.err = FmxPkgError.BadMagic;
         return hdr;
     }
 
-    let version: u16 = read_le16(pkg, 8);
+    let version = read_le16(pkg, 8);
     if version != FMXPKG_VERSION {
         hdr.err = FmxPkgError.UnsupportedVersion;
         return hdr;
     }
 
-    let flags: u16 = read_le16(pkg, 10);
+    let flags = read_le16(pkg, 10);
     if flags != 0 {
         hdr.err = FmxPkgError.UnsupportedFlags;
         return hdr;
     }
 
-    let entry_count: u32 = read_le32(pkg, 12);
+    let entry_count = read_le32(pkg, 12);
     if entry_count > FMXPKG_MAX_ENTRIES {
         hdr.err = FmxPkgError.TooManyEntries;
         return hdr;
     }
 
-    let toc_offset: u32 = read_le32(pkg, 16);
-    let data_offset: u32 = read_le32(pkg, 20);
-    let total_size: u32 = read_le32(pkg, 24);
-    let expected_crc32: u32 = read_le32(pkg, 28);
+    let toc_offset = read_le32(pkg, 16);
+    let data_offset = read_le32(pkg, 20);
+    let total_size = read_le32(pkg, 24);
+    let expected_crc32 = read_le32(pkg, 28);
 
     // Since entry_count <= 256, toc_bytes <= 16384 (cannot overflow u32).
-    let toc_bytes: u32 = entry_count * FMXPKG_TOC_ENTRY_SIZE;
+    let toc_bytes = entry_count * FMXPKG_TOC_ENTRY_SIZE;
     var expected_data_offset: u32 = 0;
     if !@checked_add.[u32](toc_offset, toc_bytes, inout expected_data_offset) {
         hdr.err = FmxPkgError.InvalidLayout;
@@ -347,7 +347,7 @@ export "C" fn fmxpkg_validate_header(pkg: [u8]) -> FmxPkgHeader {
 
     // Whole-package IEEE 802.3 CRC-32 check BEFORE parsing TOC/payloads:
     // covers header[0..28] ++ pkg[32..total_size] (catches USB/ISO corruption early).
-    var acc: u32 = crc32_update_range(0xFFFFFFFF, pkg, 0, 28);
+    var acc = crc32_update_range(0xFFFFFFFF, pkg, 0, 28);
     acc = crc32_update_range(acc, pkg, FMXPKG_HEADER_SIZE, total_size - FMXPKG_HEADER_SIZE);
     if (acc ^ 0xFFFFFFFF) != expected_crc32 {
         hdr.err = FmxPkgError.ChecksumMismatch;
@@ -363,12 +363,12 @@ export "C" fn fmxpkg_validate_header(pkg: [u8]) -> FmxPkgHeader {
         if idx >= entry_count {
             break;
         }
-        let e_off: u32 = toc_offset + idx * FMXPKG_TOC_ENTRY_SIZE;
-        let e_data_off: u32 = read_le32(pkg, e_off);
-        let e_data_size: u32 = read_le32(pkg, e_off + 4);
-        let e_flags: u16 = read_le16(pkg, e_off + 12);
-        let e_path_len: u16 = read_le16(pkg, e_off + 14);
-        let e_path_off: u32 = e_off + 16;
+        let e_off = toc_offset + idx * FMXPKG_TOC_ENTRY_SIZE;
+        let e_data_off = read_le32(pkg, e_off);
+        let e_data_size = read_le32(pkg, e_off + 4);
+        let e_flags = read_le16(pkg, e_off + 12);
+        let e_path_len = read_le16(pkg, e_off + 14);
+        let e_path_off = e_off + 16;
 
         if e_flags != 0 {
             hdr.err = FmxPkgError.UnsupportedFlags;
@@ -385,7 +385,7 @@ export "C" fn fmxpkg_validate_header(pkg: [u8]) -> FmxPkgHeader {
         }
 
         // Enforce deterministic zero-padding after path_len..48
-        var pad_i: u32 = e_path_len as u32;
+        var pad_i = e_path_len as u32;
         loop(max = 48) {
             if pad_i >= FMXPKG_PATH_MAX {
                 break;
@@ -399,7 +399,7 @@ export "C" fn fmxpkg_validate_header(pkg: [u8]) -> FmxPkgHeader {
 
         // Enforce strictly ascending pre-sorted lexicographical order (no duplicates)
         if idx > 0 {
-            let cmp: i64 = compare_paths(
+            let cmp = compare_paths(
                 pkg,
                 prev_path_off,
                 prev_path_len,
@@ -444,7 +444,7 @@ export "C" fn fmxpkg_validate_header(pkg: [u8]) -> FmxPkgHeader {
 export "C" fn fmxpkg_find_entry(pkg: [u8], path: [u8]) -> FmxPkgEntry {
     var out: FmxPkgEntry = @zeroed();
 
-    let hdr: FmxPkgHeader = fmxpkg_validate_header(pkg);
+    let hdr = fmxpkg_validate_header(pkg);
     match hdr.err {
         FmxPkgError.Ok => {},
         _ => {
@@ -453,7 +453,7 @@ export "C" fn fmxpkg_find_entry(pkg: [u8], path: [u8]) -> FmxPkgEntry {
         },
     }
 
-    let query_len: u32 = path.len as u32;
+    let query_len = path.len as u32;
     if path_slice_is_safe(path, 0, query_len) == 0 {
         out.err = FmxPkgError.InvalidPath;
         return out;
@@ -466,24 +466,24 @@ export "C" fn fmxpkg_find_entry(pkg: [u8], path: [u8]) -> FmxPkgEntry {
 
     // O(log N) binary search over pre-sorted TOC (max 9 iterations for <= 256 entries)
     var lo: u32 = 0;
-    var hi: u32 = hdr.entry_count;
+    var hi = hdr.entry_count;
     loop(max = 16) {
         if lo >= hi {
             break;
         }
-        let mid: u32 = lo + ((hi - lo) >> 1);
-        let e_off: u32 = hdr.toc_offset + mid * FMXPKG_TOC_ENTRY_SIZE;
-        let e_path_len: u16 = read_le16(pkg, e_off + 14);
-        let e_path_off: u32 = e_off + 16;
+        let mid = lo + ((hi - lo) >> 1);
+        let e_off = hdr.toc_offset + mid * FMXPKG_TOC_ENTRY_SIZE;
+        let e_path_len = read_le16(pkg, e_off + 14);
+        let e_path_off = e_off + 16;
 
-        let cmp: i64 = compare_paths(pkg, e_path_off, e_path_len as u32, path, 0, query_len);
+        let cmp = compare_paths(pkg, e_path_off, e_path_len as u32, path, 0, query_len);
         if cmp == 0 {
-            let e_data_off: u32 = read_le32(pkg, e_off);
-            let e_data_size: u32 = read_le32(pkg, e_off + 4);
-            let e_crc32: u32 = read_le32(pkg, e_off + 8);
-            let e_flags: u16 = read_le16(pkg, e_off + 12);
+            let e_data_off = read_le32(pkg, e_off);
+            let e_data_size = read_le32(pkg, e_off + 4);
+            let e_crc32 = read_le32(pkg, e_off + 8);
+            let e_flags = read_le16(pkg, e_off + 12);
 
-            let calc_crc: u32 = fmxpkg_crc32(pkg, e_data_off, e_data_size);
+            let calc_crc = fmxpkg_crc32(pkg, e_data_off, e_data_size);
             if calc_crc != e_crc32 {
                 out.err = FmxPkgError.EntryChecksumMismatch;
                 return out;
@@ -512,7 +512,7 @@ export "C" fn fmxpkg_find_entry(pkg: [u8], path: [u8]) -> FmxPkgEntry {
 @no_recursion
 export "C" fn fmxpkg_read_slice_bounds(pkg: [u8], path: [u8]) -> FmxPkgSliceBounds {
     var bounds: FmxPkgSliceBounds = @zeroed();
-    let entry: FmxPkgEntry = fmxpkg_find_entry(pkg, path);
+    let entry = fmxpkg_find_entry(pkg, path);
     match entry.err {
         FmxPkgError.Ok => {},
         _ => {
@@ -522,7 +522,7 @@ export "C" fn fmxpkg_read_slice_bounds(pkg: [u8], path: [u8]) -> FmxPkgSliceBoun
         },
     }
 
-    let buf_len: u32 = pkg.len as u32;
+    let buf_len = pkg.len as u32;
     var end: u32 = 0;
     if !@checked_add.[u32](entry.data_offset, entry.data_size, inout end) {
         bounds.valid = 0;
@@ -596,8 +596,8 @@ export "C" fn fermix_fmxpkg_self_test() -> i64 {
     pkg[178] = 0xC3;
     pkg[179] = 0x3C;
 
-    let crc_e0: u32 = fmxpkg_crc32(pkg, 160, 8);
-    let crc_e1: u32 = fmxpkg_crc32(pkg, 168, 12);
+    let crc_e0 = fmxpkg_crc32(pkg, 160, 8);
+    let crc_e1 = fmxpkg_crc32(pkg, 168, 12);
 
     // TOC Entry 0 at offset 32: "encodings/cp936.tbl"
     pkg[32] = 160; // data_offset = 160
@@ -651,16 +651,16 @@ export "C" fn fermix_fmxpkg_self_test() -> i64 {
     pkg[125] = 110; // 'n'
 
     // Compute whole-package IEEE CRC-32 over header[0..28] ++ pkg[32..184]
-    var acc0: u32 = crc32_update_range(0xFFFFFFFF, pkg, 0, 28);
+    var acc0 = crc32_update_range(0xFFFFFFFF, pkg, 0, 28);
     acc0 = crc32_update_range(acc0, pkg, FMXPKG_HEADER_SIZE, 184 - FMXPKG_HEADER_SIZE);
-    let pkg_crc: u32 = acc0 ^ 0xFFFFFFFF;
+    let pkg_crc = acc0 ^ 0xFFFFFFFF;
     pkg[28] = (pkg_crc & 0xFF) as u8;
     pkg[29] = ((pkg_crc >> 8) & 0xFF) as u8;
     pkg[30] = ((pkg_crc >> 16) & 0xFF) as u8;
     pkg[31] = ((pkg_crc >> 24) & 0xFF) as u8;
 
     // 1. Validate header on clean package
-    let hdr: FmxPkgHeader = fmxpkg_validate_header(pkg);
+    let hdr = fmxpkg_validate_header(pkg);
     match hdr.err {
         FmxPkgError.Ok => {},
         _ => { return -1; },
@@ -677,7 +677,7 @@ export "C" fn fermix_fmxpkg_self_test() -> i64 {
         q_font[fi] = pkg[112 + fi];
         fi = fi + 1;
     }
-    let b_font: FmxPkgSliceBounds = fmxpkg_read_slice_bounds(pkg, q_font);
+    let b_font = fmxpkg_read_slice_bounds(pkg, q_font);
     match b_font.err {
         FmxPkgError.Ok => {},
         _ => { return -3; },
@@ -697,7 +697,7 @@ export "C" fn fermix_fmxpkg_self_test() -> i64 {
         q_enc[ei] = pkg[48 + ei];
         ei = ei + 1;
     }
-    let b_enc: FmxPkgSliceBounds = fmxpkg_read_slice_bounds(pkg, q_enc);
+    let b_enc = fmxpkg_read_slice_bounds(pkg, q_enc);
     match b_enc.err {
         FmxPkgError.Ok => {},
         _ => { return -6; },
@@ -717,7 +717,7 @@ export "C" fn fermix_fmxpkg_self_test() -> i64 {
         q_miss[mi] = pkg[112 + mi];
         mi = mi + 1;
     }
-    let b_miss: FmxPkgSliceBounds = fmxpkg_read_slice_bounds(pkg, q_miss);
+    let b_miss = fmxpkg_read_slice_bounds(pkg, q_miss);
     match b_miss.err {
         FmxPkgError.EntryNotFound => {},
         _ => { return -9; },
@@ -732,7 +732,7 @@ export "C" fn fermix_fmxpkg_self_test() -> i64 {
     bad_path[1] = 46; // '.'
     bad_path[2] = 47; // '/'
     bad_path[3] = 97; // 'a'
-    let b_trav: FmxPkgSliceBounds = fmxpkg_read_slice_bounds(pkg, bad_path);
+    let b_trav = fmxpkg_read_slice_bounds(pkg, bad_path);
     match b_trav.err {
         FmxPkgError.InvalidPath => {},
         _ => { return -11; },
@@ -740,7 +740,7 @@ export "C" fn fermix_fmxpkg_self_test() -> i64 {
 
     // 6. Reject truncated header (< 32 bytes)
     var tiny: [u8; 16] = @zeroed();
-    let h_trunc_hdr: FmxPkgHeader = fmxpkg_validate_header(tiny);
+    let h_trunc_hdr = fmxpkg_validate_header(tiny);
     match h_trunc_hdr.err {
         FmxPkgError.TruncatedHeader => {},
         _ => { return -12; },
@@ -748,7 +748,7 @@ export "C" fn fermix_fmxpkg_self_test() -> i64 {
 
     // 7. Reject truncated package (header claims total_size = 192 > buf.len 184)
     pkg[24] = 192;
-    let h_trunc_pkg: FmxPkgHeader = fmxpkg_validate_header(pkg);
+    let h_trunc_pkg = fmxpkg_validate_header(pkg);
     match h_trunc_pkg.err {
         FmxPkgError.TruncatedPackage => {},
         _ => { return -13; },
@@ -757,7 +757,7 @@ export "C" fn fermix_fmxpkg_self_test() -> i64 {
 
     // 8. Reject corrupted payload byte (whole-package IEEE CRC-32 catches before parsing)
     pkg[168] = pkg[168] ^ 0x01;
-    let h_bad_crc: FmxPkgHeader = fmxpkg_validate_header(pkg);
+    let h_bad_crc = fmxpkg_validate_header(pkg);
     match h_bad_crc.err {
         FmxPkgError.ChecksumMismatch => {},
         _ => { return -14; },
@@ -766,14 +766,14 @@ export "C" fn fermix_fmxpkg_self_test() -> i64 {
 
     // 9. Reject unaligned TOC entry data_offset (164 is not 8-byte aligned) even with valid CRC32
     pkg[96] = 164;
-    var acc1: u32 = crc32_update_range(0xFFFFFFFF, pkg, 0, 28);
+    var acc1 = crc32_update_range(0xFFFFFFFF, pkg, 0, 28);
     acc1 = crc32_update_range(acc1, pkg, FMXPKG_HEADER_SIZE, 184 - FMXPKG_HEADER_SIZE);
-    let crc1: u32 = acc1 ^ 0xFFFFFFFF;
+    let crc1 = acc1 ^ 0xFFFFFFFF;
     pkg[28] = (crc1 & 0xFF) as u8;
     pkg[29] = ((crc1 >> 8) & 0xFF) as u8;
     pkg[30] = ((crc1 >> 16) & 0xFF) as u8;
     pkg[31] = ((crc1 >> 24) & 0xFF) as u8;
-    let h_unaligned: FmxPkgHeader = fmxpkg_validate_header(pkg);
+    let h_unaligned = fmxpkg_validate_header(pkg);
     match h_unaligned.err {
         FmxPkgError.UnalignedOffset => {},
         _ => { return -15; },
@@ -786,7 +786,7 @@ export "C" fn fermix_fmxpkg_self_test() -> i64 {
 
     // 10. Reject unsupported version
     pkg[8] = 2;
-    let h_bad_ver: FmxPkgHeader = fmxpkg_validate_header(pkg);
+    let h_bad_ver = fmxpkg_validate_header(pkg);
     match h_bad_ver.err {
         FmxPkgError.UnsupportedVersion => {},
         _ => { return -16; },
@@ -795,7 +795,7 @@ export "C" fn fermix_fmxpkg_self_test() -> i64 {
 
     // 11. Reject corrupted 8-byte magic ("FMXPKG1\0")
     pkg[6] = 0x32; // '2' instead of '1'
-    let h_bad_magic: FmxPkgHeader = fmxpkg_validate_header(pkg);
+    let h_bad_magic = fmxpkg_validate_header(pkg);
     match h_bad_magic.err {
         FmxPkgError.BadMagic => {},
         _ => { return -17; },

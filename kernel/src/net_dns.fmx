@@ -61,8 +61,8 @@ pub frozen struct DnsRrView {
 fn read_be16(pkt: [u8], pos: u32) -> u16
 where requires(pos + 2 <= pkt.len)
 {
-    let hi: u16 = (pkt[pos] as u16) << 8;
-    let lo: u16 = pkt[pos + 1] as u16;
+    let hi = (pkt[pos] as u16) << 8;
+    let lo = pkt[pos + 1] as u16;
     return hi | lo;
 }
 
@@ -70,10 +70,10 @@ where requires(pos + 2 <= pkt.len)
 fn read_be32(pkt: [u8], pos: u32) -> u32
 where requires(pos + 4 <= pkt.len)
 {
-    let b0: u32 = (pkt[pos] as u32) << 24;
-    let b1: u32 = (pkt[pos + 1] as u32) << 16;
-    let b2: u32 = (pkt[pos + 2] as u32) << 8;
-    let b3: u32 = pkt[pos + 3] as u32;
+    let b0 = (pkt[pos] as u32) << 24;
+    let b1 = (pkt[pos + 1] as u32) << 16;
+    let b2 = (pkt[pos + 2] as u32) << 8;
+    let b3 = pkt[pos + 3] as u32;
     return b0 | b1 | b2 | b3;
 }
 
@@ -85,7 +85,7 @@ export "C" fn dns_parse_header(pkt: [u8]) -> DnsHeader {
         return h;
     }
 
-    let flags: u16 = read_be16(pkt, 2);
+    let flags = read_be16(pkt, 2);
     h.id = read_be16(pkt, 0);
     h.flags = flags;
     h.qr = @bf_get.[u16](flags, 15, 1) as u8;
@@ -102,16 +102,16 @@ export "C" fn dns_parse_header(pkt: [u8]) -> DnsHeader {
 @no_recursion
 export "C" fn dns_skip_name(pkt: [u8], start_offset: u32) -> DnsNameResult {
     var res: DnsNameResult = @zeroed();
-    let total_len: u32 = pkt.len as u32;
+    let total_len = pkt.len as u32;
     if start_offset >= total_len {
         res.err = DnsError.TruncatedName;
         return res;
     }
 
-    var pos: u32 = start_offset;
+    var pos = start_offset;
     var jumped: u8 = 0;
     var jumps: u8 = 0;
-    var next_offset: u32 = start_offset;
+    var next_offset = start_offset;
     var wire_len: u32 = 0;
     var label_count: u16 = 0;
 
@@ -121,7 +121,7 @@ export "C" fn dns_skip_name(pkt: [u8], start_offset: u32) -> DnsNameResult {
             return res;
         }
 
-        let len_byte: u8 = pkt[pos];
+        let len_byte = pkt[pos];
         if len_byte == 0 {
             if jumped == 0 {
                 next_offset = pos + 1;
@@ -146,8 +146,8 @@ export "C" fn dns_skip_name(pkt: [u8], start_offset: u32) -> DnsNameResult {
                 return res;
             }
 
-            let lo: u8 = pkt[pos + 1];
-            let target: u32 = ((@bf_get.[u8](len_byte, 0, 6) as u32) << 8) | (lo as u32);
+            let lo = pkt[pos + 1];
+            let target = ((@bf_get.[u8](len_byte, 0, 6) as u32) << 8) | (lo as u32);
             if target >= total_len {
                 res.err = DnsError.InvalidPointer;
                 return res;
@@ -175,7 +175,7 @@ export "C" fn dns_skip_name(pkt: [u8], start_offset: u32) -> DnsNameResult {
                 return res;
             }
 
-            let label_len: u32 = len_byte as u32;
+            let label_len = len_byte as u32;
             if label_len > 63 {
                 res.err = DnsError.LabelTooLong;
                 return res;
@@ -214,7 +214,7 @@ export "C" fn dns_skip_name(pkt: [u8], start_offset: u32) -> DnsNameResult {
 @no_recursion
 export "C" fn dns_parse_question(pkt: [u8], offset: u32) -> DnsQuestion {
     var q: DnsQuestion = @zeroed();
-    let name: DnsNameResult = dns_skip_name(pkt, offset);
+    let name = dns_skip_name(pkt, offset);
     match name.err {
         DnsError.Ok => {},
         DnsError.TruncatedHeader => { q.err = DnsError.TruncatedHeader; return q; },
@@ -247,7 +247,7 @@ export "C" fn dns_parse_question(pkt: [u8], offset: u32) -> DnsQuestion {
 @no_recursion
 export "C" fn dns_parse_rr(pkt: [u8], offset: u32) -> DnsRrView {
     var rr: DnsRrView = @zeroed();
-    let name: DnsNameResult = dns_skip_name(pkt, offset);
+    let name = dns_skip_name(pkt, offset);
     match name.err {
         DnsError.Ok => {},
         DnsError.TruncatedHeader => { rr.err = DnsError.TruncatedHeader; return rr; },
@@ -260,7 +260,7 @@ export "C" fn dns_parse_rr(pkt: [u8], offset: u32) -> DnsRrView {
         DnsError.TruncatedRr => { rr.err = DnsError.TruncatedRr; return rr; },
     }
 
-    let total_len: u32 = pkt.len as u32;
+    let total_len = pkt.len as u32;
     var fixed_end: u32 = 0;
     if !@checked_add.[u32](name.next_offset, 10, inout fixed_end) {
         rr.err = DnsError.TruncatedRr;
@@ -271,10 +271,10 @@ export "C" fn dns_parse_rr(pkt: [u8], offset: u32) -> DnsRrView {
         return rr;
     }
 
-    let rtype: u16 = read_be16(pkt, name.next_offset);
-    let rclass: u16 = read_be16(pkt, name.next_offset + 2);
-    let ttl: u32 = read_be32(pkt, name.next_offset + 4);
-    let rdlength: u16 = read_be16(pkt, name.next_offset + 8);
+    let rtype = read_be16(pkt, name.next_offset);
+    let rclass = read_be16(pkt, name.next_offset + 2);
+    let ttl = read_be32(pkt, name.next_offset + 4);
+    let rdlength = read_be16(pkt, name.next_offset + 8);
 
     var rr_end: u32 = 0;
     if !@checked_add.[u32](fixed_end, rdlength as u32, inout rr_end) {
@@ -298,7 +298,7 @@ export "C" fn dns_parse_rr(pkt: [u8], offset: u32) -> DnsRrView {
 
 @no_recursion
 export "C" fn fermix_dns_resolve_a_record(pkt: [u8], expected_id: u16, inout out_ip: u32) -> i64 {
-    let hdr: DnsHeader = dns_parse_header(pkt);
+    let hdr = dns_parse_header(pkt);
     match hdr.err {
         DnsError.Ok => {},
         _ => { return -1; },
@@ -306,7 +306,7 @@ export "C" fn fermix_dns_resolve_a_record(pkt: [u8], expected_id: u16, inout out
     if hdr.id != expected_id || hdr.qr != 1 || hdr.rcode != 0 || hdr.qdcount < 1 || hdr.ancount < 1 {
         return -2;
     }
-    let q: DnsQuestion = dns_parse_question(pkt, 12);
+    let q = dns_parse_question(pkt, 12);
     match q.err {
         DnsError.Ok => {},
         _ => { return -3; },
@@ -314,7 +314,7 @@ export "C" fn fermix_dns_resolve_a_record(pkt: [u8], expected_id: u16, inout out
     if q.qtype != 1 || q.qclass != 1 {
         return -4;
     }
-    let rr: DnsRrView = dns_parse_rr(pkt, q.next_offset);
+    let rr = dns_parse_rr(pkt, q.next_offset);
     match rr.err {
         DnsError.Ok => {},
         _ => { return -5; },

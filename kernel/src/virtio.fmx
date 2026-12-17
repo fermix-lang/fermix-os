@@ -103,15 +103,15 @@ fn mmio_w32(addr: usize, val: u32) using (Mem) {
 
 @no_recursion
 fn write_u64_pair(addr: usize, val: u64) using (Mem) {
-    let lo: u32 = (val & 0xFFFFFFFF) as u32;
-    let hi: u32 = (val >> 32) as u32;
+    let lo = (val & 0xFFFFFFFF) as u32;
+    let hi = (val >> 32) as u32;
     mmio_w32(addr, lo);
     mmio_w32(addr + 4, hi);
 }
 
 @no_recursion
 fn write_virtq_desc(desc_base: usize, idx: usize, buf_pa: u64, len: u32, flags: u16, next: u16) using (Mem) {
-    let entry: usize = desc_base + idx * 16;
+    let entry = desc_base + idx * 16;
     write_u64_pair(entry, buf_pa);
     mmio_w32(entry + 8, len);
     mmio_w16(entry + 12, flags);
@@ -133,15 +133,15 @@ fn virtio_blk_transfer_sector(
     }
 
     mmio_w16(common_va + REG_QUEUE_SELECT, 0);
-    let notify_off: u16 = mmio_r16(common_va + REG_QUEUE_NOTIFY_OFF);
+    let notify_off = mmio_r16(common_va + REG_QUEUE_NOTIFY_OFF);
 
-    let desc_addr: usize = vq_base + VQ_DESC_OFF;
-    let avail_addr: usize = vq_base + VQ_AVAIL_OFF;
-    let used_addr: usize = vq_base + VQ_USED_OFF;
+    let desc_addr = vq_base + VQ_DESC_OFF;
+    let avail_addr = vq_base + VQ_AVAIL_OFF;
+    let used_addr = vq_base + VQ_USED_OFF;
 
-    let req_addr: usize = dma_base + DMA_REQ_OFF;
-    let data_addr: usize = dma_base + DMA_DATA_OFF;
-    let status_addr: usize = dma_base + DMA_STATUS_OFF;
+    let req_addr = dma_base + DMA_REQ_OFF;
+    let data_addr = dma_base + DMA_DATA_OFF;
+    let status_addr = dma_base + DMA_STATUS_OFF;
 
     // Build VirtIO-blk request header (type = IN or OUT, reserved = 0, sector).
     mmio_w32(req_addr, req_type);
@@ -155,7 +155,7 @@ fn virtio_blk_transfer_sector(
 
     // For VIRTIO_BLK_T_IN (read), device writes into data buffer (VIRTQ_DESC_F_WRITE).
     // For VIRTIO_BLK_T_OUT (write), device reads from data buffer (no VIRTQ_DESC_F_WRITE).
-    var data_flags: u16 = fl_write_next;
+    var data_flags = fl_write_next;
     if req_type == VIRTIO_BLK_T_OUT {
         data_flags = fl_next;
     }
@@ -165,15 +165,15 @@ fn virtio_blk_transfer_sector(
     write_virtq_desc(desc_addr, 2, status_addr as u64, 1, fl_write, 0);
 
     // Advance split-virtqueue avail ring by 1 slot (queue size = 16).
-    let prev_avail: u16 = mmio_r16(avail_addr + 2);
-    let prev_used: u16 = mmio_r16(used_addr + 2);
-    let ring_slot: usize = (prev_avail as usize) & 15;
+    let prev_avail = mmio_r16(avail_addr + 2);
+    let prev_used = mmio_r16(used_addr + 2);
+    let ring_slot = (prev_avail as usize) & 15;
     mmio_w16(avail_addr + 4 + ring_slot * 2, 0);
-    let next_avail: u16 = prev_avail + 1;
+    let next_avail = prev_avail + 1;
     mmio_w16(avail_addr + 2, next_avail);
 
     // Ring queue 0 doorbell via typed MMIO write.
-    let doorbell: usize = notify_va + ((notify_off as usize) * (notify_off_mul as usize));
+    let doorbell = notify_va + ((notify_off as usize) * (notify_off_mul as usize));
     mmio_w16(doorbell, 0);
 
     // Poll used.idx in bounded loops until device completes the descriptor chain.
@@ -193,7 +193,7 @@ fn virtio_blk_transfer_sector(
         return -7;
     }
 
-    let blk_status: u8 = mmio_r8(status_addr);
+    let blk_status = mmio_r8(status_addr);
     if blk_status != 0 {
         return -8;
     }
@@ -301,7 +301,7 @@ export "C" fn fermix_virtio_blk_probe_and_read_sector0(
 
     // 3. Negotiate VirtIO 1.0 modern feature bit (VIRTIO_F_VERSION_1 = bit 32 = word 1 bit 0).
     mmio_w32(common_va + REG_DEV_FEAT_SEL, 1);
-    let dev_feat_hi: u32 = mmio_r32(common_va + REG_DEV_FEAT);
+    let dev_feat_hi = mmio_r32(common_va + REG_DEV_FEAT);
     if @bf_get.[u32](dev_feat_hi, 0, 1) != 1 {
         return -3;
     }
@@ -313,28 +313,28 @@ export "C" fn fermix_virtio_blk_probe_and_read_sector0(
     // 4. Set FEATURES_OK and verify the device accepted feature negotiation.
     st = @bf_set.[u8](st, 3, 1, 1); // FEATURES_OK
     mmio_w8(common_va + REG_DEVICE_STATUS, st);
-    let st_check: u8 = mmio_r8(common_va + REG_DEVICE_STATUS);
+    let st_check = mmio_r8(common_va + REG_DEVICE_STATUS);
     if @bf_get.[u8](st_check, 3, 1) != 1 {
         return -4;
     }
 
     // 5. Read VirtIO-blk capacity (in 512-byte sectors) from device-specific MMIO config.
-    let capacity_lo: u32 = mmio_r32(device_va);
+    let capacity_lo = mmio_r32(device_va);
     if capacity_lo == 0 {
         return -5;
     }
 
     // 6. Configure Virtqueue 0 with split ring layout inside vq_base (identity-mapped PA == VA).
     mmio_w16(common_va + REG_QUEUE_SELECT, 0);
-    let max_qsize: u16 = mmio_r16(common_va + REG_QUEUE_SIZE);
+    let max_qsize = mmio_r16(common_va + REG_QUEUE_SIZE);
     if max_qsize < VQ_SIZE {
         return -6;
     }
     mmio_w16(common_va + REG_QUEUE_SIZE, VQ_SIZE);
 
-    let desc_addr: usize = vq_base + VQ_DESC_OFF;
-    let avail_addr: usize = vq_base + VQ_AVAIL_OFF;
-    let used_addr: usize = vq_base + VQ_USED_OFF;
+    let desc_addr = vq_base + VQ_DESC_OFF;
+    let avail_addr = vq_base + VQ_AVAIL_OFF;
+    let used_addr = vq_base + VQ_USED_OFF;
 
     // Zero avail and used ring headers before enabling the queue.
     mmio_w16(avail_addr, 0);
@@ -353,7 +353,7 @@ export "C" fn fermix_virtio_blk_probe_and_read_sector0(
     mmio_w8(common_va + REG_DEVICE_STATUS, st);
 
     // 8. Read sector 0 using VIRTIO_BLK_T_IN and verify K6 magic words.
-    let rd_rc: i64 = virtio_blk_transfer_sector(
+    let rd_rc = virtio_blk_transfer_sector(
         common_va,
         notify_va,
         notify_off_mul,
@@ -366,11 +366,11 @@ export "C" fn fermix_virtio_blk_probe_and_read_sector0(
         return rd_rc;
     }
 
-    let data_addr: usize = dma_base + DMA_DATA_OFF;
-    let w0_lo: u32 = mmio_r32(data_addr);
-    let w0_hi: u32 = mmio_r32(data_addr + 4);
-    let w1_lo: u32 = mmio_r32(data_addr + 8);
-    let w1_hi: u32 = mmio_r32(data_addr + 12);
+    let data_addr = dma_base + DMA_DATA_OFF;
+    let w0_lo = mmio_r32(data_addr);
+    let w0_hi = mmio_r32(data_addr + 4);
+    let w1_lo = mmio_r32(data_addr + 8);
+    let w1_hi = mmio_r32(data_addr + 12);
     if w0_lo != SECTOR0_MAGIC_LO || w0_hi != SECTOR0_MAGIC_HI {
         return -9;
     }

@@ -33,7 +33,7 @@ jobs:
 
       - name: Evaluate CI routes manifest
         id: route
-        uses: fermix-lang/.github/.github/actions/ci-route@67772cb2a70072e5ad747cdd354d548ca8cdf56e # main
+        uses: fermix-lang/.github/.github/actions/ci-route@a663f606c9eafce266d8ec3f57824bdd54d94054 # main
 
   governance-and-harness:
     name: Governance, Lint & Harness Tests

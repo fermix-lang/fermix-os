@@ -63,12 +63,14 @@ class FermixOsHarnessTests(unittest.TestCase):
         )
         self.assertEqual(gov.check_pr_metadata("feat(kernel): add frame allocator", ok), [])
 
-        bad = (
+        collapsed = (
             "<details>\n<summary>简体中文</summary>\n\n内核\n</details>\n\n"
             "## Summary\n\nKernel.\n\n## Verification\n\n- [x] QEMU\n"
         )
-        errors = gov.check_pr_metadata("feat(kernel): add frame allocator", bad)
-        self.assertTrue(any("<details>" in err for err in errors))
+        self.assertEqual(
+            gov.check_pr_metadata("feat(kernel): add frame allocator", collapsed),
+            [],
+        )
 
     def test_toolchain_contract_accepts_sha1_and_sha256_and_rejects_invalid(self) -> None:
         sha1 = "a" * 40

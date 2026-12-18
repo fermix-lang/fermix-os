@@ -3,7 +3,7 @@
 # Fermix OS (`fermix-lang/fermix-os`)
 
 [![CI](https://github.com/fermix-lang/fermix-os/actions/workflows/ci.yml/badge.svg)](https://github.com/fermix-lang/fermix-os/actions/workflows/ci.yml)
-[![License: Apache-2.0 OR MulanPSL-2.0](https://img.shields.io/badge/License-Apache--2.0%20OR%20MulanPSL--2.0-blue.svg)](LICENSE)
+[![License: Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0](https://img.shields.io/badge/License-Apache--2.0%20WITH%20LLVM--exception%20OR%20MulanPSL--2.0-blue.svg)](LICENSE)
 
 A bare-metal **`x86_64` operating system kernel** built from scratch in **Fermix** — the flagship **Ultimate Dogfooding** repository of the `fermix-lang` ecosystem.
 
@@ -91,5 +91,5 @@ python3 scripts/build_and_boot_qemu.py --fermix-dir ../fermix
 
 Dual-licensed under either of:
 
-- Apache License, Version 2.0 ([LICENSE](LICENSE))
+- Apache License, Version 2.0 with LLVM Exceptions ([LICENSE](LICENSE))
 - Mulan Permissive Software License, Version 2 ([LICENSE-MULAN](LICENSE-MULAN))

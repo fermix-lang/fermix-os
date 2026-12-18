@@ -15,6 +15,11 @@ from pathlib import Path
 from bootstrap_compiler import ROOT, bootstrap_fermix1
 from pack_fmxpkg import build_core_fmxpkg
 
+DESKTOP_IMPORT_MODULES: tuple[str, ...] = (
+    "uefi_desktop_font",
+    "uefi_desktop_apps",
+)
+
 HAL_MODULES: tuple[str, ...] = (
     "x86_core",
     "x86_boot",
@@ -269,6 +274,16 @@ def build_kernel(fermix_dir: Path | None, requested_cc: str | None) -> Path:
             cwd=ROOT,
         )
         kernel_objs.append(out_o)
+
+    for mod in DESKTOP_IMPORT_MODULES:
+        fmx_path = ROOT / "kernel" / "src" / f"{mod}.fmx"
+        diag_file = build_dir / f"{mod}.diag"
+        rel_fmx = fmx_path.relative_to(ROOT)
+        print(f"[fermix-os] checking imported {rel_fmx} via {tc.source_label}...")
+        run([str(tc.fermix1), "check", str(fmx_path), str(diag_file)], cwd=ROOT)
+        diag_text = diag_file.read_text(encoding="utf-8").strip()
+        if diag_text:
+            raise RuntimeError(f"Fermix diagnostics for {rel_fmx}:\n{diag_text}")
 
     hal_objs: list[Path] = []
     for mod in HAL_MODULES:

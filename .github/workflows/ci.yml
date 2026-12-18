@@ -49,10 +49,10 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: Ruff lint
-        run: uv run --with ruff ruff check scripts tests
+        run: uv run --with ruff==0.11.2 ruff check scripts tests
 
       - name: Mypy strict typecheck
-        run: uv run --with mypy mypy scripts tests
+        run: uv run --with mypy==1.15.0 mypy scripts tests
 
       - name: Repository governance gate
         run: python3 scripts/verify_governance.py

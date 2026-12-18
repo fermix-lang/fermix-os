@@ -245,8 +245,8 @@ export "C" fn fermix_vmm_map_4k(inout vmm: VmmPageTables, virt: i64, phys: i64, 
 }
 
 export "C" fn fermix_vmm_map_2m(inout vmm: VmmPageTables, virt: i64, phys: i64, perm_mode: i64) -> i64 {
-    if perm_mode == PERM_RWX_FORBIDDEN {
-        return -3;
+    if perm_mode == PERM_RWX_FORBIDDEN || perm_mode == PERM_USER_RWX_FORBIDDEN {
+        return -3; // W^X violation rejected (supervisor and user, matching map_4k)
     }
     let leaf_flags = pte_flags_for_perm(perm_mode);
     if leaf_flags == 0 {
@@ -255,16 +255,20 @@ export "C" fn fermix_vmm_map_2m(inout vmm: VmmPageTables, virt: i64, phys: i64, 
     if (virt & (PAGE_2M - 1)) != 0 || (phys & (PAGE_2M - 1)) != 0 || virt < 0 || phys < 0 {
         return -1;
     }
+    var allow_user: i64 = 0;
+    if perm_mode >= PERM_USER_RX && perm_mode <= PERM_USER_RW_NX {
+        allow_user = 1;
+    }
 
     let pml4_i = (virt >> 39) & 511;
     let pdpt_i = (virt >> 30) & 511;
     let pd_i = (virt >> 21) & 511;
 
-    let pdpt_t = vmm.inout.child_table(0, pml4_i, 0);
+    let pdpt_t = vmm.inout.child_table(0, pml4_i, allow_user);
     if pdpt_t < 0 {
         return -5;
     }
-    let pd_t = vmm.inout.child_table(pdpt_t, pdpt_i, 0);
+    let pd_t = vmm.inout.child_table(pdpt_t, pdpt_i, allow_user);
     if pd_t < 0 {
         return -6;
     }
@@ -415,6 +419,84 @@ export "C" fn fermix_vmm_verify_isolated(
     // Kernel address space must not map this isolated user VA.
     if kernel_vmm.inout.translate(user_va) >= 0 {
         return -7;
+    }
+    return 0;
+}
+
+// Deterministic VMM 2M W^X + USER-policy verification.
+export "C" fn fermix_vmm_verify_wx_2m(
+    inout vmm: VmmPageTables,
+    base_va: i64,
+    base_pa: i64
+) -> i64 {
+    if (base_va & (PAGE_2M - 1)) != 0 || (base_pa & (PAGE_2M - 1)) != 0 || base_va < 0 || base_pa < 0 {
+        return -1;
+    }
+    // 1. Both supervisor and user RWX 2M mappings must be rejected with -3.
+    if vmm.inout.map_2m(base_va, base_pa, PERM_RWX_FORBIDDEN) != -3 {
+        return -2;
+    }
+    if vmm.inout.map_2m(base_va, base_pa, PERM_USER_RWX_FORBIDDEN) != -3 {
+        return -3;
+    }
+    // 2. Unknown permission mode must be rejected with -4.
+    if vmm.inout.map_2m(base_va, base_pa, 99) != -4 {
+        return -4;
+    }
+
+    // 3. User 2M mapping propagates USER through PML4/PDPT and sets PS leaf bits.
+    if vmm.inout.map_2m(base_va, base_pa, PERM_USER_RW_NX) != 0 {
+        return -5;
+    }
+    let leaf = vmm.inout.get_pte(base_va);
+    let expected = (base_pa as u64) | pte_flags_for_perm(PERM_USER_RW_NX) | pte_ps_2m();
+    if leaf != expected {
+        return -6;
+    }
+    let pml4_i = (base_va >> 39) & 511;
+    if (vmm.entries[pml4_i] & pte_present()) == 0 || (vmm.entries[pml4_i] & pte_user()) == 0 {
+        return -7;
+    }
+    let pdpt_t = child_table_index(vmm.pool_phys_base, vmm.entries[pml4_i]);
+    if pdpt_t < 0 {
+        return -8;
+    }
+    let pdpt_i = (base_va >> 30) & 511;
+    let pdpt_entry = vmm.entries[pdpt_t * ENTRIES_PER_TABLE + pdpt_i];
+    if (pdpt_entry & pte_present()) == 0 || (pdpt_entry & pte_user()) == 0 {
+        return -9;
+    }
+    if vmm.inout.translate(base_va + 12345) != base_pa + 12345 {
+        return -10;
+    }
+
+    // 4. Supervisor 2M mapping in a separate PML4 slot stays USER=0.
+    let sup_va = base_va + 0x7FA0000000; // +511 GiB -> next PML4 slot, preserving 2M alignment
+    let sup_pa = base_pa + PAGE_2M;
+    if vmm.inout.map_2m(sup_va, sup_pa, PERM_RW_NX) != 0 {
+        return -11;
+    }
+    let sup_pte = vmm.inout.get_pte(sup_va);
+    if (sup_pte & pte_present()) == 0 || (sup_pte & pte_user()) != 0 ||
+       (sup_pte & pte_writable()) == 0 || (sup_pte & pte_nx()) == 0 ||
+       (sup_pte & pte_ps_2m()) == 0 {
+        return -12;
+    }
+    let sup_pml4_i = (sup_va >> 39) & 511;
+    if (vmm.entries[sup_pml4_i] & pte_present()) == 0 || (vmm.entries[sup_pml4_i] & pte_user()) != 0 {
+        return -13;
+    }
+    return 0;
+}
+
+export "C" fn fermix_vmm_self_test_2m() -> i64 {
+    var vmm: VmmPageTables = @zeroed();
+    if vmm.inout.init(0x00100000) != 0 {
+        return -1;
+    }
+    let rc = vmm.inout.verify_wx_2m(0x60000000, 0x30000000);
+    if rc != 0 {
+        return -100 + rc;
     }
     return 0;
 }

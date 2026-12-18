@@ -3,7 +3,7 @@
 # Fermix OS 操作系统内核（`fermix-lang/fermix-os`）
 
 [![CI](https://github.com/fermix-lang/fermix-os/actions/workflows/ci.yml/badge.svg)](https://github.com/fermix-lang/fermix-os/actions/workflows/ci.yml)
-[![License: Apache-2.0 OR MulanPSL-2.0](https://img.shields.io/badge/License-Apache--2.0%20OR%20MulanPSL--2.0-blue.svg)](LICENSE-MULAN)
+[![License: Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0](https://img.shields.io/badge/License-Apache--2.0%20WITH%20LLVM--exception%20OR%20MulanPSL--2.0-blue.svg)](LICENSE-MULAN)
 
 使用 **Fermix** 从零手搓的裸机 **`x86_64` 操作系统内核**——`fermix-lang` 生态的标志性「**终极狗粮（Ultimate Dogfooding）**」独立仓库。
 
@@ -91,5 +91,5 @@ python3 scripts/build_and_boot_qemu.py --fermix-dir ../fermix
 
 本项目采用双协议发布，使用者可任选其一遵守：
 
-- Apache License, Version 2.0（[LICENSE](LICENSE)）
+- Apache License, Version 2.0（含 LLVM-exception，[LICENSE](LICENSE)）
 - 木兰宽松许可证第 2 版（[LICENSE-MULAN](LICENSE-MULAN)）

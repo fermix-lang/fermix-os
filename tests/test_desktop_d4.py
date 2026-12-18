@@ -41,7 +41,7 @@ class DesktopD4Tests(unittest.TestCase):
 
     def test_toolchain_pinned_to_latest_fermix1_commit(self) -> None:
         toolchain = (ROOT / "TOOLCHAIN.toml").read_text(encoding="utf-8")
-        self.assertIn("8bc327eda908e6cb8bcfceecf250a6b2d2feba5c", toolchain)
+        self.assertIn("b6b1a28da21edf3bc698378325813ec0187bec19", toolchain)
 
     def test_desktop_iso_fmx_contract_symbols_invariants_and_bounded_loops(self) -> None:
         src = (ROOT / "kernel" / "src" / "desktop_iso.fmx").read_text(encoding="utf-8")

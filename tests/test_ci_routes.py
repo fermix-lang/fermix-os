@@ -119,7 +119,7 @@ class TestCiWorkflowWiring(unittest.TestCase):
             triggers = doc.get(True)
         self.assertIsInstance(triggers, dict)
         assert isinstance(triggers, dict)
-        self.assertIn("merge_group", triggers)
+        self.assertNotIn("merge_group", triggers)
 
         jobs: dict[str, dict[str, Any]] = doc["jobs"]
         for job_id, display_name in EXPECTED_JOB_NAMES.items():

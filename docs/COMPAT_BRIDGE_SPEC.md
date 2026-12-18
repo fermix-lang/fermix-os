@@ -13,6 +13,8 @@ tree. This document separates **implemented/prototype-verified** behavior from
 | **L2** | Binary Linux ABI personality | **Planned** (Starnix-style `SYSCALL` personality, TLS, `fork`/`clone`, `futex`, `epoll`, `tty`/`pty`, restricted `/proc`/`/dev`, optional `wl_shm`/SDL2 bridge) |
 | **L3** | Reboot-free multi-OS microhypervisor + Host Bridge | **Protocol/state-machine prototype**: `host_bridge.fmx` capability-gated IPC, per-guest scopes, CRC-32, generational revocation, Linux L3a / Windows L3b guest class identifiers, QEMU self-test; **VMX/EPT/SVM/NPT hypervisor and real guest execution are planned** |
 
+> **Privilege vs. Compatibility Axes**: `L0–L3` (`L3a` Linux / `L3b` Windows) classify how software runs, whereas cryptographic signing ceilings in `FMXLIB_AND_MANIFEST_RFC.md` classify hardware privilege (`Ring 0 / Bridge` for `RING0_EXEC`/`BRIDGE_CTL` vs. `Ring 3` user-space). Native `L0` components may run in Ring 0 (`Language` domain) when endorsed by core PQ/Hybrid signatures without untrusted assembly, or in CR3-isolated Ring 3 (`Hardware` domain); `L1` and `L2` run in Ring 3 under `CapTable` confinement.
+
 ### L0 — Native Fermix capability mode
 
 - Processes and driver domains use `CapTable` handles and bounded SPSC rings

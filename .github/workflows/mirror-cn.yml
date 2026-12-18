@@ -1,0 +1,33 @@
+name: Mirror · CNB & AtomGit
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - 'v*'
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mirror-cn-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    name: Mirror to China Platforms
+    if: github.repository_owner == 'fermix-lang'
+    permissions:
+      contents: read
+    uses: fermix-lang/.github/.github/workflows/_reusable-mirror-cn.yml@d6192864634c842094849c779a0dd48bac502f95
+    with:
+      control_plane_ref: d6192864634c842094849c779a0dd48bac502f95
+      sync_releases: true
+      release_tag: ${{ github.event_name == 'release' && github.event.release.tag_name || '' }}
+    secrets:
+      cnb_mirror_token: ${{ secrets.CNB_MIRROR_TOKEN }}
+      atomgit_mirror_token: ${{ secrets.ATOMGIT_MIRROR_TOKEN }}
+      atomgit_username: ${{ secrets.ATOMGIT_USERNAME }}

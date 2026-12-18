@@ -138,7 +138,10 @@ class TestCiWorkflowWiring(unittest.TestCase):
         self.assertIs(checkout_with.get("persist-credentials"), False)
 
         router_uses = [str(step.get("uses", "")) for step in route_steps]
-        self.assertTrue(any(ROUTER_ACTION_RE.match(u) for u in router_uses), f'No pinned ci-route SHA in {router_uses!r}')
+        self.assertTrue(
+            any(ROUTER_ACTION_RE.match(u) for u in router_uses),
+            f"No pinned ci-route SHA in {router_uses!r}",
+        )
 
         outputs = route_job.get("outputs", {})
         self.assertIn("mode", outputs)

@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT / "scripts") not in sys.path:
     sys.path.insert(0, str(ROOT / "scripts"))
 
-import verify_governance as gov  # noqa: E402  # type: ignore[import-not-found]
+import verify_governance as gov  # noqa: E402
 
 VALID_SHA1 = "8bc327eda908e6cb8bcfceecf250a6b2d2feba5c"
 VALID_SHA256 = "0123456789abcdef" * 4

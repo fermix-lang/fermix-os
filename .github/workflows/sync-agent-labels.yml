@@ -19,6 +19,6 @@ jobs:
   sync-agent-labels:
     name: Allowlisted Claim & Status Labels
     if: github.actor != 'github-actions[bot]'
-    uses: fermix-lang/.github/.github/workflows/sync-agent-labels.yml@b13e8321e413b7cbee968832b4eea99186432543
+    uses: fermix-lang/.github/.github/workflows/sync-agent-labels.yml@c220f70b9743329f78c102696e11d0abd599c42f
     with:
-      control_plane_ref: b13e8321e413b7cbee968832b4eea99186432543
+      control_plane_ref: c220f70b9743329f78c102696e11d0abd599c42f

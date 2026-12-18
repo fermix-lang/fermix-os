@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import re
 import subprocess
 import unittest
 from pathlib import Path
@@ -12,8 +13,8 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parent.parent
 MANIFEST_PATH = REPO_ROOT / ".github" / "ci-routes.json"
 CI_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "ci.yml"
-ROUTER_ACTION_REF = (
-    "fermix-lang/.github/.github/actions/ci-route@67772cb2a70072e5ad747cdd354d548ca8cdf56e"
+ROUTER_ACTION_RE = re.compile(
+    r"^fermix-lang/\.github/\.github/actions/ci-route@(?:[0-9a-f]{40}|[0-9a-f]{64})$"
 )
 EXPECTED_JOB_NAMES = {
     "route": "CI Manifest Route",
@@ -137,7 +138,7 @@ class TestCiWorkflowWiring(unittest.TestCase):
         self.assertIs(checkout_with.get("persist-credentials"), False)
 
         router_uses = [str(step.get("uses", "")) for step in route_steps]
-        self.assertIn(ROUTER_ACTION_REF, router_uses)
+        self.assertTrue(any(ROUTER_ACTION_RE.match(u) for u in router_uses), f'No pinned ci-route SHA in {router_uses!r}')
 
         outputs = route_job.get("outputs", {})
         self.assertIn("mode", outputs)

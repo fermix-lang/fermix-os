@@ -1725,8 +1725,11 @@ fn init_and_verify_k8_ring3_and_caps() using (Mem, Asm, FFI) {
         }
     }
 
-    let user_code_va: u64 = 0x00440000;
-    let user_stack_va: u64 = 0x00441000;
+    // User pages live in PDPT[1] (>= 0x40000000), matching K10 process layout;
+    // the kernel [0, 1 GiB) subtree stays supervisor-only and cannot be promoted.
+    let user_code_va: u64 = 0x40000000;
+    let user_stack_va: u64 = 0x40001000;
+    let user_tmp_va: u64 = 0x00442000;
     let img_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ring3_elf_img)) };
     var plan: Elf64LoadPlan = @zeroed;
     let plan_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(plan)) };
@@ -1745,37 +1748,42 @@ fn init_and_verify_k8_ring3_and_caps() using (Mem, Asm, FFI) {
 
     let pmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_pmm[0])) };
     let vmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_vmm[0])) };
+    let user_vmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_proc_vmm_a[0])) };
+    let kernel_cr3: i64 = raw(FFI) { fermix_vmm_cr3(vmm_addr) };
+    let user_cr3: i64 = user_vmm_addr as i64;
+    let _raw_clone: i64 = raw(FFI) { fermix_vmm_clone_kernel(user_vmm_addr, vmm_addr, user_cr3) };
+    if _raw_clone != 0 {
+        raw(FFI) { fermix_os_panic("K8 VMM per-process PML4 clone failed"); }
+    }
     let code_pa: i64 = raw(FFI) { fermix_pmm_alloc(pmm_addr) };
     let stack_pa: i64 = raw(FFI) { fermix_pmm_alloc(pmm_addr) };
     if code_pa <= 0 || stack_pa <= 0 {
         raw(FFI) { fermix_os_panic("K8 PMM user frame alloc failed"); }
     }
-    let _raw_v48: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, user_code_va as i64, code_pa, 8) };
+    let _raw_v48: i64 = raw(FFI) { fermix_vmm_map_4k(user_vmm_addr, user_code_va as i64, code_pa, 8) };
     if _raw_v48 != -3 {
         raw(FFI) { fermix_os_panic("K8 VMM failed to reject userland RWX"); }
     }
-    let _raw_v49: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, user_code_va as i64, code_pa, plan.vmm_perm) };
+    let _raw_v49: i64 = raw(FFI) { fermix_vmm_map_4k(user_vmm_addr, user_code_va as i64, code_pa, plan.vmm_perm) };
     if _raw_v49 != 0 {
         raw(FFI) { fermix_os_panic("K8 VMM map user code failed"); }
     }
-    let _raw_v50: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, user_stack_va as i64, stack_pa, 7) };
+    let _raw_v50: i64 = raw(FFI) { fermix_vmm_map_4k(user_vmm_addr, user_stack_va as i64, stack_pa, 7) };
     if _raw_v50 != 0 {
         raw(FFI) { fermix_os_panic("K8 VMM map user stack failed"); }
     }
-    let _raw_v51: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, 0x00442000, code_pa, 3) };
+    let _raw_v51: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, user_tmp_va as i64, code_pa, 3) };
     if _raw_v51 != 0 {
         raw(FFI) { fermix_os_panic("K8 VMM map temp code copy failed"); }
     }
     raw(FFI) {
-        hal_invlpg(0x00442000);
-        hal_memzero(0x00442000, 4096);
-        hal_memcpy(0x00442000, img_addr + (plan.seg_offset as usize), plan.seg_filesz as usize);
+        hal_invlpg(user_tmp_va);
+        hal_memzero(user_tmp_va as usize, 4096);
+        hal_memcpy(user_tmp_va as usize, img_addr + (plan.seg_offset as usize), plan.seg_filesz as usize);
     }
-    let _u: i64 = raw(FFI) { fermix_vmm_unmap_4k(vmm_addr, 0x00442000) };
+    let _u: i64 = raw(FFI) { fermix_vmm_unmap_4k(vmm_addr, user_tmp_va as i64) };
     raw(FFI) {
-        hal_invlpg(0x00442000);
-        hal_invlpg(user_code_va);
-        hal_invlpg(user_stack_va);
+        hal_invlpg(user_tmp_va);
     }
 
     let caps_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ring3_caps[0])) };
@@ -1805,7 +1813,9 @@ fn init_and_verify_k8_ring3_and_caps() using (Mem, Asm, FFI) {
         hal_wrmsr(0xC0000084, 0x200);
     }
 
+    raw(FFI) { hal_write_cr3(user_cr3 as u64); }
     let exit_code: i64 = raw(FFI) { hal_enter_ring3(plan.entry_va, user_stack_va + 4080) };
+    raw(FFI) { hal_write_cr3(kernel_cr3 as u64); }
     let expected = ((0x12345678 ^ 0x464D5800) + 1) as i64;
     let sc: u64 = raw(Mem) { g_syscall_count };
     if exit_code != expected || sc != 2 {

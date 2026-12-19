@@ -95,3 +95,7 @@ Dual-licensed under either of:
 
 - Apache License, Version 2.0 with LLVM Exceptions ([LICENSE](LICENSE))
 - Mulan Permissive Software License, Version 2 ([LICENSE-MULAN](LICENSE-MULAN))
+
+## Trademark
+
+Use of the Fermix name and logos is governed by the [Fermix Trademark Policy](https://github.com/fermix-lang/.github/blob/main/TRADEMARK.md).

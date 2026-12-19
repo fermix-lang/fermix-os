@@ -177,8 +177,10 @@ fn virtio_blk_transfer_sector(
     mmio_w16(doorbell, 0);
 
     // Poll used.idx in bounded loops until device completes the descriptor chain.
+    // Give generous bounded headroom (32768 x 4096) for VirtIO-blk writes backed by
+    // async host I/O under QEMU TCG scheduling contention.
     var completed: i64 = 0;
-    loop(max = 4096) {
+    loop(max = 32768) {
         loop(max = 4096) {
             if mmio_r16(used_addr + 2) != prev_used {
                 completed = 1;

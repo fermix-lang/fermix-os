@@ -278,6 +278,7 @@ class FermixOsHarnessTests(unittest.TestCase):
             overwrite_guard,
             "map_2m missing existing PD entry overwrite guard -> -8",
         )
+        assert overwrite_guard is not None
         self.assertLess(overwrite_guard.start(), map2m_body.index("vmm.entries[pd_pos] ="))
 
         # Behavioral reference check mirroring the exact VMM guard decisions.

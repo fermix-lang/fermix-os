@@ -4,6 +4,10 @@ run-name: CI Refresh Open PRs · ${{ github.sha }}
 on:
   push:
     branches: [main]
+  pull_request:
+    types: [ready_for_review, unlabeled]
+  schedule:
+    - cron: '*/15 * * * *'
   workflow_dispatch:
 
 permissions:
@@ -20,10 +24,10 @@ jobs:
       contents: read
       pull-requests: write
       actions: write
-    uses: fermix-lang/.github/.github/workflows/ci-refresh-open-prs.yml@50cd3e2b979d23c0744b03ec3fae9bf66a337b6a
+    uses: fermix-lang/.github/.github/workflows/ci-refresh-open-prs.yml@5c3374a8bf241fd2e4b11537d9d6989e205abbcb
     with:
       base_branch: main
       ci_workflow: ci.yml
-      control_plane_ref: 50cd3e2b979d23c0744b03ec3fae9bf66a337b6a
+      control_plane_ref: 5c3374a8bf241fd2e4b11537d9d6989e205abbcb
     secrets:
       ci_bot_token: ${{ secrets.CI_BOT_TOKEN || secrets.FERMIX_ORG_SYNC_TOKEN }}

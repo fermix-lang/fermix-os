@@ -35,7 +35,8 @@
   "lanes": {
     "governance": {
       "always_run": true,
-      "description": "Governance checks, Ruff lint, Mypy strict typecheck, and Python unit tests."
+      "description": "Governance checks, Ruff lint, Mypy strict typecheck, and Python unit tests.",
+      "tier": "root"
     },
     "qemu_boot": {
       "description": "Bootstrap pinned fermix1, build bare-metal ELF kernel, and boot in QEMU (x86_64).",
@@ -51,7 +52,8 @@
         "TOOLCHAIN.toml",
         "pyproject.toml",
         "uv.lock"
-      ]
+      ],
+      "tier": "root"
     },
     "uefi_iso_boot": {
       "description": "Build Ventoy-bootable UEFI Live ISO and boot-test in QEMU OVMF (x86_64).",
@@ -68,7 +70,8 @@
         "TOOLCHAIN.toml",
         "pyproject.toml",
         "uv.lock"
-      ]
+      ],
+      "tier": "leaf"
     }
   },
   "docs_only_routable_events": [

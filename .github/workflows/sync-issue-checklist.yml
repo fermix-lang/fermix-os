@@ -20,6 +20,6 @@ jobs:
     permissions:
       contents: read
       issues: write
-    uses: fermix-lang/.github/.github/workflows/sync-issue-checklist.yml@2005eb911b674852bb40c2ba3320b5776bab5111
+    uses: fermix-lang/.github/.github/workflows/sync-issue-checklist.yml@92b4c58f525be9cd5b410cf62d8d5210278f1311
     with:
-      control_plane_ref: 2005eb911b674852bb40c2ba3320b5776bab5111
+      control_plane_ref: 92b4c58f525be9cd5b410cf62d8d5210278f1311

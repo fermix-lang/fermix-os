@@ -231,8 +231,10 @@ class FermixOsHarnessTests(unittest.TestCase):
         phys_limit = 1 << 52
         self.assertIn(f"const PHYS_ADDR_LIMIT: i64 = {phys_limit};", src)
 
-        # ensure_child_table: large-page conflict returns -2, supervisor promotion fails closed with -3.
-        ensure_body = src[src.index("fn ensure_child_table(") : src.index('export "C" fn fermix_vmm_init')]
+        # ensure_child_table: large-page conflict -> -2, supervisor promotion -> -3.
+        ensure_body = src[
+            src.index("fn ensure_child_table(") : src.index('export "C" fn fermix_vmm_init')
+        ]
         self.assertIn("if (existing & pte_ps_2m()) != 0", ensure_body)
         self.assertIn("return -2;", ensure_body)
         self.assertIn("if allow_user != 0 && (existing & pte_user()) == 0", ensure_body)
@@ -240,13 +242,25 @@ class FermixOsHarnessTests(unittest.TestCase):
         self.assertNotIn("existing | pte_user()", ensure_body)
 
         # clone_kernel must strip pte_user() from shared kernel PDPT[0] entry.
-        clone_body = src[src.index('export "C" fn fermix_vmm_clone_kernel') : src.index('export "C" fn fermix_vmm_map_4k')]
+        clone_body = src[
+            src.index('export "C" fn fermix_vmm_clone_kernel') : src.index(
+                'export "C" fn fermix_vmm_map_4k'
+            )
+        ]
         self.assertIn("if (shared_kernel_pd & pte_user()) != 0", clone_body)
         self.assertIn("shared_kernel_pd = shared_kernel_pd ^ pte_user();", clone_body)
 
         # Both map_4k and map_2m must reject phys >= 1<<52 with -2.
-        map4k_body = src[src.index('export "C" fn fermix_vmm_map_4k') : src.index('export "C" fn fermix_vmm_map_2m')]
-        map2m_body = src[src.index('export "C" fn fermix_vmm_map_2m') : src.index('export "C" fn fermix_vmm_unmap_4k')]
+        map4k_body = src[
+            src.index('export "C" fn fermix_vmm_map_4k') : src.index(
+                'export "C" fn fermix_vmm_map_2m'
+            )
+        ]
+        map2m_body = src[
+            src.index('export "C" fn fermix_vmm_map_2m') : src.index(
+                'export "C" fn fermix_vmm_unmap_4k'
+            )
+        ]
         for label, body in (("map_4k", map4k_body), ("map_2m", map2m_body)):
             guard = re.search(
                 r"if\s+phys\s*>=\s*PHYS_ADDR_LIMIT\s*\{\s*return\s+-2;",
@@ -260,7 +274,10 @@ class FermixOsHarnessTests(unittest.TestCase):
             r"if\s*\(existing\s*&\s*pte_present\(\)\)\s*!=\s*0\s*\{\s*return\s+-8;",
             map2m_body,
         )
-        self.assertIsNotNone(overwrite_guard, "map_2m missing existing PD entry overwrite guard -> -8")
+        self.assertIsNotNone(
+            overwrite_guard,
+            "map_2m missing existing PD entry overwrite guard -> -8",
+        )
         self.assertLess(overwrite_guard.start(), map2m_body.index("vmm.entries[pd_pos] ="))
 
         # Behavioral reference check mirroring the exact VMM guard decisions.

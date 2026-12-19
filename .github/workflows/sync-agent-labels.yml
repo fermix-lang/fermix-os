@@ -21,6 +21,6 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
-    uses: fermix-lang/.github/.github/workflows/sync-agent-labels.yml@9ae8676be25d8bbc3ccc581f9f653b73295b5f73
+    uses: fermix-lang/.github/.github/workflows/sync-agent-labels.yml@50cd3e2b979d23c0744b03ec3fae9bf66a337b6a
     with:
-      control_plane_ref: 9ae8676be25d8bbc3ccc581f9f653b73295b5f73
+      control_plane_ref: 50cd3e2b979d23c0744b03ec3fae9bf66a337b6a

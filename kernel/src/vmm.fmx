@@ -14,6 +14,7 @@ const PAGE_2M: i64 = 2097152;
 const ENTRIES_PER_TABLE: i64 = 512;
 const MAX_TABLES: i64 = 8;           // 8 * 512 = 4096 entries (32 KiB)
 const TOTAL_ENTRIES: i64 = 4096;
+const PHYS_ADDR_LIMIT: i64 = 4503599627370496; // 1 << 52
 
 const PERM_RX: i64 = 1;
 const PERM_RO_NX: i64 = 2;
@@ -129,8 +130,8 @@ fn ensure_child_table(inout vmm: VmmPageTables, parent_table: i64, slot: i64, al
         if (existing & pte_ps_2m()) != 0 {
             return -2; // Large page already occupies this PD slot
         }
-        if allow_user != 0 {
-            vmm.entries[entry_pos] = existing | pte_user();
+        if allow_user != 0 && (existing & pte_user()) == 0 {
+            return -3; // Fail closed: never promote a supervisor-only parent subtree to USER
         }
         return child_table_index(vmm.pool_phys_base, existing);
     }
@@ -216,6 +217,9 @@ export "C" fn fermix_vmm_map_4k(inout vmm: VmmPageTables, virt: i64, phys: i64, 
     if (virt & 4095) != 0 || (phys & 4095) != 0 || virt < 0 || phys < 0 {
         return -1;
     }
+    if phys >= PHYS_ADDR_LIMIT {
+        return -2; // Physical address must fit bits [51:0]
+    }
     var allow_user: i64 = 0;
     if perm_mode >= PERM_USER_RX && perm_mode <= PERM_USER_RW_NX {
         allow_user = 1;
@@ -255,6 +259,9 @@ export "C" fn fermix_vmm_map_2m(inout vmm: VmmPageTables, virt: i64, phys: i64, 
     if (virt & (PAGE_2M - 1)) != 0 || (phys & (PAGE_2M - 1)) != 0 || virt < 0 || phys < 0 {
         return -1;
     }
+    if phys >= PHYS_ADDR_LIMIT {
+        return -2; // Physical address must fit bits [51:0]
+    }
     var allow_user: i64 = 0;
     if perm_mode >= PERM_USER_RX && perm_mode <= PERM_USER_RW_NX {
         allow_user = 1;
@@ -274,6 +281,10 @@ export "C" fn fermix_vmm_map_2m(inout vmm: VmmPageTables, virt: i64, phys: i64, 
     }
 
     let pd_pos = pd_t * ENTRIES_PER_TABLE + pd_i;
+    let existing = vmm.entries[pd_pos];
+    if (existing & pte_present()) != 0 {
+        return -8; // Refuse to overwrite an existing 4K page table (or 2M mapping)
+    }
     vmm.entries[pd_pos] = (phys as u64) | leaf_flags | pte_ps_2m();
     return 0;
 }

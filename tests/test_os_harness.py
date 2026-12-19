@@ -190,6 +190,42 @@ class FermixOsHarnessTests(unittest.TestCase):
         self.assertIn("export \"C\" fn fermix_vmm_self_test_2m()", src)
         self.assertIn("export \"C\" fn fermix_vmm_verify_wx_2m(", src)
 
+    def test_vmm_page_table_guard_contracts(self) -> None:
+        src = (ROOT / "kernel" / "src" / "vmm.fmx").read_text(encoding="utf-8")
+        ensure_start = src.index("fn ensure_child_table(")
+        ensure_end = src.index('export "C" fn fermix_vmm_init')
+        ensure_body = src[ensure_start:ensure_end]
+        self.assertNotIn("existing | pte_user()", ensure_body)
+        self.assertIn("(existing & pte_user()) == 0", ensure_body)
+        self.assertIn("return -3;", ensure_body)
+
+        map4k_start = src.index('export "C" fn fermix_vmm_map_4k')
+        map4k_end = src.index('export "C" fn fermix_vmm_map_2m')
+        map4k_body = src[map4k_start:map4k_end]
+        self.assertIn("PHYS_ADDR_LIMIT", map4k_body)
+        self.assertIn("phys >= PHYS_ADDR_LIMIT", map4k_body)
+
+        map2m_start = src.index('export "C" fn fermix_vmm_map_2m')
+        map2m_end = src.index('export "C" fn fermix_vmm_unmap_4k')
+        map2m_body = src[map2m_start:map2m_end]
+        self.assertIn("phys >= PHYS_ADDR_LIMIT", map2m_body)
+        self.assertIn("let existing = vmm.entries[pd_pos];", map2m_body)
+        self.assertIn("if (existing & pte_present()) != 0", map2m_body)
+        self.assertIn("return -8;", map2m_body)
+
+    def test_cap_dir_path_safe_confines_segments_and_controls(self) -> None:
+        src = (ROOT / "kernel" / "src" / "cap.fmx").read_text(encoding="utf-8")
+        start = src.index('export "C" fn fermix_cap_dir_path_safe')
+        end = src.index('export "C" fn fermix_cap_ephemeral_use_and_burn')
+        body = src[start:end]
+        self.assertIn("p.bytes[len - 1] == 47", body)
+        self.assertIn("ch < 32 || ch == 92", body)
+        self.assertIn("seg_len == 1 && p.bytes[seg_start] == 46", body)
+        self.assertIn("final_len == 1 && p.bytes[seg_start] == 46", body)
+        self.assertIn("final_len == 2", body)
+        self.assertIn("return -26;", src)
+        self.assertIn("return -30;", src)
+
     def test_doc_ssot_invariants_catches_drift(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

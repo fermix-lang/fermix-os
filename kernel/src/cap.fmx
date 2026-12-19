@@ -238,27 +238,47 @@ pub resilient struct DirPathBuf {
     len: i64,
 }
 
-// C2 DirCap path confinement: physically rejects `..` escape segments and leading `/`.
+// C2 DirCap path confinement: aligned with vfs.fmx/filer.fmx, rejects leading/trailing `/`,
+// empty or `.`/`..` segments, control characters (`ch < 32`), and `\`.
 export "C" fn fermix_cap_dir_path_safe(inout p: DirPathBuf) -> i64 {
     let len = p.len;
     if len <= 0 || len > 32 {
         return CAP_ERR_PATH_ESCAPE;
     }
-    if p.bytes[0] == 47 { // '/' absolute path escape forbidden under DirCap subtree
+    if p.bytes[0] == 47 || p.bytes[len - 1] == 47 {
         return CAP_ERR_PATH_ESCAPE;
     }
+    var seg_start: i64 = 0;
     var i: i64 = 0;
     while i < len {
-        if p.bytes[i] == 46 { // '.'
-            if i + 1 < len && p.bytes[i + 1] == 46 { // '..'
-                let prev_sep = (i == 0) || (p.bytes[i - 1] == 47);
-                let next_sep = (i + 2 == len) || (p.bytes[i + 2] == 47);
-                if prev_sep && next_sep {
-                    return CAP_ERR_PATH_ESCAPE;
-                }
+        let ch = p.bytes[i];
+        if ch < 32 || ch == 92 { // control characters and '\' forbidden
+            return CAP_ERR_PATH_ESCAPE;
+        }
+        if ch == 47 {
+            let seg_len = i - seg_start;
+            if seg_len == 0 {
+                return CAP_ERR_PATH_ESCAPE;
             }
+            if seg_len == 1 && p.bytes[seg_start] == 46 {
+                return CAP_ERR_PATH_ESCAPE;
+            }
+            if seg_len == 2 && p.bytes[seg_start] == 46 && p.bytes[seg_start + 1] == 46 {
+                return CAP_ERR_PATH_ESCAPE;
+            }
+            seg_start = i + 1;
         }
         i = i + 1;
+    }
+    let final_len = len - seg_start;
+    if final_len == 0 {
+        return CAP_ERR_PATH_ESCAPE;
+    }
+    if final_len == 1 && p.bytes[seg_start] == 46 {
+        return CAP_ERR_PATH_ESCAPE;
+    }
+    if final_len == 2 && p.bytes[seg_start] == 46 && p.bytes[seg_start + 1] == 46 {
+        return CAP_ERR_PATH_ESCAPE;
     }
     return CAP_OK;
 }
@@ -354,6 +374,31 @@ export "C" fn fermix_cap_self_test() -> i64 {
     ok_path.len = 3;
     if ok_path.inout.dir_path_safe() != CAP_OK {
         return -20;
+    }
+    var dot_seg: DirPathBuf = @zeroed();
+    dot_seg.bytes[0] = 46; dot_seg.bytes[1] = 47; dot_seg.bytes[2] = 97; dot_seg.bytes[3] = 46; dot_seg.len = 4;
+    if dot_seg.inout.dir_path_safe() != CAP_ERR_PATH_ESCAPE { // "./a."
+        return -26;
+    }
+    var dot_only: DirPathBuf = @zeroed();
+    dot_only.bytes[0] = 46; dot_only.bytes[1] = 47; dot_only.bytes[2] = 97; dot_only.len = 3;
+    if dot_only.inout.dir_path_safe() != CAP_ERR_PATH_ESCAPE { // "./a"
+        return -27;
+    }
+    var ctrl_path: DirPathBuf = @zeroed();
+    ctrl_path.bytes[0] = 97; ctrl_path.bytes[1] = 10; ctrl_path.len = 2;
+    if ctrl_path.inout.dir_path_safe() != CAP_ERR_PATH_ESCAPE {
+        return -28;
+    }
+    var backslash_path: DirPathBuf = @zeroed();
+    backslash_path.bytes[0] = 97; backslash_path.bytes[1] = 92; backslash_path.bytes[2] = 98; backslash_path.len = 3;
+    if backslash_path.inout.dir_path_safe() != CAP_ERR_PATH_ESCAPE {
+        return -29;
+    }
+    var trailing_slash: DirPathBuf = @zeroed();
+    trailing_slash.bytes[0] = 97; trailing_slash.bytes[1] = 47; trailing_slash.len = 2;
+    if trailing_slash.inout.dir_path_safe() != CAP_ERR_PATH_ESCAPE {
+        return -30;
     }
 
     // C3 Law 3: O(1) generational revocation invalidates shell_dir immediately.

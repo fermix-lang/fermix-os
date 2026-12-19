@@ -24,10 +24,10 @@ jobs:
       contents: read
       pull-requests: write
       actions: write
-    uses: fermix-lang/.github/.github/workflows/ci-refresh-open-prs.yml@5c3374a8bf241fd2e4b11537d9d6989e205abbcb
+    uses: fermix-lang/.github/.github/workflows/ci-refresh-open-prs.yml@829455237fb0aa9bc98a5e59a87181de4edff00b
     with:
       base_branch: main
       ci_workflow: ci.yml
-      control_plane_ref: 5c3374a8bf241fd2e4b11537d9d6989e205abbcb
+      control_plane_ref: 829455237fb0aa9bc98a5e59a87181de4edff00b
     secrets:
       ci_bot_token: ${{ secrets.CI_BOT_TOKEN || secrets.FERMIX_ORG_SYNC_TOKEN }}

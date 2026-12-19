@@ -226,6 +226,138 @@ class FermixOsHarnessTests(unittest.TestCase):
         self.assertIn("return -26;", src)
         self.assertIn("return -30;", src)
 
+    def test_vmm_guards_regression_matrix(self) -> None:
+        src = (ROOT / "kernel" / "src" / "vmm.fmx").read_text(encoding="utf-8")
+        phys_limit = 1 << 52
+        self.assertIn(f"const PHYS_ADDR_LIMIT: i64 = {phys_limit};", src)
+
+        # ensure_child_table: large-page conflict returns -2, supervisor promotion fails closed with -3.
+        ensure_body = src[src.index("fn ensure_child_table(") : src.index('export "C" fn fermix_vmm_init')]
+        self.assertIn("if (existing & pte_ps_2m()) != 0", ensure_body)
+        self.assertIn("return -2;", ensure_body)
+        self.assertIn("if allow_user != 0 && (existing & pte_user()) == 0", ensure_body)
+        self.assertIn("return -3;", ensure_body)
+        self.assertNotIn("existing | pte_user()", ensure_body)
+
+        # clone_kernel must strip pte_user() from shared kernel PDPT[0] entry.
+        clone_body = src[src.index('export "C" fn fermix_vmm_clone_kernel') : src.index('export "C" fn fermix_vmm_map_4k')]
+        self.assertIn("if (shared_kernel_pd & pte_user()) != 0", clone_body)
+        self.assertIn("shared_kernel_pd = shared_kernel_pd ^ pte_user();", clone_body)
+
+        # Both map_4k and map_2m must reject phys >= 1<<52 with -2.
+        map4k_body = src[src.index('export "C" fn fermix_vmm_map_4k') : src.index('export "C" fn fermix_vmm_map_2m')]
+        map2m_body = src[src.index('export "C" fn fermix_vmm_map_2m') : src.index('export "C" fn fermix_vmm_unmap_4k')]
+        for label, body in (("map_4k", map4k_body), ("map_2m", map2m_body)):
+            guard = re.search(
+                r"if\s+phys\s*>=\s*PHYS_ADDR_LIMIT\s*\{\s*return\s+-2;",
+                body,
+            )
+            self.assertIsNotNone(guard, f"{label} missing phys >= PHYS_ADDR_LIMIT -> -2 guard")
+
+        # map_2m must reject existing present PD entries (4K PT or 2M leaf) with -8 before writing.
+        overwrite_guard = re.search(
+            r"let\s+existing\s*=\s*vmm\.entries\[pd_pos\];\s*"
+            r"if\s*\(existing\s*&\s*pte_present\(\)\)\s*!=\s*0\s*\{\s*return\s+-8;",
+            map2m_body,
+        )
+        self.assertIsNotNone(overwrite_guard, "map_2m missing existing PD entry overwrite guard -> -8")
+        self.assertLess(overwrite_guard.start(), map2m_body.index("vmm.entries[pd_pos] ="))
+
+        # Behavioral reference check mirroring the exact VMM guard decisions.
+        def check_phys_limit(phys: int, align: int) -> int:
+            if (phys & (align - 1)) != 0 or phys < 0:
+                return -1
+            if phys >= phys_limit:
+                return -2
+            return 0
+
+        self.assertEqual(check_phys_limit(phys_limit, 4096), -2)
+        self.assertEqual(check_phys_limit(phys_limit, 2097152), -2)
+        self.assertEqual(check_phys_limit(phys_limit + 4096, 4096), -2)
+        self.assertEqual(check_phys_limit(phys_limit - 4096, 4096), 0)
+        self.assertEqual(check_phys_limit(phys_limit - 2097152, 2097152), 0)
+        self.assertEqual(check_phys_limit(-4096, 4096), -1)
+
+    def test_cap_dir_path_safe_regression_matrix(self) -> None:
+        src = (ROOT / "kernel" / "src" / "cap.fmx").read_text(encoding="utf-8")
+        body = src[
+            src.index('export "C" fn fermix_cap_dir_path_safe') : src.index(
+                'export "C" fn fermix_cap_ephemeral_use_and_burn'
+            )
+        ]
+        for snippet in (
+            "if len <= 0 || len > 32",
+            "if p.bytes[0] == 47 || p.bytes[len - 1] == 47",
+            "if ch < 32 || ch == 92",
+            "if seg_len == 0",
+            "if seg_len == 1 && p.bytes[seg_start] == 46",
+            "if seg_len == 2 && p.bytes[seg_start] == 46 && p.bytes[seg_start + 1] == 46",
+            "if final_len == 0",
+            "if final_len == 1 && p.bytes[seg_start] == 46",
+            "if final_len == 2 && p.bytes[seg_start] == 46 && p.bytes[seg_start + 1] == 46",
+        ):
+            self.assertIn(snippet, body, f"missing DirCap path guard: {snippet}")
+
+        self_test = src[src.index('export "C" fn fermix_cap_self_test') :]
+        for rc in (-19, -20, -26, -27, -28, -29, -30):
+            self.assertIn(f"return {rc};", self_test)
+
+        # Mirror fermix_cap_dir_path_safe byte-level rules against traversal/control edge cases.
+        def dir_path_safe(raw: bytes) -> int:
+            length = len(raw)
+            if length <= 0 or length > 32:
+                return -7
+            if raw[0] == 47 or raw[length - 1] == 47:
+                return -7
+            seg_start = 0
+            for i, ch in enumerate(raw):
+                if ch < 32 or ch == 92:
+                    return -7
+                if ch == 47:
+                    seg_len = i - seg_start
+                    if seg_len == 0:
+                        return -7
+                    if seg_len == 1 and raw[seg_start] == 46:
+                        return -7
+                    if seg_len == 2 and raw[seg_start] == 46 and raw[seg_start + 1] == 46:
+                        return -7
+                    seg_start = i + 1
+            final_len = length - seg_start
+            if final_len == 0:
+                return -7
+            if final_len == 1 and raw[seg_start] == 46:
+                return -7
+            if final_len == 2 and raw[seg_start] == 46 and raw[seg_start + 1] == 46:
+                return -7
+            return 0
+
+        for rejected in (
+            b"",
+            b"a" * 33,
+            b"/a",
+            b"a/",
+            b"a//b",
+            b"..",
+            b"../a",
+            b"a/..",
+            b"a/../b",
+            b".",
+            b"./a",
+            b"./a.",
+            b"a/.",
+            b"a/./b",
+            b"a\\b",
+            b"\\a",
+            b"a\nb",
+            b"a\x00b",
+            b"a\x1fb",
+        ):
+            self.assertEqual(dir_path_safe(rejected), -7, f"should reject {rejected!r}")
+
+        for allowed in (b"a", b"d/a", b"docs/readme.md", b"dir/.hidden", b"a..b", b"a" * 32):
+            self.assertEqual(dir_path_safe(allowed), 0, f"should allow {allowed!r}")
+
+
     def test_doc_ssot_invariants_catches_drift(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

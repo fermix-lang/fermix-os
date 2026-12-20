@@ -213,12 +213,72 @@ class KernelStaticContractAudit(unittest.TestCase):
         declaration = 'export "C" fn fermix_trap_code(code: u32) using (Mem, Asm) {'
         self.assertIn(declaration, x86_core)
         self.assertIn(declaration, uefi_abi)
+        for path in (*_fmx_files(KERNEL_SRC), *_fmx_files(HAL_DIR)):
+            text = _strip_comments(path.read_text(encoding="utf-8"))
+            self.assertNotIn(
+                "fermix_os_trap",
+                text,
+                f"{path.relative_to(ROOT)}: legacy fermix_os_trap must be removed",
+            )
+            self.assertNotIn(
+                "fmx_trap_handler",
+                text,
+                f"{path.relative_to(ROOT)}: legacy fmx_trap_handler must not appear",
+            )
         for path in _fmx_files(KERNEL_SRC):
             self.assertNotIn(
                 "fermix_trap_code",
                 path.read_text(encoding="utf-8"),
                 f"{path.relative_to(ROOT)}: trap exit must stay in HAL, not kernel",
             )
+
+    def test_fmx1_vwt_alignment_and_export_c_pointer_guards(self) -> None:
+        expected_fields = (
+            "magic: u32,",
+            "vwt_size: u32,",
+            "flags: u32,",
+            "abi_minor: u16,",
+            "proof_alg: u16,",
+            "size: u64,",
+            "align: u64,",
+            "stride: u64,",
+            "proof_hash: [u8; 32],",
+            "init_default: usize,",
+            "init_with_copy: usize,",
+            "assign_with_copy: usize,",
+            "destroy: usize,",
+            "init_with_take: usize,",
+            "assign_with_take: usize,",
+            "reserved: [u64; 2],",
+        )
+        for rel in (
+            "kernel/src/domain_drv.fmx",
+            "hal/uefi_boot.fmx",
+            "hal/x86_boot.fmx",
+        ):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            self.assertNotIn("827870534", text, f"{rel}: stale LE VWT magic")
+            self.assertIn("0x464D5831", text, f"{rel}: missing canonical FMX1 magic")
+            match = re.search(r"struct Fmx1Vwt \{(.*?)\}", text, re.DOTALL)
+            self.assertIsNotNone(match, f"{rel}: missing struct Fmx1Vwt")
+            body = match.group(1) if match else ""
+            cursor = 0
+            for field in expected_fields:
+                pos = body.find(field, cursor)
+                self.assertGreaterEqual(
+                    pos, 0, f"{rel}: Fmx1Vwt missing/misordered field `{field}`"
+                )
+                cursor = pos + len(field)
+
+        uefi_abi = (HAL_DIR / "uefi_abi.fmx").read_text(encoding="utf-8")
+        x86_core = (HAL_DIR / "x86_core.fmx").read_text(encoding="utf-8")
+        self.assertIn("if dst == 0 || n == 0 {", uefi_abi)
+        self.assertIn("if dst == 0 || src == 0 || n == 0 || dst == src {", uefi_abi)
+        self.assertIn("if present == 0 || addr == 0 {", uefi_abi)
+        self.assertIn("if dst == 0 || n == 0 {", x86_core)
+        self.assertIn("if dst == 0 || src == 0 || n == 0 || dst == src {", x86_core)
+        self.assertIn("if buf == 0 || len == 0 {", x86_core)
+        self.assertIn("if s_addr == 0 {", x86_core)
 
     def test_bounded_loops_and_safety_attributes_hold(self) -> None:
         for path in _fmx_files(KERNEL_SRC):

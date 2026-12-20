@@ -75,13 +75,24 @@ struct Elf64MultiPlan {
     seg_vmm_perm: [i64; 4],
 }
 
+// Canonical "FMX1" Value Witness Table matching fermix_vwt_t (LP64: 136 B, ILP32: 112 B).
 struct Fmx1Vwt {
     magic: u32,
-    abi_version: u32,
-    struct_size: u32,
-    struct_align: u32,
-    field_count: u32,
-    base_field_count: u32,
+    vwt_size: u32,
+    flags: u32,
+    abi_minor: u16,
+    proof_alg: u16,
+    size: u64,
+    align: u64,
+    stride: u64,
+    proof_hash: [u8; 32],
+    init_default: usize,
+    init_with_copy: usize,
+    assign_with_copy: usize,
+    destroy: usize,
+    init_with_take: usize,
+    assign_with_take: usize,
+    reserved: [u64; 2],
 }
 
 struct NetDriverV2 {
@@ -2492,20 +2503,40 @@ fn k11_shell_exec(cmd_str: str, out_bytes_addr: usize, out_len_ptr: usize) -> i6
         }
         let _mr: i64 = raw(FFI) { fermix_shell_mark_revoked(sh_addr, cap_b as i64) };
         var vwt1 = Fmx1Vwt.{
-            magic: 827870534,
-            abi_version: 1,
-            struct_size: 40,
-            struct_align: 8,
-            field_count: 5,
-            base_field_count: 5,
+            magic: 0x464D5831,
+            vwt_size: @sizeof.[Fmx1Vwt]() as u32,
+            flags: 3, // TRIVIAL | BITWISE_TAKABLE
+            abi_minor: 0,
+            proof_alg: 0,
+            size: 40,
+            align: 8,
+            stride: 40,
+            proof_hash: [0; 32],
+            init_default: 0,
+            init_with_copy: 0,
+            assign_with_copy: 0,
+            destroy: 0,
+            init_with_take: 0,
+            assign_with_take: 0,
+            reserved: [0; 2],
         };
         var vwt2 = Fmx1Vwt.{
-            magic: 827870534,
-            abi_version: 2,
-            struct_size: 56,
-            struct_align: 8,
-            field_count: 7,
-            base_field_count: 5,
+            magic: 0x464D5831,
+            vwt_size: @sizeof.[Fmx1Vwt]() as u32,
+            flags: 3, // TRIVIAL | BITWISE_TAKABLE
+            abi_minor: 1,
+            proof_alg: 0,
+            size: 56,
+            align: 8,
+            stride: 56,
+            proof_hash: [0; 32],
+            init_default: 0,
+            init_with_copy: 0,
+            assign_with_copy: 0,
+            destroy: 0,
+            init_with_take: 0,
+            assign_with_take: 0,
+            reserved: [0; 2],
         };
         let v1_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k11_drv_v1[0])) };
         let v2_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k11_drv_v2)) };

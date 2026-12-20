@@ -26,6 +26,9 @@ static var g_simd_avx2: i32 = 0;
 // ============================================================================
 
 export "C" fn memset(dst: usize, c: i32, n: usize) -> usize using (Mem, Asm) {
+    if dst == 0 || n == 0 {
+        return dst;
+    }
     let b = (c & 0xFF) as u8;
     let b64 = b as u64;
     let pat = b64 | (b64 << 8) | (b64 << 16) | (b64 << 24)
@@ -75,6 +78,9 @@ export "C" fn memset(dst: usize, c: i32, n: usize) -> usize using (Mem, Asm) {
 }
 
 export "C" fn memcpy(dst: usize, src: usize, n: usize) -> usize using (Mem, Asm) {
+    if dst == 0 || src == 0 || n == 0 || dst == src {
+        return dst;
+    }
     var i: usize = 0;
     let use_avx2: i32 = raw(Mem) { g_simd_avx2 };
     if use_avx2 != 0 && n >= 128 {
@@ -124,6 +130,9 @@ export "C" fn memcpy(dst: usize, src: usize, n: usize) -> usize using (Mem, Asm)
 }
 
 export "C" fn memmove(dst: usize, src: usize, n: usize) -> usize using (Mem) {
+    if dst == 0 || src == 0 || n == 0 || dst == src {
+        return dst;
+    }
     if dst < src {
         var i: usize = 0;
         while i < n {
@@ -554,16 +563,6 @@ export "C" fn fermix_trap_code(code: u32) using (Mem, Asm) {
             @asm("cli\n\thlt");
         }
     }
-}
-
-export "C" fn fermix_os_trap(code: i32) using (Mem, Asm) {
-    var ucode: u32 = 0;
-    if code < 0 {
-        ucode = (-code) as u32;
-    } else {
-        ucode = code as u32;
-    }
-    fermix_trap_code(ucode);
 }
 
 // ============================================================================

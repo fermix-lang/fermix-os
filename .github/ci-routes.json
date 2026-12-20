@@ -16,6 +16,7 @@
     ".gitignore",
     ".trae",
     "AGENTS.md",
+    "CITATION.cff",
     "LICENSE",
     "LICENSE-MULAN",
     "README.md",
@@ -79,6 +80,7 @@
   ],
   "docs_only_patterns": [
     "docs/**",
-    "*.md"
+    "*.md",
+    "CITATION.cff"
   ]
 }

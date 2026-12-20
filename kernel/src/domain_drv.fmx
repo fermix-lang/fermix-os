@@ -16,7 +16,14 @@ const DOMAIN_BAREMETAL: i64 = 0;
 const DOMAIN_HARDWARE: i64 = 1;
 const DOMAIN_LANGUAGE: i64 = 2;
 
-const FMX1_VWT_MAGIC: u32 = 827870534; // 0x31584D46 ("FMX1" LE)
+const FMX1_VWT_MAGIC: u32 = 0x464D5831; // 1179473969 ("FMX1" canonical wire magic)
+const FMX1_VWT_FLAG_TRIVIAL: u32 = 1;
+const FMX1_VWT_FLAG_BITWISE_TAKABLE: u32 = 2;
+const FMX1_VWT_FLAG_COMPAT_MASK: u32 = 0x0000FFFF;
+const FMX1_VWT_FLAG_INCOMPAT_MASK: u32 = 0xFFFF0000;
+const FMX1_PROOF_ALG_NONE: u16 = 0;
+const FMX1_PROOF_ALG_SHA256: u16 = 1;
+const FMX1_PROOF_ALG_BLAKE3: u16 = 2;
 const DRV_MAGIC: u64 = 5065803444329590833; // 0x464D584452563101
 
 const SVC_OP_PING: u64 = 1;
@@ -28,14 +35,24 @@ const DRV_ERR_ABI_INCOMPAT: i64 = -2;
 const DRV_ERR_CAP_DENIED: i64 = -3;
 const DRV_ERR_DOMAIN: i64 = -4;
 
-// "FMX1" Value Witness Table metadata header for resilient ABI evolution.
+// Canonical "FMX1" Value Witness Table matching fermix_vwt_t (LP64: 136 B, ILP32: 112 B).
 pub resilient struct Fmx1Vwt {
     magic: u32,
-    abi_version: u32,
-    struct_size: u32,
-    struct_align: u32,
-    field_count: u32,
-    base_field_count: u32,
+    vwt_size: u32,
+    flags: u32,
+    abi_minor: u16,
+    proof_alg: u16,
+    size: u64,
+    align: u64,
+    stride: u64,
+    proof_hash: [u8; 32],
+    init_default: usize,
+    init_with_copy: usize,
+    assign_with_copy: usize,
+    destroy: usize,
+    init_with_take: usize,
+    assign_with_take: usize,
+    reserved: [u64; 2],
 }
 
 // Resilient Driver v1 state layout.
@@ -108,11 +125,24 @@ export "C" fn fermix_drv_hot_upgrade_v1_to_v2(
     if vwt_v1.magic != FMX1_VWT_MAGIC || vwt_v2.magic != FMX1_VWT_MAGIC {
         return DRV_ERR_VWT_MAGIC;
     }
-    // Forward-compatible resilient evolution: v2 must preserve all v1 base fields and grow monotonically.
-    if vwt_v2.abi_version < vwt_v1.abi_version || vwt_v2.base_field_count < vwt_v1.field_count {
+    let expected_vwt_size: u32 = @sizeof.[Fmx1Vwt]() as u32;
+    if vwt_v1.vwt_size != expected_vwt_size || vwt_v2.vwt_size != expected_vwt_size {
         return DRV_ERR_ABI_INCOMPAT;
     }
-    if vwt_v2.struct_size < vwt_v1.struct_size {
+    // Reject incompatible feature flags or non-monotonic minor ABI revisions.
+    if (vwt_v2.flags & FMX1_VWT_FLAG_INCOMPAT_MASK) != (vwt_v1.flags & FMX1_VWT_FLAG_INCOMPAT_MASK) {
+        return DRV_ERR_ABI_INCOMPAT;
+    }
+    if vwt_v2.abi_minor < vwt_v1.abi_minor {
+        return DRV_ERR_ABI_INCOMPAT;
+    }
+    if vwt_v1.align == 0 || vwt_v2.align == 0 {
+        return DRV_ERR_ABI_INCOMPAT;
+    }
+    if vwt_v1.stride < vwt_v1.size || vwt_v2.stride < vwt_v2.size {
+        return DRV_ERR_ABI_INCOMPAT;
+    }
+    if vwt_v2.size < vwt_v1.size || vwt_v2.align < vwt_v1.align || vwt_v2.stride < vwt_v1.stride {
         return DRV_ERR_ABI_INCOMPAT;
     }
     if v1.magic != DRV_MAGIC || v1.version != 1 {
@@ -192,21 +222,26 @@ export "C" fn fermix_k9_hot_upgrade_self_test() -> i64 {
     }
     let pre_csum = d1.checksum_acc;
 
+    let expected_vwt_size: u32 = @sizeof.[Fmx1Vwt]() as u32;
     var vwt1: Fmx1Vwt = @zeroed();
     vwt1.magic = FMX1_VWT_MAGIC;
-    vwt1.abi_version = 1;
-    vwt1.struct_size = 40;
-    vwt1.struct_align = 8;
-    vwt1.field_count = 5;
-    vwt1.base_field_count = 5;
+    vwt1.vwt_size = expected_vwt_size;
+    vwt1.flags = FMX1_VWT_FLAG_TRIVIAL | FMX1_VWT_FLAG_BITWISE_TAKABLE;
+    vwt1.abi_minor = 0;
+    vwt1.proof_alg = FMX1_PROOF_ALG_NONE;
+    vwt1.size = 40;
+    vwt1.align = 8;
+    vwt1.stride = 40;
 
     var vwt2: Fmx1Vwt = @zeroed();
     vwt2.magic = FMX1_VWT_MAGIC;
-    vwt2.abi_version = 2;
-    vwt2.struct_size = 56;
-    vwt2.struct_align = 8;
-    vwt2.field_count = 7;
-    vwt2.base_field_count = 5;
+    vwt2.vwt_size = expected_vwt_size;
+    vwt2.flags = FMX1_VWT_FLAG_TRIVIAL | FMX1_VWT_FLAG_BITWISE_TAKABLE;
+    vwt2.abi_minor = 1;
+    vwt2.proof_alg = FMX1_PROOF_ALG_NONE;
+    vwt2.size = 56;
+    vwt2.align = 8;
+    vwt2.stride = 56;
 
     // Unauthorized hot-upgrade without DriverUpgradeCap MUST be rejected.
     if d1.inout.to_v2(inout d2, inout vwt1, inout vwt2, 0) != DRV_ERR_CAP_DENIED {

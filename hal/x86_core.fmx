@@ -103,6 +103,9 @@ static var g_exc_observed_cr2: u64 = 0;
 // ============================================================================
 
 export "C" fn memset(dst: usize, c: i32, n: usize) -> usize using (Mem) {
+    if dst == 0 || n == 0 {
+        return dst;
+    }
     let b = (c & 0xFF) as u8;
     var i: usize = 0;
     while i < n {
@@ -115,6 +118,9 @@ export "C" fn memset(dst: usize, c: i32, n: usize) -> usize using (Mem) {
 }
 
 export "C" fn memcpy(dst: usize, src: usize, n: usize) -> usize using (Mem) {
+    if dst == 0 || src == 0 || n == 0 || dst == src {
+        return dst;
+    }
     var i: usize = 0;
     while i < n {
         let b: u8 = raw(Mem) { @mmio_read.[u8](src + i) };
@@ -586,6 +592,9 @@ export "C" fn hal_serial_write_i64(val: i64) using (Asm) {
 }
 
 export "C" fn hal_serial_write_bytes(buf: usize, len: usize) using (Mem, Asm) {
+    if buf == 0 || len == 0 {
+        return;
+    }
     var i: usize = 0;
     while i < len {
         let ch = hal_mmio_r8(buf + i);

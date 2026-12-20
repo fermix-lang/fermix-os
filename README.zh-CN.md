@@ -4,6 +4,7 @@
 
 [![CI](https://github.com/fermix-lang/fermix-os/actions/workflows/ci.yml/badge.svg)](https://github.com/fermix-lang/fermix-os/actions/workflows/ci.yml)
 [![License: Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0](https://img.shields.io/badge/License-Apache--2.0%20WITH%20LLVM--exception%20OR%20MulanPSL--2.0-blue.svg)](LICENSE-MULAN)
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25446058.svg)](https://doi.org/10.5281/zenodo.25446058)
 
 使用 **Fermix** 从零手搓的裸机 **`x86_64` 操作系统内核**——`fermix-lang` 生态的标志性「**终极狗粮（Ultimate Dogfooding）**」独立仓库。
 

@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "repo": "fermix-lang/fermix-os",
+  "session_start_context": "[fermix-os Trae Redlines] (1) Safe Fermix kernel & Zero-C TCB: `kernel/src/*.fmx` must stay pure safe Fermix (no `raw(FFI)`, `using(FFI)`, `raw(Asm)`, `using(Asm)`, `extern \"C\"`, `as *void`, or handwritten `.c` files / `.h` under `boot/`). (2) QEMU verification: kernel or boot changes must pass `python3 scripts/build_and_boot_qemu.py`, `python3 scripts/verify_governance.py`, and `python3 -m unittest discover -s tests -v`. (3) Protected paths: `TOOLCHAIN.toml`, `.trae/**`, `.github/workflows/**`, `scripts/verify_governance.py`, `scripts/build_and_boot_qemu.py`, `scripts/trae_hook_guard.py`, `scripts/trae_hook_policy.json`, and root `TODO.md`. (4) 4-lane Trae claim protocol & PR gate: pick only `agent:ready` issues (never `human:architecture`), apply `lane:agent-1..4` + `status:in-progress`, work on a feature branch, never force-push or self-merge, and include `<details><summary>简体中文</summary>...</details>` before `## Summary` plus `## Verification` checkboxes.",
+  "protected_exact_paths": [
+    "TODO.md",
+    "TOOLCHAIN.toml",
+    "scripts/verify_governance.py",
+    "scripts/build_and_boot_qemu.py",
+    "scripts/trae_hook_guard.py",
+    "scripts/trae_hook_policy.json"
+  ],
+  "protected_dir_prefixes": [
+    ".trae",
+    ".github/workflows"
+  ],
+  "protected_globs": [],
+  "protected_exemptions": [],
+  "protected_branches": [
+    "main",
+    "master"
+  ],
+  "local_gate_commands": [
+    {
+      "label": "verify_governance",
+      "command": [
+        "{python}",
+        "scripts/verify_governance.py"
+      ],
+      "timeout": 60
+    },
+    {
+      "label": "unittest",
+      "command": [
+        "{python}",
+        "-m",
+        "unittest",
+        "discover",
+        "-s",
+        "tests"
+      ],
+      "timeout": 60
+    }
+  ],
+  "in_progress_label": "status:in-progress"
+}

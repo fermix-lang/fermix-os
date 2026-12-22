@@ -18,9 +18,9 @@ jobs:
     permissions:
       contents: write
       pull-requests: write
-    uses: fermix-lang/.github/.github/workflows/_reusable-auto-merge.yml@e51d7db4a60f397d9e4163fcb077ac146ade1b91
+    uses: fermix-lang/.github/.github/workflows/_reusable-auto-merge.yml@56540752b295a25ec811944aeef348b6dcb0f0c9
     with:
       pr_number: ${{ github.event.pull_request.number }}
-      control_plane_ref: e51d7db4a60f397d9e4163fcb077ac146ade1b91
+      control_plane_ref: 56540752b295a25ec811944aeef348b6dcb0f0c9
     secrets:
       ci_bot_token: ${{ secrets.CI_BOT_TOKEN || secrets.FERMIX_ORG_SYNC_TOKEN }}

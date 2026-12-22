@@ -149,7 +149,7 @@ def normalize_asset_path(raw_path: str) -> bytes:
             f"Asset path exceeds {FMXPKG_PATH_MAX} bytes ({len(encoded)}): {raw_path!r}"
         )
     for b in encoded:
-        if b < 32:
+        if b < 32 or b == 0x7F:
             raise ValueError(f"Asset path contains control byte {b:#x}: {raw_path!r}")
     return encoded
 
@@ -164,6 +164,23 @@ def pack_aa_font_binary(
 ) -> bytes:
     """Serialize 4-bit AA font descriptors + pixel atlas into 8-byte aligned FMXAAFT binary."""
     sorted_glyphs = sorted(glyphs, key=lambda item: item[0])
+    seen_cps: set[int] = set()
+    for cp, data_off, w, h, _xoff, _yoff, _advance in sorted_glyphs:
+        if not (0 <= cp <= 0xFFFFFFFF):
+            raise ValueError(f"AA font glyph codepoint out of u32 range: {cp}")
+        if cp in seen_cps:
+            raise ValueError(f"Duplicate AA font glyph codepoint: {cp:#x}")
+        seen_cps.add(cp)
+        if not (0 <= data_off <= 0xFFFFFFFF):
+            raise ValueError(f"AA font glyph {cp:#x} data_off out of u32 range: {data_off}")
+        if not (0 <= w <= 255) or not (0 <= h <= 255):
+            raise ValueError(f"AA font glyph {cp:#x} dimensions out of u8 range: {w}x{h}")
+        needed_bytes = (w * h + 1) // 2
+        if data_off + needed_bytes > len(pixel_blob):
+            raise ValueError(
+                f"AA font glyph {cp:#x} pixel slice [{data_off}, {data_off + needed_bytes}) "
+                f"exceeds pixel_blob length {len(pixel_blob)}"
+            )
     out = bytearray()
     out.extend(
         FMXFONT_AA_HEADER_STRUCT.pack(
@@ -367,6 +384,10 @@ def verify_package_bytes(
         raise ValueError(f"Invalid FMXOSIM total_size {total_size} < data_offset {data_offset}")
     if total_size > len(data):
         raise ValueError(f"Truncated FMXOSIM package: declared {total_size} > actual {len(data)}")
+    if total_size < len(data):
+        raise ValueError(
+            f"Trailing unauthenticated bytes in FMXOSIM: declared {total_size} < actual {len(data)}"
+        )
 
     if expected_sha256 is not None:
         want = _normalize_sha256_hex(expected_sha256)
@@ -381,7 +402,7 @@ def verify_package_bytes(
             f"expected {expected_crc:#010x}"
         )
 
-    entries: list[FmxPkgEntryInfo] = []
+    parsed_toc: list[tuple[int, str, int, int, int, int]] = []
     prev_path_bytes: bytes | None = None
     for idx in range(entry_count):
         off = toc_offset + idx * FMXPKG_TOC_ENTRY_SIZE
@@ -401,12 +422,30 @@ def verify_package_bytes(
         if prev_path_bytes is not None and path_bytes <= prev_path_bytes:
             raise ValueError(f"TOC[{idx}] is not strictly sorted: {path_str!r}")
         prev_path_bytes = path_bytes
+        parsed_toc.append((idx, path_str, e_off, e_size, e_crc, e_flags))
 
+    entries: list[FmxPkgEntryInfo] = []
+    expected_offset = data_offset
+    for idx, path_str, e_off, e_size, e_crc, e_flags in parsed_toc:
         if e_off < data_offset or e_off + e_size > total_size:
             raise ValueError(
                 f"TOC[{idx}] payload [{e_off}, {e_off + e_size}) out of bounds "
                 f"[{data_offset}, {total_size})"
             )
+        if e_off != expected_offset:
+            raise ValueError(
+                f"TOC[{idx}] ({path_str!r}) non-sequential or overlapping data_offset {e_off} "
+                f"(expected {expected_offset})"
+            )
+        padded_end = expected_offset + align_up(e_size, FMXPKG_ALIGN)
+        if padded_end > total_size:
+            raise ValueError(
+                f"TOC[{idx}] payload [{e_off}, {padded_end}) out of bounds "
+                f"[{data_offset}, {total_size})"
+            )
+        if any(b != 0 for b in data[e_off + e_size : padded_end]):
+            raise ValueError(f"TOC[{idx}] ({path_str!r}) non-zero alignment padding bytes")
+        expected_offset = padded_end
 
         payload = data[e_off : e_off + e_size]
         actual_entry_crc = ieee_crc32(payload)
@@ -425,6 +464,10 @@ def verify_package_bytes(
                 entry_crc32=e_crc,
                 entry_flags=e_flags,
             )
+        )
+    if expected_offset != total_size:
+        raise ValueError(
+            f"FMXPKG total_size {total_size} does not match packed payload end {expected_offset}"
         )
     return entries
 
@@ -555,6 +598,13 @@ def build_l1_hello_elf(
     return elf_bytes
 
 
+def _put_unique_entry(entries: dict[str, bytes], rel_path: str, payload: bytes) -> None:
+    norm_path = normalize_asset_path(rel_path).decode("utf-8")
+    if norm_path in entries:
+        raise ValueError(f"Duplicate asset path in FMXPKG: {norm_path!r}")
+    entries[norm_path] = payload
+
+
 def build_core_fmxpkg(
     output_path: Path,
     assets_dir: Path = DEFAULT_ASSETS_DIR,
@@ -569,12 +619,12 @@ def build_core_fmxpkg(
     entries: dict[str, bytes] = {}
     for file_path in sorted(fp for fp in assets_dir.rglob("*") if fp.is_file()):
         rel = file_path.relative_to(assets_dir).as_posix()
-        entries[rel] = file_path.read_bytes()
+        _put_unique_entry(entries, rel, file_path.read_bytes())
     if include_user_bins and (DEFAULT_USER_DIR / "hello_l1.S").is_file():
-        entries[L1_HELLO_ASSET_PATH] = build_l1_hello_elf(cc=cc)
+        _put_unique_entry(entries, L1_HELLO_ASSET_PATH, build_l1_hello_elf(cc=cc))
     if extra_entries:
         for rel, payload in extra_entries.items():
-            entries[rel] = bytes(payload)
+            _put_unique_entry(entries, rel, bytes(payload))
     blob = pack_entries(entries)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_bytes(blob)
@@ -664,15 +714,15 @@ def main(argv: list[str] | None = None) -> int:
                 raise FileNotFoundError(f"Input directory not found: {args.input}")
             for file_path in sorted(p for p in args.input.rglob("*") if p.is_file()):
                 rel = file_path.relative_to(args.input).as_posix()
-                collected[rel] = file_path.read_bytes()
+                _put_unique_entry(collected, rel, file_path.read_bytes())
 
         for spec in args.file:
             rel, host = _parse_mapping_arg(spec)
-            collected[rel] = host.read_bytes()
+            _put_unique_entry(collected, rel, host.read_bytes())
 
         for spec in args.extract_c_font:
             rel, host = _parse_mapping_arg(spec)
-            collected[rel] = extract_c_font_header(host)
+            _put_unique_entry(collected, rel, extract_c_font_header(host))
 
         blob = pack_entries(collected)
         args.output.parent.mkdir(parents=True, exist_ok=True)

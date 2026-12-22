@@ -22,9 +22,9 @@ jobs:
     if: github.repository_owner == 'fermix-lang'
     permissions:
       contents: read
-    uses: fermix-lang/.github/.github/workflows/_reusable-mirror-cn.yml@e51d7db4a60f397d9e4163fcb077ac146ade1b91
+    uses: fermix-lang/.github/.github/workflows/_reusable-mirror-cn.yml@56540752b295a25ec811944aeef348b6dcb0f0c9
     with:
-      control_plane_ref: e51d7db4a60f397d9e4163fcb077ac146ade1b91
+      control_plane_ref: 56540752b295a25ec811944aeef348b6dcb0f0c9
       sync_releases: true
       release_tag: ${{ github.event_name == 'release' && github.event.release.tag_name || '' }}
     secrets:

@@ -4,5 +4,5 @@
 
 [compiler]
 repo = "fermix-lang/fermix"
-ref = "d6eeac930f1a5a99eaf1ecfa30449a84cb62f244" # v1.0.0-beta.2+ (#183/#185/#188/#189)
+ref = "20eab6780f302f135d8c7ddb3df124dbaaf53235" # v1.0.0-beta.2+ (#183/#185/#188/#189)
 bootstrap = "seed"

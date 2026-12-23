@@ -645,6 +645,7 @@ pub resilient struct VfsAssetsMount {
     total_size: u32,
     crc32: u32,
     pkg_phys_addr: u64,
+    sha256: [u8; 32],
 }
 
 @no_recursion
@@ -702,6 +703,36 @@ export "C" fn fermix_vfs_assets_init(inout mnt: VfsAssetsMount) {
     mnt.total_size = 0;
     mnt.crc32 = 0;
     mnt.pkg_phys_addr = 0;
+    var i: u32 = 0;
+    loop(max = 32) {
+        if i >= 32 {
+            break;
+        }
+        mnt.sha256[i] = 0;
+        i = i + 1;
+    }
+}
+
+@no_recursion
+export "C" fn fermix_vfs_assets_bind_sha256(
+    inout mnt: VfsAssetsMount,
+    digest: [u8],
+) -> i64 {
+    if mnt.mounted == 0 {
+        return VFS_ERR_NOT_MOUNTED;
+    }
+    if (digest.len as u32) != 32 {
+        return VFS_ERR_BAD_MAGIC;
+    }
+    var i: u32 = 0;
+    loop(max = 32) {
+        if i >= 32 {
+            break;
+        }
+        mnt.sha256[i] = digest[i];
+        i = i + 1;
+    }
+    return VFS_OK;
 }
 
 @no_recursion
@@ -725,8 +756,8 @@ export "C" fn fermix_vfs_assets_mount(
     if entry_count > ASSETS_MAX_ENTRIES {
         return VFS_ERR_BAD_MAGIC;
     }
-    if pkg[0] != 0x46 || pkg[1] != 0x4D || pkg[2] != 0x58 || pkg[3] != 0x50 ||
-       pkg[4] != 0x4B || pkg[5] != 0x47 || pkg[6] != 0x31 || pkg[7] != 0x00 {
+    if pkg[0] != 0x46 || pkg[1] != 0x4D || pkg[2] != 0x58 || pkg[3] != 0x4F ||
+       pkg[4] != 0x53 || pkg[5] != 0x49 || pkg[6] != 0x4D || pkg[7] != 0x00 {
         return VFS_ERR_BAD_MAGIC;
     }
     let min_toc_end = ASSETS_HEADER_SIZE + entry_count * ASSETS_TOC_ENTRY_SIZE;

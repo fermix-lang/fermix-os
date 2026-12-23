@@ -18,7 +18,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from bootstrap_compiler import ROOT, bootstrap_fermix1
-from pack_fmxpkg import build_core_fmxpkg
+from pack_fmxpkg import build_core_fmxpkg, compute_package_sha256, verify_package_bytes
 
 UEFI_KERNEL_MODULES: tuple[str, ...] = (
     "hybrid_sched",
@@ -53,7 +53,7 @@ EXPECTED_UEFI_SERIAL_MARKERS: tuple[str, ...] = (
     "[fermix-uefi] x86_64 UEFI live mode active",
     "[fermix-uefi] GOP ok | res=",
     "wc=PAT bb=1",
-    "[fermix-uefi] FMXPKG @assets ok |",
+    "[fermix-uefi] FMXOSIM @assets ok |",
     "aa_glyphs=419 zh16_glyphs=257 mem=EfiLoaderData PASS",
     "[fermix-uefi] ACPI MADT ok | madt=1",
     "[fermix-uefi] SMP ok | online_cpus=4",
@@ -346,8 +346,12 @@ def build_uefi_iso(fermix_dir: Path | None = None, requested_cc: str | None = No
     iso_assets_dir.mkdir(parents=True, exist_ok=True)
     core_pkg = iso_assets_dir / "core.fmxpkg"
     pkg_bytes = build_core_fmxpkg(core_pkg)
+    pkg_sha256 = compute_package_sha256(pkg_bytes)
+    verify_package_bytes(pkg_bytes, expected_sha256=pkg_sha256)
+    core_pkg_sha = iso_assets_dir / "core.fmxpkg.sha256"
+    core_pkg_sha.write_text(f"{pkg_sha256}  core.fmxpkg\n", encoding="utf-8")
     print(
-        f"[fermix-uefi] packed {core_pkg} ({len(pkg_bytes)} bytes) "
+        f"[fermix-uefi] packed {core_pkg} ({len(pkg_bytes)} bytes, sha256={pkg_sha256}) "
         r"for ESP \fermix\assets\core.fmxpkg"
     )
 
@@ -369,6 +373,16 @@ def build_uefi_iso(fermix_dir: Path | None = None, requested_cc: str | None = No
     )
     run_cmd(
         [mcopy_bin, "-i", str(efiboot_img), str(core_pkg), "::/fermix/assets/core.fmxpkg"],
+        cwd=ROOT,
+    )
+    run_cmd(
+        [
+            mcopy_bin,
+            "-i",
+            str(efiboot_img),
+            str(core_pkg_sha),
+            "::/fermix/assets/core.fmxpkg.sha256",
+        ],
         cwd=ROOT,
     )
 
@@ -606,6 +620,13 @@ def boot_test_uefi_iso(iso_path: Path, screenshot_png: Path) -> None:
         for ln in serial_lines
     ):
         raise RuntimeError("WM_COMP serial marker did not report PASS.")
+    sha_sidecar = iso_path.parent / "uefi" / "iso_root" / "fermix" / "assets" / "core.fmxpkg.sha256"
+    if sha_sidecar.is_file():
+        expected_sha = sha_sidecar.read_text(encoding="utf-8").split()[0]
+        if f"sha256={expected_sha}" not in full_output:
+            raise RuntimeError(
+                f"UEFI boot-measured FMXOSIM SHA-256 mismatch or missing: sha256={expected_sha}"
+            )
 
     if not ppm_path.is_file():
         raise RuntimeError("Failed to capture QEMU OVMF framebuffer screendump PPM.")

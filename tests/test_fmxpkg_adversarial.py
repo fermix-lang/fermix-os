@@ -1,4 +1,4 @@
-"""Deterministic adversarial fuzz tests for FMXPKG v1 and font asset packers.
+"""Deterministic adversarial fuzz tests for FMXOSIM v1 and font asset packers.
 
 All corpora are generated in-memory/tempdir deterministically; no QEMU, KVM, or
 external toolchain binaries are required.
@@ -67,19 +67,19 @@ class FmxPkgAdversarialTests(unittest.TestCase):
         for magic_index in range(8):
             mutated = bytearray(original)
             mutated[magic_index] ^= 0x01
-            with self.assertRaisesRegex(ValueError, "Invalid FMXPKG magic"):
+            with self.assertRaisesRegex(ValueError, "Invalid FMXOSIM magic"):
                 fmxpkg.verify_package_bytes(bytes(mutated))
 
         for bad_version in (0, 2, 0xFFFF):
             mutated = bytearray(original)
             struct.pack_into("<H", mutated, 8, bad_version)
-            with self.assertRaisesRegex(ValueError, "Unsupported FMXPKG version"):
+            with self.assertRaisesRegex(ValueError, "Unsupported FMXOSIM version"):
                 fmxpkg.verify_package_bytes(bytes(mutated))
 
         for bad_flags in (1, 0x8000):
             mutated = bytearray(original)
             struct.pack_into("<H", mutated, 10, bad_flags)
-            with self.assertRaisesRegex(ValueError, "Unsupported FMXPKG flags"):
+            with self.assertRaisesRegex(ValueError, "Unsupported FMXOSIM flags"):
                 fmxpkg.verify_package_bytes(bytes(mutated))
 
         mutated = bytearray(original)
@@ -89,12 +89,12 @@ class FmxPkgAdversarialTests(unittest.TestCase):
 
         mutated = bytearray(original)
         struct.pack_into("<I", mutated, 16, TOC_BASE + 8)
-        with self.assertRaisesRegex(ValueError, "Invalid FMXPKG layout"):
+        with self.assertRaisesRegex(ValueError, "Invalid FMXOSIM layout"):
             fmxpkg.verify_package_bytes(bytes(mutated))
 
         mutated = bytearray(original)
         struct.pack_into("<I", mutated, 20, data_offset + 8)
-        with self.assertRaisesRegex(ValueError, "Invalid FMXPKG layout"):
+        with self.assertRaisesRegex(ValueError, "Invalid FMXOSIM layout"):
             fmxpkg.verify_package_bytes(bytes(mutated))
 
         mutated = bytearray(original)
@@ -104,17 +104,30 @@ class FmxPkgAdversarialTests(unittest.TestCase):
 
         mutated = bytearray(original)
         struct.pack_into("<I", mutated, 24, TOC_BASE - 8)
-        with self.assertRaisesRegex(ValueError, "Invalid FMXPKG total_size"):
+        with self.assertRaisesRegex(ValueError, "Invalid FMXOSIM total_size"):
             fmxpkg.verify_package_bytes(bytes(mutated))
 
         mutated = bytearray(original)
         struct.pack_into("<I", mutated, 24, total_size + fmxpkg.FMXPKG_ALIGN)
-        with self.assertRaisesRegex(ValueError, "Truncated FMXPKG package"):
+        with self.assertRaisesRegex(ValueError, "Truncated FMXOSIM package"):
             fmxpkg.verify_package_bytes(bytes(mutated))
+
+    def test_cross_loading_legacy_fmxpkg1_payloads_fails_closed(self) -> None:
+        base = bytearray(fmxpkg.pack_entries({"a.bin": b"12345678"}))
+        base[0:8] = fmxpkg.LEGACY_FMXPKG_MAGIC
+        _refresh_package_crc(base)
+        with self.assertRaisesRegex(ValueError, r"legacy FMXPKG1\\0 container rejected"):
+            fmxpkg.verify_package_bytes(bytes(base))
+
+        managed_hdr = bytearray(40)
+        managed_hdr[0:8] = fmxpkg.LEGACY_FMXPKG_MAGIC
+        struct.pack_into("<HHIIIIII", managed_hdr, 8, 1, 0, 0, 0, 40, 0, 0, 0)
+        with self.assertRaisesRegex(ValueError, r"legacy FMXPKG1\\0 container rejected"):
+            fmxpkg.verify_package_bytes(bytes(managed_hdr))
 
     def test_every_truncated_prefix_is_rejected(self) -> None:
         pkg = fmxpkg.pack_entries({"a.bin": b"hello", "b.bin": b"world!!"})
-        with self.assertRaisesRegex(ValueError, "Truncated FMXPKG header"):
+        with self.assertRaisesRegex(ValueError, "Truncated FMXOSIM header"):
             fmxpkg.verify_package_bytes(b"")
         for length in range(len(pkg)):
             with self.assertRaises(

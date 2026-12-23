@@ -1,12 +1,14 @@
 module uefi_boot;
 
+import "../kernel/src/fmx1_vwt.fmx";
+
 // Fermix OS — Pure-Fermix UEFI x86_64 Bootloader & Desktop Orchestrator (`hal/uefi_boot.fmx`).
 // Replaces 100% of `boot/uefi_x86_64/efi_boot.c` (2,665 lines) + UEFI C headers.
 // Implements:
 // - `efi_main` entry via `@calling_conv("ms_abi")` + `export "efiapi"`
 // - UEFI BootServices, RuntimeServices, GOP, SimpleFileSystem, LoadedImage, ACPI RSDP
 // - ACPI XSDT/RSDT -> MADT (xAPIC + x2APIC) & relocatable SMP AP bring-up
-// - FMXPKG `@assets` loader (EfiLoaderData handoff before ExitBootServices)
+// - FMXOSIM `@assets` loader (EfiLoaderData handoff + boot-measured SHA-256 before ExitBootServices)
 // - RAM-only FMXFS001 VFS + CapTable + Shell + D2 Terminal + D3 Filer + L1 ELF64 + D4 FMX1
 // - Mint-Y-Dark desktop compositor bridge, xHCI HID + PS/2 event loop, and QEMU verification
 
@@ -148,6 +150,7 @@ struct FermixBootInfo {
     assets_mem_type: u32,
     assets_valid: u32,
     assets_err: u32,
+    assets_sha256: [u8; 32],
 }
 
 struct VfsSectorBuf {
@@ -189,6 +192,7 @@ struct VfsAssetsMount {
     total_size: u32,
     crc32: u32,
     pkg_phys_addr: u64,
+    sha256: [u8; 32],
 }
 
 struct CapTable {
@@ -559,26 +563,6 @@ struct Elf64MultiPlan {
     seg_vmm_perm: [i64; 4],
 }
 
-// Canonical "FMX1" Value Witness Table matching fermix_vwt_t (LP64: 136 B, ILP32: 112 B).
-struct Fmx1Vwt {
-    magic: u32,
-    vwt_size: u32,
-    flags: u32,
-    abi_minor: u16,
-    proof_alg: u16,
-    size: u64,
-    align: u64,
-    stride: u64,
-    proof_hash: [u8; 32],
-    init_default: usize,
-    init_with_copy: usize,
-    assign_with_copy: usize,
-    destroy: usize,
-    init_with_take: usize,
-    assign_with_take: usize,
-    reserved: [u64; 2],
-}
-
 struct NetDriverV1 {
     magic: u64,
     version: u32,
@@ -801,6 +785,7 @@ extern "C" fn uefi_rdtsc() -> u64;
 extern "C" fn uefi_read_cr3() -> u64;
 extern "C" fn uefi_cpuid(leaf: u32, subleaf: u32, out_a: usize, out_b: usize, out_c: usize, out_d: usize);
 extern "C" fn uefi_com1_init();
+extern "C" fn uefi_serial_putc(c: u8);
 extern "C" fn uefi_serial_puts(s: str);
 extern "C" fn uefi_serial_puts_addr(addr: usize);
 extern "C" fn uefi_serial_put_hex(v: u64);
@@ -837,9 +822,10 @@ extern "C" static uefi_ap_patch_mb_stack: [u8; 0];
 extern "C" static uefi_ap_patch_mb_entry: [u8; 0];
 extern "C" static uefi_ap_patch_mb_slot: [u8; 0];
 
-// FMXPKG
+// FMXOSIM
 extern "C" fn fmxpkg_validate_header(pkg_ptr: usize, pkg_len: usize) -> FmxPkgHeader;
 extern "C" fn fmxpkg_read_slice_bounds(pkg_ptr: usize, pkg_len: usize, path_ptr: usize, path_len: usize) -> FmxPkgSliceBounds;
+extern "C" fn fmxpkg_sha256(data_ptr: usize, data_len: usize, start: u32, len: u32, out_addr: usize) -> i64;
 
 // VFS & Cap & Shell
 extern "C" fn fermix_vfs_init(vfs: usize);
@@ -852,6 +838,7 @@ extern "C" fn fermix_vfs_file_sector(vfs: usize, file_slot: i64) -> i64;
 extern "C" fn fermix_vfs_read_file_extract(vfs: usize, file_slot: i64, sec: usize, out: usize) -> i64;
 extern "C" fn fermix_vfs_assets_init(mnt: usize);
 extern "C" fn fermix_vfs_assets_mount(mnt: usize, dir_cap_id: u32, pkg_phys_addr: u64, total_size: u32, entry_count: u32, crc32: u32, pkg_ptr: usize, pkg_len: usize) -> i64;
+extern "C" fn fermix_vfs_assets_bind_sha256(mnt: usize, digest_ptr: usize, digest_len: usize) -> i64;
 extern "C" fn fermix_vfs_assets_authorize(mnt: usize, dir_cap_obj_id: u64, dir_cap_rights: u32, req_rights: u32, rel_path_ptr: usize, rel_path_len: usize) -> i64;
 
 extern "C" fn fermix_cap_table_init(tbl: usize, task_id: i64, domain_kind: i64);
@@ -1598,7 +1585,7 @@ fn bring_up_aps(tramp_phys: u64) using (Mem, Asm, FFI) {
 }
 
 // ============================================================================
-// UEFI Pre-ExitBootServices FMXPKG `@assets` Loader
+// UEFI Pre-ExitBootServices FMXOSIM `@assets` Loader
 // ============================================================================
 
 fn write_guid(
@@ -1796,6 +1783,14 @@ fn uefi_load_fmxpkg_before_ebs(image_handle: usize, bs: usize) using (Mem, FFI) 
         return;
     }
 
+    let sha_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_boot_info.assets_sha256[0])) };
+    let sha_rc: i64 = raw(FFI) { fmxpkg_sha256(dst, fsz as usize, 0, hdr.total_size, sha_addr) };
+    if sha_rc != 0 {
+        let _fp: u64 = raw(FFI) { uefi_call2(fn_free_pages, pkg_phys, pages) };
+        raw(Mem) { g_boot_info.assets_err = 199; }
+        return;
+    }
+
     raw(Mem) {
         g_boot_info.assets_phys_addr = pkg_phys;
         g_boot_info.assets_size = hdr.total_size as u64;
@@ -1836,6 +1831,15 @@ fn init_uefi_fmxpkg_assets() using (Mem, FFI) {
         raw(Mem) {
             g_boot_info.assets_valid = 0;
             g_boot_info.assets_err = 201;
+        }
+        return;
+    }
+    let sha_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_boot_info.assets_sha256[0])) };
+    let b_rc: i64 = raw(FFI) { fermix_vfs_assets_bind_sha256(mnt_addr, sha_addr, 32) };
+    if b_rc != 0 {
+        raw(Mem) {
+            g_boot_info.assets_valid = 0;
+            g_boot_info.assets_err = 202;
         }
         return;
     }
@@ -1887,6 +1891,30 @@ fn init_uefi_fmxpkg_assets() using (Mem, FFI) {
                 raw(Mem) { g_zh16_glyph_count = zcnt; }
             }
         }
+    }
+}
+
+fn uefi_serial_put_hex8(val: u8) using (FFI) {
+    let hi = (val >> 4) & 0xF;
+    let lo = val & 0xF;
+    if hi < 10 {
+        raw(FFI) { uefi_serial_putc(48 + hi); }
+    } else {
+        raw(FFI) { uefi_serial_putc(87 + hi); }
+    }
+    if lo < 10 {
+        raw(FFI) { uefi_serial_putc(48 + lo); }
+    } else {
+        raw(FFI) { uefi_serial_putc(87 + lo); }
+    }
+}
+
+fn uefi_serial_put_assets_sha256() using (Mem, FFI) {
+    var i: usize = 0;
+    while i < 32 {
+        let b: u8 = raw(Mem) { g_boot_info.assets_sha256[i] };
+        uefi_serial_put_hex8(b);
+        i = i + 1;
     }
 }
 
@@ -2277,7 +2305,7 @@ fn init_live_filer(wx: i64, wy: i64, ww: i64, wh: i64, sc: i64) using (Mem, FFI)
                 let m_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(meta)) };
                 var sb = StrBuf.{ buf_addr: 0, cap: 0, len: 0 };
                 sb.inout.init(m_addr, 128);
-                sb.inout.puts("FMXPKG @assets [RO] | size=");
+                sb.inout.puts("FMXOSIM @assets [RO] | size=");
                 sb.inout.put_u64(dsize as u64);
                 sb.inout.puts(" B | crc=0x");
                 sb.inout.put_hex32(ecrc);
@@ -3005,7 +3033,7 @@ fn exec_ls_assets() using (Mem, FFI) {
     let valid: u32 = raw(Mem) { g_boot_info.assets_valid };
     let phys: u64 = raw(Mem) { g_boot_info.assets_phys_addr };
     if valid == 0 || phys == 0 {
-        console_log_kind("@assets unavailable (FMXPKG not loaded)", 5);
+        console_log_kind("@assets unavailable (FMXOSIM not loaded)", 5);
         return;
     }
     let pkg = phys as usize;
@@ -3043,7 +3071,7 @@ fn exec_run_l1_demo() using (Mem, FFI) {
     let valid: u32 = raw(Mem) { g_boot_info.assets_valid };
     let phys: u64 = raw(Mem) { g_boot_info.assets_phys_addr };
     if valid == 0 || phys == 0 {
-        console_log_kind("L1 error: @assets FMXPKG not mounted", 5);
+        console_log_kind("L1 error: @assets FMXOSIM not mounted", 5);
         return;
     }
     let pkg_ptr = phys as usize;
@@ -3112,7 +3140,7 @@ fn exec_hot_upgrade_demo() using (Mem, FFI) {
         i = i + 1;
     }
     var vwt1 = Fmx1Vwt.{
-        magic: 0x464D5831,
+        magic: FMX1_MAGIC,
         vwt_size: @sizeof.[Fmx1Vwt]() as u32,
         flags: 3, // TRIVIAL | BITWISE_TAKABLE
         abi_minor: 0,
@@ -3130,7 +3158,7 @@ fn exec_hot_upgrade_demo() using (Mem, FFI) {
         reserved: [0; 2],
     };
     var vwt2 = Fmx1Vwt.{
-        magic: 0x464D5831,
+        magic: FMX1_MAGIC,
         vwt_size: @sizeof.[Fmx1Vwt]() as u32,
         flags: 3, // TRIVIAL | BITWISE_TAKABLE
         abi_minor: 1,
@@ -3254,14 +3282,14 @@ fn exec_shell_command_addr(cmd_addr: usize) using (Mem, FFI) {
     if term_rc == 1 {
         console_log_kind("\xe5\xb8\xb8\xe7\x94\xa8\xe5\x91\xbd\xe4\xbb\xa4 (D2 Terminal Commands):", 2);
         console_log_line("  help | caps | sysinfo       - \xe5\xb8\xae\xe5\x8a\xa9 / \xe8\x83\xbd\xe5\x8a\x9b\xe5\x8f\xa5\xe6\x9f\x84 / \xe7\xb3\xbb\xe7\xbb\x9f\xe4\xbf\xa1\xe6\x81\xaf");
-        console_log_line("  ls @assets | ls @docs       - \xe6\x9f\xa5\xe7\x9c\x8b FMXPKG \xe6\x96\x87\xe4\xbb\xb6 / VFS \xe7\x9b\xae\xe5\xbd\x95");
+        console_log_line("  ls @assets | ls @docs       - \xe6\x9f\xa5\xe7\x9c\x8b FMXOSIM \xe6\x96\x87\xe4\xbb\xb6 / VFS \xe7\x9b\xae\xe5\xbd\x95");
         console_log_line("  run-l1                      - \xe8\xbf\x90\xe8\xa1\x8c L1 bin/hello_l1.elf (W^X)");
         console_log_line("  hot-upgrade                 - D4 FMX1 VWT \xe5\x86\x85\xe6\xa0\xb8\xe9\xa9\xb1\xe5\x8a\xa8\xe7\x83\xad\xe5\x8d\x87\xe7\xba\xa7");
         console_log_line("  stress | usb | clear | reboot");
         return;
     }
     if term_rc == 2 {
-        console_log_kind("@docs [RWD]  @docs:ro [R]  @tmp [RW]  @assets [R·FMXPKG]", 3);
+        console_log_kind("@docs [RWD]  @docs:ro [R]  @tmp [RW]  @assets [R·FMXOSIM]", 3);
         return;
     }
     if term_rc == 4 {
@@ -4035,7 +4063,7 @@ export "efiapi" fn efi_main(image_handle: usize, system_table: usize) -> u64 usi
     let _r97: i64 = raw(Mem) { g_desk.aa_valid };
     if _r96 != 0 && _r97 != 0 {
         raw(FFI) {
-            uefi_serial_puts("[fermix-uefi] FMXPKG @assets ok | phys=");
+            uefi_serial_puts("[fermix-uefi] FMXOSIM @assets ok | phys=");
             let _r98: u64 = raw(Mem) { g_boot_info.assets_phys_addr };
             uefi_serial_put_hex(_r98);
             uefi_serial_puts(" size=");
@@ -4047,6 +4075,10 @@ export "efiapi" fn efi_main(image_handle: usize, system_table: usize) -> u64 usi
             uefi_serial_puts(" crc32=");
             let _r101: u32 = raw(Mem) { g_boot_info.assets_crc32 };
             uefi_serial_put_hex((_r101) as u64);
+            uefi_serial_puts(" sha256=");
+        }
+        uefi_serial_put_assets_sha256();
+        raw(FFI) {
             uefi_serial_puts(" aa_glyphs=");
             let _r102: i32 = raw(Mem) { g_aa_glyph_count };
             uefi_serial_put_dec((_r102) as u64);
@@ -4057,7 +4089,7 @@ export "efiapi" fn efi_main(image_handle: usize, system_table: usize) -> u64 usi
         }
     } else {
         raw(FFI) {
-            uefi_serial_puts("[fermix-uefi] FMXPKG @assets fallback | err=");
+            uefi_serial_puts("[fermix-uefi] FMXOSIM @assets fallback | err=");
             let _r104: i32 = raw(Mem) { g_boot_info.assets_err };
             uefi_serial_put_dec((_r104) as u64);
             uefi_serial_puts(" font=ascii8x16_emergency\n");

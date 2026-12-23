@@ -89,7 +89,9 @@
 | 模块 | 源码核实职责 |
 | --- | --- |
 | [`kernel/src/vfs.fmx`](../kernel/src/vfs.fmx) | 纯能力 VFS（`open_at(dir_cap, rel_path)`）与基于 VirtIO-blk 的持久化 `FMXFS001` 文件系统 |
-| [`kernel/src/fmxpkg.fmx`](../kernel/src/fmxpkg.fmx) | 架构无关 `FMXPKG1\0` 只读容器解析器，含 8 字节对齐、排序 TOC 二分查找与 IEEE CRC-32 |
+| [`kernel/src/fmx1_vwt.fmx`](../kernel/src/fmx1_vwt.fmx) | 单一规范 `"FMX1"` 魔数（`0x464D5831`）与 `Fmx1Vwt` 结构体 SSOT，供内核与 HAL 导入复用 |
+| [`kernel/src/fmx_crc32.fmx`](../kernel/src/fmx_crc32.fmx) | 共享纯 Fermix 有界 IEEE 802.3 CRC-32 辅助模块，供 `fmxpkg.fmx`、`desktop_iso.fmx` 与 `host_bridge.fmx` 导入 |
+| [`kernel/src/fmxpkg.fmx`](../kernel/src/fmxpkg.fmx) | 架构无关 `FMXOSIM\0` 只读容器解析器（与 `FMXPKG1\0` 域分离），含 8 字节对齐、排序 TOC 二分查找、IEEE CRC-32 与启动期 SHA-256 绑定 |
 | [`kernel/src/elf64.fmx`](../kernel/src/elf64.fmx) | 静态 ELF64（`ET_EXEC`/`ET_DYN`）校验与多段 W^X `PT_LOAD` 规划、规范用户态 VA 边界 |
 | [`kernel/src/shell.fmx`](../kernel/src/shell.fmx) | 能力编排串口 Shell、具名能力绑定、`:ro` 衰减与一次性热升级即焚 |
 | [`kernel/src/spsc.fmx`](../kernel/src/spsc.fmx) | 无锁 SPSC 环形缓冲（`CAP = 64`），供驱动与桥接数据通路复用 |
@@ -148,11 +150,13 @@
 扇区 8 起存放文件数据，同时保留 VirtIO-blk 扇区 0 的 K6 魔数。所有路径均为受
 约束相对路径，只读衰减能力拒绝写入。
 
-### 5.4 FMXPKG 资源包
+### 5.4 FMXOSIM 资源包
 
-`FMXPKG1\0` 使用 32 字节小端头、每项 64 字节且预排序的 TOC、8 字节对齐载荷、
-逐项 CRC-32 与整包 CRC-32。Python 打包器（`scripts/pack_fmxpkg.py`）与内核
-解析器（`kernel/src/fmxpkg.fmx`）遵循同一格式。
+`FMXOSIM\0`（与托管 `fermix-pkg` 的 `FMXPKG1\0` `.fmxlib` 容器域分离）使用
+32 字节小端头、每项 64 字节且预排序的 TOC、8 字节对齐载荷、逐项 CRC-32、
+整包 CRC-32 与启动期 NIST FIPS 180-4 SHA-256 摘要绑定；旧版 `FMXPKG1\0` 载荷
+一律 fail-closed 拒绝。Python 打包器（`scripts/pack_fmxpkg.py`）与内核解析器
+（`kernel/src/fmxpkg.fmx`）遵循同一格式。
 
 ### 5.5 `FMX1` 弹性 ABI 与热升级
 

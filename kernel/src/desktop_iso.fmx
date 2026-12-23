@@ -1,5 +1,8 @@
 module fermix_os_desktop_iso;
 
+import "fmx1_vwt.fmx";
+import "fmx_crc32.fmx";
+
 // Fermix OS (Issue #20 · D4) — Pure-Fermix Ring-3 CR3 Window Process Isolation
 // & "FMX1" Live Component Hot-Upgrade Engine.
 // Architectural invariants:
@@ -38,12 +41,12 @@ const DISO_CAP_VFS_DOCS: u64 = 4;
 const DISO_CAP_VFS_TMP: u64 = 8;
 const DISO_CAP_HOT_UPGRADE: u64 = 16;
 
-// "FMX1" little-endian magic (0x46='F', 0x4D='M', 0x58='X', 0x31='1')
-const DISO_FMX1_MAGIC: u32 = 0x31584D46;
+// Canonical "FMX1" wire magic (matches FMX1_MAGIC in fmx1_vwt.fmx / fermix ABI v1 SSOT).
+// ASCII bytes "FMX1" ([0x46, 0x4D, 0x58, 0x31]) decode via read_be32 to 0x464D5831.
+const DISO_FMX1_MAGIC: u32 = 0x464D5831;
 const DISO_FMX1_HDR_SIZE: u32 = 32;
 const DISO_FMX1_MAX_PAYLOAD: u32 = 224;
 const DISO_FMX1_FLAG_SIM_FAULT: u16 = 1;
-const DISO_CRC_POLY: u32 = 0xEDB88320;
 
 // Deterministic status / error codes
 const DISO_OK: i64 = 0;
@@ -132,54 +135,23 @@ where requires(pos + 4 <= buf.len)
 }
 
 @no_recursion
+fn read_be32(buf: [u8], pos: u32) -> u32
+where requires(pos + 4 <= buf.len)
+{
+    let b0 = (buf[pos] as u32) << 24;
+    let b1 = (buf[pos + 1] as u32) << 16;
+    let b2 = (buf[pos + 2] as u32) << 8;
+    let b3 = buf[pos + 3] as u32;
+    return b0 | b1 | b2 | b3;
+}
+
+@no_recursion
 fn read_le64(buf: [u8], pos: u32) -> u64
 where requires(pos + 8 <= buf.len)
 {
     let lo = read_le32(buf, pos) as u64;
     let hi = read_le32(buf, pos + 4) as u64;
     return lo | (hi << 32);
-}
-
-@no_recursion
-fn crc32_update_byte(crc_in: u32, byte_val: u8) -> u32 {
-    var crc = crc_in ^ (byte_val as u32);
-    var bit: u32 = 0;
-    loop(max = 8) {
-        if bit >= 8 {
-            break;
-        }
-        if (crc & 1) != 0 {
-            crc = (crc >> 1) ^ DISO_CRC_POLY;
-        } else {
-            crc = crc >> 1;
-        }
-        bit = bit + 1;
-    }
-    return crc;
-}
-
-@no_recursion
-fn crc32_update_range(crc_in: u32, buf: [u8], start: u32, len: u32) -> u32 {
-    let total_len = buf.len as u32;
-    var end: u32 = 0;
-    if !@checked_add.[u32](start, len, inout end) {
-        return crc_in;
-    }
-    if end > total_len {
-        return crc_in;
-    }
-    var crc = crc_in;
-    var pos = start;
-    var step: u32 = 0;
-    loop(max = 512) {
-        if pos >= end || step >= 512 {
-            break;
-        }
-        crc = crc32_update_byte(crc, buf[pos]);
-        pos = pos + 1;
-        step = step + 1;
-    }
-    return crc;
 }
 
 @no_recursion
@@ -192,7 +164,7 @@ export "C" fn fermix_desktop_iso_crc32(data: [u8], start: u32, len: u32) -> u32 
     if end > total_len {
         return 0;
     }
-    let acc = crc32_update_range(0xFFFFFFFF, data, start, len);
+    let acc = fmx_crc32_update_range(0xFFFFFFFF, data, start, len);
     return acc ^ 0xFFFFFFFF;
 }
 
@@ -523,8 +495,8 @@ export "C" fn fermix_desktop_iso_parse_fmx1(
         return DISO_ERR_TRUNCATED;
     }
 
-    let magic = read_le32(bundle, 0);
-    if magic != DISO_FMX1_MAGIC {
+    let magic = read_be32(bundle, 0);
+    if magic != FMX1_MAGIC || magic != DISO_FMX1_MAGIC {
         return DISO_ERR_BAD_MAGIC;
     }
 
@@ -546,9 +518,9 @@ export "C" fn fermix_desktop_iso_parse_fmx1(
     }
 
     // IEEE 802.3 CRC-32 over header[0..28] ++ payload[32..32+payload_len]
-    var acc = crc32_update_range(0xFFFFFFFF, bundle, 0, 28);
+    var acc = fmx_crc32_update_range(0xFFFFFFFF, bundle, 0, 28);
     if payload_len > 0 {
-        acc = crc32_update_range(acc, bundle, DISO_FMX1_HDR_SIZE, payload_len);
+        acc = fmx_crc32_update_range(acc, bundle, DISO_FMX1_HDR_SIZE, payload_len);
     }
     if (acc ^ 0xFFFFFFFF) != expected_crc {
         return DISO_ERR_BAD_CRC;
@@ -716,8 +688,8 @@ fn build_fmx1_bundle40(
     buf[38] = 0xA5;
     buf[39] = 0x5A;
 
-    var acc = crc32_update_range(0xFFFFFFFF, buf, 0, 28);
-    acc = crc32_update_range(acc, buf, DISO_FMX1_HDR_SIZE, 8);
+    var acc = fmx_crc32_update_range(0xFFFFFFFF, buf, 0, 28);
+    acc = fmx_crc32_update_range(acc, buf, DISO_FMX1_HDR_SIZE, 8);
     let crc = acc ^ 0xFFFFFFFF;
     buf[28] = (crc & 0xFF) as u8;
     buf[29] = ((crc >> 8) & 0xFF) as u8;
@@ -836,11 +808,21 @@ export "C" fn fermix_desktop_iso_self_test() -> i64 {
     }
     upg_v11[33] = upg_v11[33] ^ 0x01;
 
-    // 5c. Reject bad magic
+    // 5c. Reject bad magic and byte-swapped legacy LE magic [0x31, 0x58, 0x4D, 0x46]
     upg_v11[3] = 0x32; // "FMX2"
     if fermix_desktop_iso_hot_upgrade(inout st, upg_v11, DISO_CAP_HOT_UPGRADE, 0) != DISO_ERR_BAD_MAGIC {
         return -25;
     }
+    upg_v11[0] = 0x31;
+    upg_v11[1] = 0x58;
+    upg_v11[2] = 0x4D;
+    upg_v11[3] = 0x46; // reversed LE bytes of 0x464D5831
+    if fermix_desktop_iso_hot_upgrade(inout st, upg_v11, DISO_CAP_HOT_UPGRADE, 0) != DISO_ERR_BAD_MAGIC {
+        return -36;
+    }
+    upg_v11[0] = 0x46;
+    upg_v11[1] = 0x4D;
+    upg_v11[2] = 0x58;
     upg_v11[3] = 0x31; // restore "FMX1"
 
     // 5d. Verify atomic rollback on activation fault

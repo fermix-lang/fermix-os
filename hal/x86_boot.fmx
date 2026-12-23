@@ -1,5 +1,7 @@
 module x86_boot;
 
+import "../kernel/src/fmx1_vwt.fmx";
+
 // Fermix OS — Pure-Fermix Bare-Metal x86_64 Kernel Boot & Verification Orchestrator (`hal/x86_boot.fmx`).
 // Replaces 100% of `boot/x86_64/hal.c` (zero handwritten C in the entire repository).
 // Orchestrates K1–K13, P1–P2, D2–D3, L1/L3, M1–M4 bare-metal hardware tests & `kentry_x86_64`.
@@ -73,26 +75,6 @@ struct Elf64MultiPlan {
     seg_filesz: [u64; 4],
     seg_memsz: [u64; 4],
     seg_vmm_perm: [i64; 4],
-}
-
-// Canonical "FMX1" Value Witness Table matching fermix_vwt_t (LP64: 136 B, ILP32: 112 B).
-struct Fmx1Vwt {
-    magic: u32,
-    vwt_size: u32,
-    flags: u32,
-    abi_minor: u16,
-    proof_alg: u16,
-    size: u64,
-    align: u64,
-    stride: u64,
-    proof_hash: [u8; 32],
-    init_default: usize,
-    init_with_copy: usize,
-    assign_with_copy: usize,
-    destroy: usize,
-    init_with_take: usize,
-    assign_with_take: usize,
-    reserved: [u64; 2],
 }
 
 struct NetDriverV2 {
@@ -404,11 +386,13 @@ extern "C" fn fermix_vfs_write_file_stage(vfs: usize, dir_cap_obj_id: u64, dir_c
 extern "C" fn fermix_vfs_self_test() -> i64;
 extern "C" fn fermix_vfs_assets_init(mnt: usize);
 extern "C" fn fermix_vfs_assets_mount(mnt: usize, dir_cap_id: u32, pkg_phys_addr: u64, total_size: u32, entry_count: u32, crc32: u32, pkg_ptr: usize, pkg_len: usize) -> i64;
+extern "C" fn fermix_vfs_assets_bind_sha256(mnt: usize, digest_ptr: usize, digest_len: usize) -> i64;
 extern "C" fn fermix_vfs_assets_authorize(mnt: usize, dir_cap_obj_id: u64, dir_cap_rights: u32, req_rights: u32, rel_path_ptr: usize, rel_path_len: usize) -> i64;
 extern "C" fn fermix_vfs_assets_list_dir(mnt: usize, dir_cap_obj_id: u64, dir_cap_rights: u32, pkg_ptr: usize, pkg_len: usize, out: usize) -> i64;
 
 extern "C" fn fmxpkg_validate_header(pkg_ptr: usize, pkg_len: usize) -> FmxPkgHeader;
 extern "C" fn fmxpkg_read_slice_bounds(pkg_ptr: usize, pkg_len: usize, path_ptr: usize, path_len: usize) -> FmxPkgSliceBounds;
+extern "C" fn fmxpkg_sha256(data_ptr: usize, data_len: usize, start: u32, len: u32, out_addr: usize) -> i64;
 extern "C" fn fermix_fmxpkg_self_test() -> i64;
 
 extern "C" fn fermix_shell_init(sh: usize);
@@ -459,7 +443,9 @@ static var g_mb_assets_phys: u64 = 0;
 static var g_mb_assets_size: u64 = 0;
 
 @align(64)
-static var g_assets_mnt: [u8; 32] = @zeroed;
+static var g_assets_mnt: [u8; 64] = @zeroed;
+@align(8)
+static var g_assets_sha256: [u8; 32] = @zeroed;
 @align(64)
 static var g_pmm: [u8; 8224] = @zeroed;
 @align(4096)
@@ -2503,7 +2489,7 @@ fn k11_shell_exec(cmd_str: str, out_bytes_addr: usize, out_len_ptr: usize) -> i6
         }
         let _mr: i64 = raw(FFI) { fermix_shell_mark_revoked(sh_addr, cap_b as i64) };
         var vwt1 = Fmx1Vwt.{
-            magic: 0x464D5831,
+            magic: FMX1_MAGIC,
             vwt_size: @sizeof.[Fmx1Vwt]() as u32,
             flags: 3, // TRIVIAL | BITWISE_TAKABLE
             abi_minor: 0,
@@ -2521,7 +2507,7 @@ fn k11_shell_exec(cmd_str: str, out_bytes_addr: usize, out_len_ptr: usize) -> i6
             reserved: [0; 2],
         };
         var vwt2 = Fmx1Vwt.{
-            magic: 0x464D5831,
+            magic: FMX1_MAGIC,
             vwt_size: @sizeof.[Fmx1Vwt]() as u32,
             flags: 3, // TRIVIAL | BITWISE_TAKABLE
             abi_minor: 1,
@@ -3576,7 +3562,7 @@ fn init_and_verify_p2_fmxpkg_assets() using (Mem, FFI) {
     let pkg_phys: u64 = raw(Mem) { g_mb_assets_phys };
     let pkg_sz: u64 = raw(Mem) { g_mb_assets_size };
     if pkg_phys == 0 || pkg_sz < 32 {
-        raw(FFI) { fermix_os_panic("P2 FMXPKG Multiboot module missing"); }
+        raw(FFI) { fermix_os_panic("P2 FMXOSIM Multiboot module missing"); }
     }
     let pkg_ptr = pkg_phys as usize;
     let pkg_len = pkg_sz as usize;
@@ -3584,16 +3570,26 @@ fn init_and_verify_p2_fmxpkg_assets() using (Mem, FFI) {
     let hdr: FmxPkgHeader = raw(FFI) { fmxpkg_validate_header(pkg_ptr, pkg_len) };
     if hdr.err != 0 {
         raw(FFI) {
-            hal_serial_puts("[fermix-os] P2 FMXPKG validate failed err=");
+            hal_serial_puts("[fermix-os] P2 FMXOSIM validate failed err=");
             hal_serial_write_i64(hdr.err as i64);
             hal_serial_puts("\n");
-            fermix_os_panic("P2 FMXPKG header/CRC32 validation failed");
+            fermix_os_panic("P2 FMXOSIM header/CRC32 validation failed");
         }
+    }
+
+    let sha_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_assets_sha256[0])) };
+    let sha_rc: i64 = raw(FFI) { fmxpkg_sha256(pkg_ptr, pkg_len, 0, hdr.total_size, sha_addr) };
+    if sha_rc != 0 {
+        raw(FFI) { fermix_os_panic("P2 FMXOSIM SHA-256 measurement failed"); }
     }
 
     let _raw_v105: i64 = raw(FFI) { fermix_vfs_assets_mount(mnt_addr, 3, pkg_phys, hdr.total_size, hdr.entry_count, hdr.crc32, pkg_ptr, pkg_len) };
     if _raw_v105 != 0 {
         raw(FFI) { fermix_os_panic("P2 VFS @assets mount failed"); }
+    }
+    let _bind_rc: i64 = raw(FFI) { fermix_vfs_assets_bind_sha256(mnt_addr, sha_addr, 32) };
+    if _bind_rc != 0 {
+        raw(FFI) { fermix_os_panic("P2 VFS @assets SHA-256 bind failed"); }
     }
 
     let path_aa_str: str = "fonts/aa_noto_cjk15.bin";
@@ -3625,7 +3621,7 @@ fn init_and_verify_p2_fmxpkg_assets() using (Mem, FFI) {
     let zh_b: FmxPkgSliceBounds = raw(FFI) { fmxpkg_read_slice_bounds(pkg_ptr, pkg_len, p_zh, l_zh) };
     if aa_b.err != 0 || aa_b.valid != 1 || aa_b.len < 24 ||
         zh_b.err != 0 || zh_b.valid != 1 || zh_b.len < 16 {
-        raw(FFI) { fermix_os_panic("P2 FMXPKG font slice lookup failed"); }
+        raw(FFI) { fermix_os_panic("P2 FMXOSIM font slice lookup failed"); }
     }
 
     let aa_ptr = pkg_ptr + (aa_b.offset as usize);
@@ -3643,18 +3639,25 @@ fn init_and_verify_p2_fmxpkg_assets() using (Mem, FFI) {
     if a0 != 0x46 || a1 != 0x4D || a2 != 0x58 || a3 != 0x41 ||
         z0 != 0x46 || z1 != 0x4D || z2 != 0x58 || z3 != 0x5A ||
         aa_glyphs < 200 || zh_glyphs < 200 {
-        raw(FFI) { fermix_os_panic("P2 FMXPKG font binary magic/count invalid"); }
+        raw(FFI) { fermix_os_panic("P2 FMXOSIM font binary magic/count invalid"); }
     }
 
     raw(FFI) {
-        hal_serial_puts("[fermix-os] P2 FMXPKG @assets ok | source=multiboot entries=");
+        hal_serial_puts("[fermix-os] P2 FMXOSIM @assets ok | source=multiboot entries=");
         hal_serial_write_i64(hdr.entry_count as i64);
         hal_serial_puts(" aa_glyphs=");
         hal_serial_write_i64(aa_glyphs as i64);
         hal_serial_puts(" zh16_glyphs=");
         hal_serial_write_i64(zh_glyphs as i64);
-        hal_serial_puts(" ro_cap=1 PASS\n");
+        hal_serial_puts(" sha256=");
     }
+    var si: usize = 0;
+    while si < 32 {
+        let sb: u8 = raw(Mem) { g_assets_sha256[si] };
+        raw(FFI) { hal_serial_write_hex8(sb); }
+        si = si + 1;
+    }
+    raw(FFI) { hal_serial_puts(" ro_cap=1 PASS\n"); }
 }
 
 // ============================================================================
@@ -3887,13 +3890,13 @@ export "C" fn kentry_x86_64(mb_magic: u32, mb_info_addr: u32) using (Mem, Asm, F
     let fmxpkg_rc: i64 = raw(FFI) { fermix_fmxpkg_self_test() };
     if fmxpkg_rc != 0 {
         raw(FFI) {
-            hal_serial_puts("[fermix-os] P1 FMXPKG self_test FAILED rc=");
+            hal_serial_puts("[fermix-os] P1 FMXOSIM self_test FAILED rc=");
             hal_serial_write_i64(fmxpkg_rc);
             hal_serial_puts("\n");
-            fermix_os_panic("P1 FMXPKG zero-copy parser self-test failed");
+            fermix_os_panic("P1 FMXOSIM zero-copy parser self-test failed");
         }
     }
-    raw(FFI) { hal_serial_puts("[fermix-os] P1 FMXPKG ok | self_test=1 PASS\n"); }
+    raw(FFI) { hal_serial_puts("[fermix-os] P1 FMXOSIM ok | self_test=1 PASS\n"); }
 
     let panel_rc: i64 = raw(FFI) { fermix_panel_self_test() };
     if panel_rc != 0 {

@@ -1,11 +1,14 @@
 module fermix_os_fmxpkg;
 
-// Fermix OS (Issue #27 · P1) — Pure-Fermix Arch-Independent FMXPKG v1 Zero-Copy Parser.
+import "fmx_crc32.fmx";
+
+// Fermix OS (Issue #27 · P1, #99) — Pure-Fermix Arch-Independent FMXOSIM v1 Zero-Copy Parser.
 // Zero raw(FFI), zero extern "C", zero libc, zero heap allocation.
+// Domain-separated from managed `fermix-pkg` `.fmxlib` (`FMXPKG1\0`) containers.
 //
 // Little-Endian Binary Container Layout (100% portable across x86_64 / aarch64 / riscv64):
 //   Header (32 bytes, offset 0..32, 8-byte aligned):
-//     [0..8]   magic       : [u8; 8] = "FMXPKG1\0" (LE u32s: 0x50584D46, 0x0031474B)
+//     [0..8]   magic       : [u8; 8] = "FMXOSIM\0" (LE u32s: 0x4F584D46, 0x004D4953)
 //     [8..10]  version     : u16     = 1
 //     [10..12] flags       : u16     = 0
 //     [12..16] entry_count : u32     (0..=256)
@@ -13,7 +16,11 @@ module fermix_os_fmxpkg;
 //     [20..24] data_offset : u32     (= 32 + entry_count * 64, 8-byte aligned)
 //     [24..28] total_size  : u32     (>= data_offset, <= pkg.len, 8-byte aligned)
 //     [28..32] crc32       : u32     (IEEE 802.3 CRC-32 over pkg[0..28] ++ pkg[32..total_size],
-//                                     compatible with fermix-wheels `fmx_crc32` & zlib.crc32)
+//                                     shared via `fmx_crc32.fmx`, matching zlib.crc32)
+//   Boot Integrity Binding:
+//     Pure-Fermix NIST FIPS 180-4 SHA-256 (`fmxpkg_sha256` / `fmxpkg_verify_sha256`)
+//     measures the full container `[0..total_size]` at boot and binds it into `VfsAssetsMount`.
+//     Legacy `FMXPKG1\0` payloads (both 32B/64B and managed 40B/40B) fail closed with BadMagic.
 //
 //   TOC Entry (64 bytes each, strictly pre-sorted lexicographically by path for O(log N) search):
 //     [0..4]   data_offset : u32     (absolute offset in pkg, >= data_offset, 8-byte aligned)
@@ -23,17 +30,16 @@ module fermix_os_fmxpkg;
 //     [14..16] path_len    : u16     (1..=48)
 //     [16..64] path        : [u8; 48] (confined POSIX relative path, zero-padded)
 
-const FMXPKG_MAGIC_LO: u32 = 0x50584D46; // "FMXP"
-const FMXPKG_MAGIC_HI: u32 = 0x0031474B; // "KG1\0"
+const FMXOSIM_MAGIC_LO: u32 = 0x4F584D46; // "FMXO"
+const FMXOSIM_MAGIC_HI: u32 = 0x004D4953; // "SIM\0"
 const FMXPKG_VERSION: u16 = 1;
 const FMXPKG_HEADER_SIZE: u32 = 32;
 const FMXPKG_TOC_ENTRY_SIZE: u32 = 64;
 const FMXPKG_PATH_MAX: u32 = 48;
 const FMXPKG_MAX_ENTRIES: u32 = 256;
 const FMXPKG_ALIGN: u32 = 8;
-const FMXPKG_CRC_POLY: u32 = 0xEDB88320;
-const FMXPKG_CRC_MAX_BLOCKS: u32 = 4096;
-const FMXPKG_CRC_BLOCK_SIZE: u32 = 4096;
+const FMXPKG_SHA_MAX_BLOCKS: u32 = 4096;
+const FMXPKG_SHA_BLOCK_SIZE: u32 = 4096;
 
 pub enum FmxPkgError {
     Ok,
@@ -82,6 +88,17 @@ pub frozen struct FmxPkgSliceBounds {
     err: FmxPkgError,
 }
 
+pub frozen struct FmxSha256Digest {
+    bytes: [u8; 32],
+}
+
+frozen struct Sha256State {
+    h: [u32; 8],
+    buf: [u8; 64],
+    buf_len: u32,
+    total_bytes: u64,
+}
+
 @no_recursion
 fn read_le16(buf: [u8], pos: u32) -> u16
 where requires(pos + 2 <= buf.len)
@@ -103,56 +120,6 @@ where requires(pos + 4 <= buf.len)
 }
 
 @no_recursion
-fn crc32_update_byte(crc_in: u32, byte_val: u8) -> u32 {
-    var crc = crc_in ^ (byte_val as u32);
-    var bit: u32 = 0;
-    loop(max = 8) {
-        if bit >= 8 {
-            break;
-        }
-        if (crc & 1) != 0 {
-            crc = (crc >> 1) ^ FMXPKG_CRC_POLY;
-        } else {
-            crc = crc >> 1;
-        }
-        bit = bit + 1;
-    }
-    return crc;
-}
-
-@no_recursion
-fn crc32_update_range(crc_in: u32, buf: [u8], start: u32, len: u32) -> u32 {
-    let total_len = buf.len as u32;
-    var end: u32 = 0;
-    if !@checked_add.[u32](start, len, inout end) {
-        return crc_in;
-    }
-    if end > total_len {
-        return crc_in;
-    }
-
-    var crc = crc_in;
-    var pos = start;
-    var blk: u32 = 0;
-    loop(max = 4096) {
-        if pos >= end || blk >= FMXPKG_CRC_MAX_BLOCKS {
-            break;
-        }
-        var step: u32 = 0;
-        loop(max = 4096) {
-            if pos >= end || step >= FMXPKG_CRC_BLOCK_SIZE {
-                break;
-            }
-            crc = crc32_update_byte(crc, buf[pos]);
-            pos = pos + 1;
-            step = step + 1;
-        }
-        blk = blk + 1;
-    }
-    return crc;
-}
-
-@no_recursion
 export "C" fn fmxpkg_crc32(data: [u8], start: u32, len: u32) -> u32 {
     let total_len = data.len as u32;
     var end: u32 = 0;
@@ -162,8 +129,270 @@ export "C" fn fmxpkg_crc32(data: [u8], start: u32, len: u32) -> u32 {
     if end > total_len {
         return 0;
     }
-    let acc = crc32_update_range(0xFFFFFFFF, data, start, len);
+    let acc = fmx_crc32_update_range(0xFFFFFFFF, data, start, len);
     return acc ^ 0xFFFFFFFF;
+}
+
+// ============================================================================
+// Pure-Fermix Zero-Alloc NIST FIPS 180-4 SHA-256 (boot-measured container binding)
+// ============================================================================
+
+@no_recursion
+fn sha256_rotr32(x: u32, n: u32) -> u32 {
+    return (x >> n) | (x << (32 - n));
+}
+
+@no_recursion
+fn sha256_init_state(inout st: Sha256State) {
+    st.h[0] = 0x6A09E667;
+    st.h[1] = 0xBB67AE85;
+    st.h[2] = 0x3C6EF372;
+    st.h[3] = 0xA54FF53A;
+    st.h[4] = 0x510E527F;
+    st.h[5] = 0x9B05688C;
+    st.h[6] = 0x1F83D9AB;
+    st.h[7] = 0x5BE0CD19;
+    st.buf_len = 0;
+    st.total_bytes = 0;
+}
+
+@no_recursion
+fn sha256_compress(inout st: Sha256State) {
+    var k: [u32; 64] = @zeroed();
+    k[0] = 0x428A2F98;  k[1] = 0x71374491;  k[2] = 0xB5C0FBCF;  k[3] = 0xE9B5DBA5;
+    k[4] = 0x3956C25B;  k[5] = 0x59F111F1;  k[6] = 0x923F82A4;  k[7] = 0xAB1C5ED5;
+    k[8] = 0xD807AA98;  k[9] = 0x12835B01;  k[10] = 0x243185BE; k[11] = 0x550C7DC3;
+    k[12] = 0x72BE5D74; k[13] = 0x80DEB1FE; k[14] = 0x9BDC06A7; k[15] = 0xC19BF174;
+    k[16] = 0xE49B69C1; k[17] = 0xEFBE4786; k[18] = 0x0FC19DC6; k[19] = 0x240CA1CC;
+    k[20] = 0x2DE92C6F; k[21] = 0x4A7484AA; k[22] = 0x5CB0A9DC; k[23] = 0x76F988DA;
+    k[24] = 0x983E5152; k[25] = 0xA831C66D; k[26] = 0xB00327C8; k[27] = 0xBF597FC7;
+    k[28] = 0xC6E00BF3; k[29] = 0xD5A79147; k[30] = 0x06CA6351; k[31] = 0x14292967;
+    k[32] = 0x27B70A85; k[33] = 0x2E1B2138; k[34] = 0x4D2C6DFC; k[35] = 0x53380D13;
+    k[36] = 0x650A7354; k[37] = 0x766A0ABB; k[38] = 0x81C2C92E; k[39] = 0x92722C85;
+    k[40] = 0xA2BFE8A1; k[41] = 0xA81A664B; k[42] = 0xC24B8B70; k[43] = 0xC76C51A3;
+    k[44] = 0xD192E819; k[45] = 0xD6990624; k[46] = 0xF40E3585; k[47] = 0x106AA070;
+    k[48] = 0x19A4C116; k[49] = 0x1E376C08; k[50] = 0x2748774C; k[51] = 0x34B0BCB5;
+    k[52] = 0x391C0CB3; k[53] = 0x4ED8AA4A; k[54] = 0x5B9CCA4F; k[55] = 0x682E6FF3;
+    k[56] = 0x748F82EE; k[57] = 0x78A5636F; k[58] = 0x84C87814; k[59] = 0x8CC70208;
+    k[60] = 0x90BEFFFA; k[61] = 0xA4506CEB; k[62] = 0xBEF9A3F7; k[63] = 0xC67178F2;
+
+    var w: [u32; 64] = @zeroed();
+    var i: u32 = 0;
+    loop(max = 16) {
+        if i >= 16 {
+            break;
+        }
+        let base = i * 4;
+        if base + 3 >= 64 {
+            break;
+        }
+        let b0 = (st.buf[base] as u32) << 24;
+        let b1 = (st.buf[base + 1] as u32) << 16;
+        let b2 = (st.buf[base + 2] as u32) << 8;
+        let b3 = st.buf[base + 3] as u32;
+        w[i] = b0 | b1 | b2 | b3;
+        i = i + 1;
+    }
+
+    i = 16;
+    loop(max = 48) {
+        if i < 16 || i >= 64 {
+            break;
+        }
+        let w15 = w[i - 15];
+        let w2 = w[i - 2];
+        let s0 = sha256_rotr32(w15, 7) ^ sha256_rotr32(w15, 18) ^ (w15 >> 3);
+        let s1 = sha256_rotr32(w2, 17) ^ sha256_rotr32(w2, 19) ^ (w2 >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        i = i + 1;
+    }
+
+    var a = st.h[0];
+    var b = st.h[1];
+    var c = st.h[2];
+    var d = st.h[3];
+    var e = st.h[4];
+    var f = st.h[5];
+    var g = st.h[6];
+    var h = st.h[7];
+
+    i = 0;
+    loop(max = 64) {
+        if i >= 64 {
+            break;
+        }
+        let s1 = sha256_rotr32(e, 6) ^ sha256_rotr32(e, 11) ^ sha256_rotr32(e, 25);
+        let ch = (e & f) ^ ((e ^ 0xFFFFFFFF) & g);
+        let temp1 = h + s1 + ch + k[i] + w[i];
+        let s0 = sha256_rotr32(a, 2) ^ sha256_rotr32(a, 13) ^ sha256_rotr32(a, 22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0 + maj;
+
+        h = g;
+        g = f;
+        f = e;
+        e = d + temp1;
+        d = c;
+        c = b;
+        b = a;
+        a = temp1 + temp2;
+        i = i + 1;
+    }
+
+    st.h[0] = st.h[0] + a;
+    st.h[1] = st.h[1] + b;
+    st.h[2] = st.h[2] + c;
+    st.h[3] = st.h[3] + d;
+    st.h[4] = st.h[4] + e;
+    st.h[5] = st.h[5] + f;
+    st.h[6] = st.h[6] + g;
+    st.h[7] = st.h[7] + h;
+}
+
+@no_recursion
+fn sha256_update_byte(inout st: Sha256State, byte_val: u8) {
+    if st.buf_len >= 64 {
+        sha256_compress(inout st);
+        st.buf_len = 0;
+    }
+    st.buf[st.buf_len] = byte_val;
+    st.buf_len = st.buf_len + 1;
+    st.total_bytes = st.total_bytes + 1;
+    if st.buf_len == 64 {
+        sha256_compress(inout st);
+        st.buf_len = 0;
+    }
+}
+
+@no_recursion
+fn sha256_update_range(inout st: Sha256State, buf: [u8], start: u32, len: u32) -> i64 {
+    let total_len = buf.len as u32;
+    var end: u32 = 0;
+    if !@checked_add.[u32](start, len, inout end) {
+        return -1;
+    }
+    if end > total_len {
+        return -1;
+    }
+
+    var pos = start;
+    var blk: u32 = 0;
+    loop(max = 4096) {
+        if pos >= end || blk >= FMXPKG_SHA_MAX_BLOCKS {
+            break;
+        }
+        var step: u32 = 0;
+        loop(max = 4096) {
+            if pos >= end || step >= FMXPKG_SHA_BLOCK_SIZE {
+                break;
+            }
+            sha256_update_byte(inout st, buf[pos]);
+            pos = pos + 1;
+            step = step + 1;
+        }
+        blk = blk + 1;
+    }
+    if pos != end {
+        return -1;
+    }
+    return 0;
+}
+
+@no_recursion
+fn sha256_finalize(inout st: Sha256State, inout out: FmxSha256Digest) {
+    let total_bits = st.total_bytes * 8;
+    if st.buf_len >= 64 {
+        sha256_compress(inout st);
+        st.buf_len = 0;
+    }
+    st.buf[st.buf_len] = 0x80;
+    st.buf_len = st.buf_len + 1;
+    if st.buf_len > 56 {
+        loop(max = 64) {
+            if st.buf_len >= 64 {
+                break;
+            }
+            st.buf[st.buf_len] = 0;
+            st.buf_len = st.buf_len + 1;
+        }
+        sha256_compress(inout st);
+        st.buf_len = 0;
+    }
+    loop(max = 56) {
+        if st.buf_len >= 56 {
+            break;
+        }
+        st.buf[st.buf_len] = 0;
+        st.buf_len = st.buf_len + 1;
+    }
+    st.buf[56] = ((total_bits >> 56) & 0xFF) as u8;
+    st.buf[57] = ((total_bits >> 48) & 0xFF) as u8;
+    st.buf[58] = ((total_bits >> 40) & 0xFF) as u8;
+    st.buf[59] = ((total_bits >> 32) & 0xFF) as u8;
+    st.buf[60] = ((total_bits >> 24) & 0xFF) as u8;
+    st.buf[61] = ((total_bits >> 16) & 0xFF) as u8;
+    st.buf[62] = ((total_bits >> 8) & 0xFF) as u8;
+    st.buf[63] = (total_bits & 0xFF) as u8;
+    sha256_compress(inout st);
+
+    var wi: u32 = 0;
+    loop(max = 8) {
+        if wi >= 8 {
+            break;
+        }
+        let word = st.h[wi];
+        let off = wi * 4;
+        if off + 3 >= 32 {
+            break;
+        }
+        out.bytes[off] = ((word >> 24) & 0xFF) as u8;
+        out.bytes[off + 1] = ((word >> 16) & 0xFF) as u8;
+        out.bytes[off + 2] = ((word >> 8) & 0xFF) as u8;
+        out.bytes[off + 3] = (word & 0xFF) as u8;
+        wi = wi + 1;
+    }
+}
+
+@no_recursion
+export "C" fn fmxpkg_sha256(
+    data: [u8],
+    start: u32,
+    len: u32,
+    inout out_digest: FmxSha256Digest,
+) -> i64 {
+    var st: Sha256State = @zeroed();
+    sha256_init_state(inout st);
+    if sha256_update_range(inout st, data, start, len) != 0 {
+        return -1;
+    }
+    sha256_finalize(inout st, inout out_digest);
+    return 0;
+}
+
+@no_recursion
+export "C" fn fmxpkg_verify_sha256(
+    data: [u8],
+    start: u32,
+    len: u32,
+    inout expected: FmxSha256Digest,
+) -> i64 {
+    var actual: FmxSha256Digest = @zeroed();
+    if fmxpkg_sha256(data, start, len, inout actual) != 0 {
+        return -1;
+    }
+    var diff: u8 = 0;
+    var i: u32 = 0;
+    loop(max = 32) {
+        if i >= 32 {
+            break;
+        }
+        diff = diff | (actual.bytes[i] ^ expected.bytes[i]);
+        i = i + 1;
+    }
+    if diff != 0 {
+        return -1;
+    }
+    return 0;
 }
 
 @no_recursion
@@ -289,7 +518,7 @@ export "C" fn fmxpkg_validate_header(pkg: [u8]) -> FmxPkgHeader {
 
     let magic_lo = read_le32(pkg, 0);
     let magic_hi = read_le32(pkg, 4);
-    if magic_lo != FMXPKG_MAGIC_LO || magic_hi != FMXPKG_MAGIC_HI {
+    if magic_lo != FMXOSIM_MAGIC_LO || magic_hi != FMXOSIM_MAGIC_HI {
         hdr.err = FmxPkgError.BadMagic;
         return hdr;
     }
@@ -347,8 +576,8 @@ export "C" fn fmxpkg_validate_header(pkg: [u8]) -> FmxPkgHeader {
 
     // Whole-package IEEE 802.3 CRC-32 check BEFORE parsing TOC/payloads:
     // covers header[0..28] ++ pkg[32..total_size] (catches USB/ISO corruption early).
-    var acc = crc32_update_range(0xFFFFFFFF, pkg, 0, 28);
-    acc = crc32_update_range(acc, pkg, FMXPKG_HEADER_SIZE, total_size - FMXPKG_HEADER_SIZE);
+    var acc = fmx_crc32_update_range(0xFFFFFFFF, pkg, 0, 28);
+    acc = fmx_crc32_update_range(acc, pkg, FMXPKG_HEADER_SIZE, total_size - FMXPKG_HEADER_SIZE);
     if (acc ^ 0xFFFFFFFF) != expected_crc32 {
         hdr.err = FmxPkgError.ChecksumMismatch;
         return hdr;
@@ -549,7 +778,7 @@ export "C" fn fmxpkg_read_slice_bounds(pkg: [u8], path: [u8]) -> FmxPkgSliceBoun
 
 @no_recursion
 export "C" fn fermix_fmxpkg_self_test() -> i64 {
-    // Construct a deterministic 2-entry FMXPKG v1 binary (184 bytes, 8-byte aligned):
+    // Construct a deterministic 2-entry FMXOSIM v1 binary (184 bytes, 8-byte aligned):
     //   Header:  32 bytes (0..32)
     //   TOC:     2 * 64 = 128 bytes (32..160), pre-sorted lexicographically:
     //     Entry 0: "encodings/cp936.tbl" (19 bytes), offset=160 (aligned), size=8
@@ -557,9 +786,9 @@ export "C" fn fermix_fmxpkg_self_test() -> i64 {
     //   Total:   184 bytes (184 % 8 == 0)
     var pkg: [u8; 184] = @zeroed();
 
-    // Magic: "FMXPKG1\0"
-    pkg[0] = 0x46; pkg[1] = 0x4D; pkg[2] = 0x58; pkg[3] = 0x50;
-    pkg[4] = 0x4B; pkg[5] = 0x47; pkg[6] = 0x31; pkg[7] = 0x00;
+    // Magic: "FMXOSIM\0"
+    pkg[0] = 0x46; pkg[1] = 0x4D; pkg[2] = 0x58; pkg[3] = 0x4F;
+    pkg[4] = 0x53; pkg[5] = 0x49; pkg[6] = 0x4D; pkg[7] = 0x00;
     // version = 1, flags = 0
     pkg[8] = 1; pkg[9] = 0;
     pkg[10] = 0; pkg[11] = 0;
@@ -651,8 +880,8 @@ export "C" fn fermix_fmxpkg_self_test() -> i64 {
     pkg[125] = 110; // 'n'
 
     // Compute whole-package IEEE CRC-32 over header[0..28] ++ pkg[32..184]
-    var acc0 = crc32_update_range(0xFFFFFFFF, pkg, 0, 28);
-    acc0 = crc32_update_range(acc0, pkg, FMXPKG_HEADER_SIZE, 184 - FMXPKG_HEADER_SIZE);
+    var acc0 = fmx_crc32_update_range(0xFFFFFFFF, pkg, 0, 28);
+    acc0 = fmx_crc32_update_range(acc0, pkg, FMXPKG_HEADER_SIZE, 184 - FMXPKG_HEADER_SIZE);
     let pkg_crc = acc0 ^ 0xFFFFFFFF;
     pkg[28] = (pkg_crc & 0xFF) as u8;
     pkg[29] = ((pkg_crc >> 8) & 0xFF) as u8;
@@ -766,8 +995,8 @@ export "C" fn fermix_fmxpkg_self_test() -> i64 {
 
     // 9. Reject unaligned TOC entry data_offset (164 is not 8-byte aligned) even with valid CRC32
     pkg[96] = 164;
-    var acc1 = crc32_update_range(0xFFFFFFFF, pkg, 0, 28);
-    acc1 = crc32_update_range(acc1, pkg, FMXPKG_HEADER_SIZE, 184 - FMXPKG_HEADER_SIZE);
+    var acc1 = fmx_crc32_update_range(0xFFFFFFFF, pkg, 0, 28);
+    acc1 = fmx_crc32_update_range(acc1, pkg, FMXPKG_HEADER_SIZE, 184 - FMXPKG_HEADER_SIZE);
     let crc1 = acc1 ^ 0xFFFFFFFF;
     pkg[28] = (crc1 & 0xFF) as u8;
     pkg[29] = ((crc1 >> 8) & 0xFF) as u8;
@@ -793,12 +1022,86 @@ export "C" fn fermix_fmxpkg_self_test() -> i64 {
     }
     pkg[8] = 1;
 
-    // 11. Reject corrupted 8-byte magic ("FMXPKG1\0")
-    pkg[6] = 0x32; // '2' instead of '1'
+    // 11. Reject corrupted 8-byte magic ("FMXOSIN\0")
+    pkg[6] = 0x4E; // 'N' instead of 'M'
     let h_bad_magic = fmxpkg_validate_header(pkg);
     match h_bad_magic.err {
         FmxPkgError.BadMagic => {},
         _ => { return -17; },
+    }
+    pkg[6] = 0x4D; // restore
+
+    // 12. Explicitly reject legacy bare-metal FMXPKG1\0 (32B header / 64B TOC)
+    var legacy_bare: [u8; 184] = @zeroed();
+    var li: u32 = 0;
+    loop(max = 184) {
+        if li >= 184 { break; }
+        legacy_bare[li] = pkg[li];
+        li = li + 1;
+    }
+    legacy_bare[3] = 0x50; legacy_bare[4] = 0x4B; legacy_bare[5] = 0x47; legacy_bare[6] = 0x31;
+    var acc_leg = fmx_crc32_update_range(0xFFFFFFFF, legacy_bare, 0, 28);
+    acc_leg = fmx_crc32_update_range(acc_leg, legacy_bare, FMXPKG_HEADER_SIZE, 184 - FMXPKG_HEADER_SIZE);
+    let crc_leg = acc_leg ^ 0xFFFFFFFF;
+    legacy_bare[28] = (crc_leg & 0xFF) as u8;
+    legacy_bare[29] = ((crc_leg >> 8) & 0xFF) as u8;
+    legacy_bare[30] = ((crc_leg >> 16) & 0xFF) as u8;
+    legacy_bare[31] = ((crc_leg >> 24) & 0xFF) as u8;
+    let h_legacy_bare = fmxpkg_validate_header(legacy_bare);
+    match h_legacy_bare.err {
+        FmxPkgError.BadMagic => {},
+        _ => { return -18; },
+    }
+
+    // 13. Explicitly reject managed fermix-pkg FMXPKG1\0 (40B header / 40B TOC)
+    var legacy_managed: [u8; 40] = @zeroed();
+    legacy_managed[0] = 0x46; legacy_managed[1] = 0x4D; legacy_managed[2] = 0x58; legacy_managed[3] = 0x50;
+    legacy_managed[4] = 0x4B; legacy_managed[5] = 0x47; legacy_managed[6] = 0x31; legacy_managed[7] = 0x00;
+    legacy_managed[8] = 1; // format_version = 1
+    legacy_managed[20] = 40; // toc_offset = 40
+    let h_legacy_mgr = fmxpkg_validate_header(legacy_managed);
+    match h_legacy_mgr.err {
+        FmxPkgError.BadMagic => {},
+        _ => { return -19; },
+    }
+
+    // 14. Verify pure-Fermix SHA-256 against NIST FIPS 180-4 empty & "abc" vectors
+    var empty_buf: [u8; 1] = @zeroed();
+    var dig_empty: FmxSha256Digest = @zeroed();
+    if fmxpkg_sha256(empty_buf, 0, 0, inout dig_empty) != 0 {
+        return -20;
+    }
+    if dig_empty.bytes[0] != 0xE3 || dig_empty.bytes[1] != 0xB0 ||
+       dig_empty.bytes[2] != 0xC4 || dig_empty.bytes[3] != 0x42 ||
+       dig_empty.bytes[28] != 0x78 || dig_empty.bytes[29] != 0x52 ||
+       dig_empty.bytes[30] != 0xB8 || dig_empty.bytes[31] != 0x55 {
+        return -21;
+    }
+
+    var abc_buf: [u8; 3] = @zeroed();
+    abc_buf[0] = 97; abc_buf[1] = 98; abc_buf[2] = 99; // "abc"
+    var dig_abc: FmxSha256Digest = @zeroed();
+    if fmxpkg_sha256(abc_buf, 0, 3, inout dig_abc) != 0 {
+        return -22;
+    }
+    if dig_abc.bytes[0] != 0xBA || dig_abc.bytes[1] != 0x78 ||
+       dig_abc.bytes[2] != 0x16 || dig_abc.bytes[3] != 0xBF ||
+       dig_abc.bytes[28] != 0xF2 || dig_abc.bytes[29] != 0x00 ||
+       dig_abc.bytes[30] != 0x15 || dig_abc.bytes[31] != 0xAD {
+        return -23;
+    }
+
+    // 15. Verify boot-measured SHA-256 digest binding accepts valid digest & rejects 1-bit flip
+    var dig_pkg: FmxSha256Digest = @zeroed();
+    if fmxpkg_sha256(pkg, 0, 184, inout dig_pkg) != 0 {
+        return -24;
+    }
+    if fmxpkg_verify_sha256(pkg, 0, 184, inout dig_pkg) != 0 {
+        return -25;
+    }
+    dig_pkg.bytes[15] = dig_pkg.bytes[15] ^ 0x01;
+    if fmxpkg_verify_sha256(pkg, 0, 184, inout dig_pkg) == 0 {
+        return -26;
     }
 
     return 0;

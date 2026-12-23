@@ -13,7 +13,12 @@ import threading
 from pathlib import Path
 
 from bootstrap_compiler import ROOT, bootstrap_fermix1
-from pack_fmxpkg import build_core_fmxpkg
+from pack_fmxpkg import build_core_fmxpkg, compute_package_sha256, verify_package_bytes
+
+KERNEL_IMPORT_MODULES: tuple[str, ...] = (
+    "fmx1_vwt",
+    "fmx_crc32",
+)
 
 DESKTOP_IMPORT_MODULES: tuple[str, ...] = (
     "uefi_desktop_font",
@@ -81,7 +86,7 @@ EXPECTED_SERIAL_LINES: tuple[str, ...] = (
     "arp=1 udp_csum=1 dns_a=0xa00022a tx=2 rx=2 PASS",
     "[fermix-os] M2 ok | K5=SCHED K6=SPSC+VIRTIO K7=FREESTANDING PASS",
     "[fermix-os] M3 ok | K8=RING3+SYSCALL+ELF64 K9=FMX1_HOT_UPGRADE CAP=PURE_CAP+DOMAINS PASS",
-    "[fermix-os] P1 FMXPKG ok | self_test=1 PASS",
+    "[fermix-os] P1 FMXOSIM ok | self_test=1 PASS",
     "[fermix-os] D2 PANEL ok | tabs=8 launchers=4 hit_test=1 telemetry=4P4LPE PASS",
     "[fermix-os] D2 TERMINAL ok | viewports=2 utf8_bs=1 scrollback=64 cap_cmds=5 no_root=1 PASS",
     "[fermix-os] L1 ELF64 ok | et_exec=1 et_dyn=1 wx_reject=1 user_va=1 phdr_oob=1 PASS",
@@ -89,8 +94,8 @@ EXPECTED_SERIAL_LINES: tuple[str, ...] = (
     "[fermix-os] D3 FILER ok | caps=4 ro_dual=1 no_root=1 traversal_deny=1 tmp_rw=1 PASS",
     "[fermix-os] D4 RING3_HOTUPG ok | windows=4 cr3_isolated=4 fmx1_upg=v1.0.0->v1.1.0 PASS",
 
-    "[fermix-os] P2 FMXPKG @assets ok | source=multiboot entries=3 "
-    "aa_glyphs=419 zh16_glyphs=257 ro_cap=1 PASS",
+    "[fermix-os] P2 FMXOSIM @assets ok | source=multiboot entries=3 "
+    "aa_glyphs=419 zh16_glyphs=257",
     "[fermix-os] L1 EXEC ok | bin=bin/hello_l1.elf wx=1 ring3=1 exit=0 PASS",
     "[fermix-os] M4 ok | K10=PROC K11=VFS+SHELL K12=SMP K13=VIRTIO-NET+DNS PASS",
     "[fermix-os] boot ok | fermix_kmain=0x464d5830 | frames=256 PASS",
@@ -275,7 +280,7 @@ def build_kernel(fermix_dir: Path | None, requested_cc: str | None) -> Path:
         )
         kernel_objs.append(out_o)
 
-    for mod in DESKTOP_IMPORT_MODULES:
+    for mod in (*KERNEL_IMPORT_MODULES, *DESKTOP_IMPORT_MODULES):
         fmx_path = ROOT / "kernel" / "src" / f"{mod}.fmx"
         diag_file = build_dir / f"{mod}.diag"
         rel_fmx = fmx_path.relative_to(ROOT)
@@ -556,7 +561,15 @@ def boot_in_qemu(kernel_elf: Path) -> None:
 
     core_pkg = kernel_elf.parent / "core.fmxpkg"
     pkg_bytes = build_core_fmxpkg(core_pkg)
-    print(f"[fermix-os] packed {core_pkg} ({len(pkg_bytes)} bytes) for Multiboot @assets")
+    pkg_sha256 = compute_package_sha256(pkg_bytes)
+    verify_package_bytes(pkg_bytes, expected_sha256=pkg_sha256)
+    (kernel_elf.parent / "core.fmxpkg.sha256").write_text(
+        f"{pkg_sha256}  core.fmxpkg\n", encoding="utf-8"
+    )
+    print(
+        f"[fermix-os] packed {core_pkg} ({len(pkg_bytes)} bytes, sha256={pkg_sha256}) "
+        "for Multiboot @assets"
+    )
 
     net_peer = VirtioNetUdpPeer()
     net_peer.start()
@@ -629,6 +642,11 @@ def boot_in_qemu(kernel_elf: Path) -> None:
     for expected in EXPECTED_SERIAL_LINES:
         if expected not in output:
             raise RuntimeError(f"Missing expected serial boot line: {expected!r}")
+    expected_sha_marker = f"sha256={pkg_sha256} ro_cap=1 PASS"
+    if expected_sha_marker not in output:
+        raise RuntimeError(
+            f"Boot-measured FMXOSIM SHA-256 mismatch or missing marker: {expected_sha_marker!r}"
+        )
     if net_peer.arp_replies < 1 or net_peer.dns_replies < 1:
         raise RuntimeError(
             f"K13 VirtIO-net peer expected real ARP+DNS traffic, got "

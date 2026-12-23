@@ -1,0 +1,35 @@
+module fermix_os_fmx1_vwt;
+
+// Canonical Fermix ABI 1.0.0-beta.2 ("FMX1") wire magic and Value Witness Table
+// layout shared across kernel and HAL modules via pure-Fermix `import` splicing.
+// Matches `fermix/docs/abi.md` SSOT (`fermix_vwt_t`: 136 B LP64, 112 B ILP32).
+//
+// Zero export "C", zero raw(FFI), zero using(FFI), zero raw(Asm), zero extern "C".
+
+const FMX1_MAGIC: u32 = 0x464D5831; // Canonical "FMX1" wire magic (fermix ABI v1 SSOT)
+const FMX1_VWT_FLAG_TRIVIAL: u32 = 1;
+const FMX1_VWT_FLAG_BITWISE_TAKABLE: u32 = 2;
+const FMX1_VWT_FLAG_COMPAT_MASK: u32 = 0x0000FFFF;
+const FMX1_VWT_FLAG_INCOMPAT_MASK: u32 = 0xFFFF0000;
+const FMX1_PROOF_ALG_NONE: u16 = 0;
+const FMX1_PROOF_ALG_SHA256: u16 = 1;
+const FMX1_PROOF_ALG_BLAKE3: u16 = 2;
+
+pub frozen struct Fmx1Vwt {
+    magic: u32,
+    vwt_size: u32,
+    flags: u32,
+    abi_minor: u16,
+    proof_alg: u16,
+    size: u64,
+    align: u64,
+    stride: u64,
+    proof_hash: [u8; 32],
+    init_default: usize,
+    init_with_copy: usize,
+    assign_with_copy: usize,
+    destroy: usize,
+    init_with_take: usize,
+    assign_with_take: usize,
+    reserved: [u64; 2],
+}

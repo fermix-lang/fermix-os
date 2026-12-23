@@ -97,7 +97,9 @@ tiered compatibility is specified in [COMPAT_BRIDGE_SPEC.md](COMPAT_BRIDGE_SPEC.
 | Module | Observed responsibility |
 | --- | --- |
 | [`kernel/src/vfs.fmx`](../kernel/src/vfs.fmx) | Capability-only VFS (`open_at(dir_cap, rel_path)`) and persistent `FMXFS001` block filesystem over VirtIO-blk |
-| [`kernel/src/fmxpkg.fmx`](../kernel/src/fmxpkg.fmx) | Arch-independent `FMXPKG1\0` read-only container parser with 8-byte alignment, sorted TOC binary search, and IEEE CRC-32 |
+| [`kernel/src/fmx1_vwt.fmx`](../kernel/src/fmx1_vwt.fmx) | Single canonical `"FMX1"` magic (`0x464D5831`) and `Fmx1Vwt` struct SSOT imported across kernel and HAL |
+| [`kernel/src/fmx_crc32.fmx`](../kernel/src/fmx_crc32.fmx) | Shared pure-Fermix bounded IEEE 802.3 CRC-32 helpers imported by `fmxpkg.fmx`, `desktop_iso.fmx`, and `host_bridge.fmx` |
+| [`kernel/src/fmxpkg.fmx`](../kernel/src/fmxpkg.fmx) | Arch-independent `FMXOSIM\0` read-only container parser (domain-separated from `FMXPKG1\0`) with 8-byte alignment, sorted TOC binary search, IEEE CRC-32, and boot-measured SHA-256 |
 | [`kernel/src/elf64.fmx`](../kernel/src/elf64.fmx) | Static ELF64 (`ET_EXEC`/`ET_DYN`) validator and multi-segment W^X `PT_LOAD` planner with canonical user VA bounds |
 | [`kernel/src/shell.fmx`](../kernel/src/shell.fmx) | Capability-orchestrator serial shell with named capability bindings, `:ro` attenuation, and one-shot hot-upgrade consumption |
 | [`kernel/src/spsc.fmx`](../kernel/src/spsc.fmx) | Lock-free SPSC ring buffer (`CAP = 64`) shared by driver and bridge data paths |
@@ -160,12 +162,14 @@ file-table halves at sectors 4 and 5, and file data from sector 8, preserving
 the VirtIO-blk sector-0 K6 magic. Paths are confined relative paths; read-only
 attenuated capabilities reject writes.
 
-### 5.4 FMXPKG assets
+### 5.4 FMXOSIM assets
 
-`FMXPKG1\0` has a 32-byte little-endian header, a 64-byte-per-entry pre-sorted
-TOC, 8-byte aligned payloads, per-entry CRC-32, and a whole-package CRC-32.
-Both the Python packer (`scripts/pack_fmxpkg.py`) and the kernel parser
-(`kernel/src/fmxpkg.fmx`) enforce the same format.
+`FMXOSIM\0` (domain-separated from managed `fermix-pkg` `FMXPKG1\0` `.fmxlib`
+containers) has a 32-byte little-endian header, a 64-byte-per-entry pre-sorted
+TOC, 8-byte aligned payloads, per-entry CRC-32, a whole-package CRC-32, and
+boot-measured NIST FIPS 180-4 SHA-256 digest binding. Legacy `FMXPKG1\0`
+payloads fail closed. Both the Python packer (`scripts/pack_fmxpkg.py`) and the
+kernel parser (`kernel/src/fmxpkg.fmx`) enforce the same format.
 
 ### 5.5 `FMX1` resilient ABI and hot-upgrade
 

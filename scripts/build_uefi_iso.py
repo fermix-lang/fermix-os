@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import os
+import selectors
 import shutil
 import socket
 import struct
@@ -12,6 +14,7 @@ import subprocess
 import sys
 import time
 import zlib
+from collections.abc import Callable
 from pathlib import Path
 
 from bootstrap_compiler import ROOT, bootstrap_fermix1
@@ -398,6 +401,110 @@ def build_uefi_iso(fermix_dir: Path | None = None, requested_cc: str | None = No
     return iso_path
 
 
+def stream_process_stdout_with_deadline(
+    proc: subprocess.Popen[bytes],
+    timeout_s: float,
+    on_line: Callable[[str], None] | None = None,
+    *,
+    poll_interval_s: float = 0.2,
+    timeout_label: str = "QEMU OVMF UEFI boot test",
+) -> tuple[list[str], str]:
+    """Read subprocess stdout/stderr via selectors with a strict monotonic deadline."""
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+
+    serial_lines: list[str] = []
+    stdout_buf = bytearray()
+    stderr_buf = bytearray()
+    deadline = time.monotonic() + timeout_s
+    stdout_fd = proc.stdout.fileno()
+    stderr_fd = proc.stderr.fileno()
+
+    def _emit_line(raw_line: bytes) -> None:
+        clean = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+        serial_lines.append(clean)
+        if on_line is not None:
+            on_line(clean)
+
+    def _flush_stdout_lines(final: bool = False) -> None:
+        while True:
+            nl = stdout_buf.find(b"\n")
+            if nl < 0:
+                break
+            chunk = bytes(stdout_buf[:nl])
+            del stdout_buf[: nl + 1]
+            _emit_line(chunk)
+        if final and stdout_buf:
+            _emit_line(bytes(stdout_buf))
+            stdout_buf.clear()
+
+    sel = selectors.DefaultSelector()
+    try:
+        sel.register(stdout_fd, selectors.EVENT_READ, data="stdout")
+        sel.register(stderr_fd, selectors.EVENT_READ, data="stderr")
+
+        while sel.get_map():
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            wait_s = min(poll_interval_s, remaining)
+            events = sel.select(timeout=wait_s)
+            if not events:
+                if proc.poll() is not None:
+                    # Process exited; do one final non-blocking drain via short select.
+                    events = sel.select(timeout=0)
+                    if not events:
+                        break
+                else:
+                    continue
+            for key, _ in events:
+                try:
+                    chunk = os.read(key.fd, 4096)
+                except OSError:
+                    chunk = b""
+                if not chunk:
+                    sel.unregister(key.fd)
+                    continue
+                if key.data == "stdout":
+                    stdout_buf.extend(chunk)
+                    _flush_stdout_lines(final=False)
+                else:
+                    stderr_buf.extend(chunk)
+    finally:
+        sel.close()
+
+    if proc.poll() is None:
+        proc.kill()
+        try:
+            rem_out, rem_err = proc.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            rem_out, rem_err = b"", b""
+        if rem_out:
+            stdout_buf.extend(rem_out)
+        if rem_err:
+            stderr_buf.extend(rem_err)
+        _flush_stdout_lines(final=True)
+        tail_serial = "\n".join(serial_lines[-40:]) if serial_lines else "(none)"
+        err_text = stderr_buf.decode("utf-8", errors="replace").strip() or "(none)"
+        raise RuntimeError(
+            f"{timeout_label} timed out after {timeout_s:g}s.\n"
+            f"Captured serial output (last {min(len(serial_lines), 40)} lines):\n"
+            f"{tail_serial}\n"
+            f"STDERR:\n{err_text}"
+        )
+
+    try:
+        rem_out, rem_err = proc.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        rem_out, rem_err = b"", b""
+    if rem_out:
+        stdout_buf.extend(rem_out)
+    if rem_err:
+        stderr_buf.extend(rem_err)
+    _flush_stdout_lines(final=True)
+    return serial_lines, stderr_buf.decode("utf-8", errors="replace")
+
+
 def boot_test_uefi_iso(iso_path: Path, screenshot_png: Path) -> None:
     """Boot fermix-os.iso in QEMU OVMF UEFI (-smp 4 + xHCI mouse/kbd) & capture screenshot."""
     qemu_bin = shutil.which("qemu-system-x86_64")
@@ -441,58 +548,50 @@ def boot_test_uefi_iso(iso_path: Path, screenshot_png: Path) -> None:
         f"unix:{mon_sock},server,nowait",
         "-no-reboot",
     ]
-    print(f"[fermix-uefi] booting QEMU OVMF: {' '.join(cmd)}")
+    print(f"[fermix-uefi] booting QEMU OVMF: {' '.join(cmd)}", flush=True)
 
     proc = subprocess.Popen(
         cmd,
         cwd=str(ROOT),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
     )
-    assert proc.stdout is not None
-    assert proc.stderr is not None
-
-    serial_lines: list[str] = []
     screenshot_captured = False
-    deadline = time.monotonic() + 35.0
+
+    def _handle_line(clean: str) -> None:
+        nonlocal screenshot_captured
+        print(clean, flush=True)
+        if "[fermix-uefi] UI_READY" in clean and not screenshot_captured:
+            time.sleep(0.3)
+            try:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                    s.settimeout(3.0)
+                    s.connect(str(mon_sock))
+                    s.sendall(f"screendump {ppm_path}\n".encode())
+                    time.sleep(0.5)
+            except OSError as exc:
+                print(
+                    f"[fermix-uefi] monitor screendump warning: {exc}",
+                    file=sys.stderr,
+                    flush=True,
+                )
+            if ppm_path.is_file() and ppm_path.stat().st_size > 1000:
+                screenshot_captured = True
 
     try:
-        while time.monotonic() < deadline:
-            line = proc.stdout.readline()
-            if line:
-                clean = line.rstrip("\r\n")
-                serial_lines.append(clean)
-                print(clean)
-                if "[fermix-uefi] UI_READY" in clean and not screenshot_captured:
-                    time.sleep(0.3)
-                    try:
-                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-                            s.settimeout(3.0)
-                            s.connect(str(mon_sock))
-                            s.sendall(f"screendump {ppm_path}\n".encode())
-                            time.sleep(0.5)
-                    except OSError as exc:
-                        print(f"[fermix-uefi] monitor screendump warning: {exc}", file=sys.stderr)
-                    if ppm_path.is_file() and ppm_path.stat().st_size > 1000:
-                        screenshot_captured = True
-            elif proc.poll() is not None:
-                break
-        if proc.poll() is None:
-            proc.kill()
-            raise RuntimeError("QEMU OVMF UEFI boot test timed out after 35s.")
+        serial_lines, rem_err = stream_process_stdout_with_deadline(
+            proc,
+            timeout_s=35.0,
+            on_line=_handle_line,
+            poll_interval_s=0.2,
+            timeout_label="QEMU OVMF UEFI boot test",
+        )
     finally:
         if mon_sock.exists():
             mon_sock.unlink()
 
-    rem_out, rem_err = proc.communicate(timeout=5)
-    if rem_out:
-        for ln in rem_out.splitlines():
-            serial_lines.append(ln)
-            print(ln)
     if rem_err.strip():
-        print(f"[fermix-uefi] QEMU stderr:\n{rem_err.strip()}", file=sys.stderr)
+        print(f"[fermix-uefi] QEMU stderr:\n{rem_err.strip()}", file=sys.stderr, flush=True)
 
     full_output = "\n".join(serial_lines)
     if proc.returncode != EXPECTED_QEMU_EXIT_CODE:

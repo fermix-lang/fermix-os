@@ -296,11 +296,11 @@ class FmxPkgAdversarialTests(unittest.TestCase):
             cursor += fmxpkg.align_up(entry.data_size, fmxpkg.FMXPKG_ALIGN)
         self.assertEqual(cursor, len(pkg))
 
-        # Redirecting entry 0 onto entry 1's payload must be detected via entry CRC.
+        # Redirecting entry 0 onto entry 1's payload must be detected as non-sequential/overlapping.
         tampered = bytearray(pkg)
         struct.pack_into("<I", tampered, _toc_offset(0), entries[1].data_offset)
         _refresh_package_crc(tampered)
-        with self.assertRaisesRegex(ValueError, r"TOC\[0\].*CRC-32 mismatch"):
+        with self.assertRaisesRegex(ValueError, r"TOC\[0\].*non-sequential or overlapping"):
             fmxpkg.verify_package_bytes(bytes(tampered))
 
     def test_empty_single_byte_empty_payload_and_large_payload_boundaries(self) -> None:
@@ -387,7 +387,7 @@ class FmxPkgAdversarialTests(unittest.TestCase):
             (0x0041, 0, 8, 12, 0, 2, 9),
             (0x0020, 0, 0, 0, 0, 0, 5),
         ]
-        pixel_blob = bytes(range(48))
+        pixel_blob = bytes(range(100))
         reference = fmxpkg.pack_aa_font_binary(glyphs, pixel_blob)
         digest = hashlib.sha256(reference).hexdigest()
         for rotation in range(1, len(glyphs)):
@@ -399,7 +399,7 @@ class FmxPkgAdversarialTests(unittest.TestCase):
         _, count, px_len, fsz, flh, fbl, reserved = (
             fmxpkg.FMXFONT_AA_HEADER_STRUCT.unpack_from(reference, 0)
         )
-        self.assertEqual((count, px_len, fsz, flh, fbl, reserved), (3, 48, 15, 18, 14, 0))
+        self.assertEqual((count, px_len, fsz, flh, fbl, reserved), (3, 100, 15, 18, 14, 0))
         codepoints = [
             fmxpkg.FMXFONT_AA_GLYPH_STRUCT.unpack_from(reference, 24 + i * 16)[0]
             for i in range(count)
@@ -508,6 +508,82 @@ class FmxPkgAdversarialTests(unittest.TestCase):
             )
             self.assertEqual(rc_font, 1)
 
+
+    def test_del_control_char_rejected_in_path_and_toc(self) -> None:
+        with self.assertRaisesRegex(ValueError, "control byte 0x7f"):
+            fmxpkg.normalize_asset_path("fonts/a\x7fb.bin")
+
+        pkg = bytearray(fmxpkg.pack_entries({"fonts/ok.bin": b"1234"}))
+        _replace_toc_path(pkg, 0, b"fonts/a\x7fb.bin")
+        _refresh_package_crc(pkg)
+        with self.assertRaisesRegex(ValueError, "control byte 0x7f"):
+            fmxpkg.verify_package_bytes(bytes(pkg))
+
+    def test_trailing_bytes_nonzero_padding_and_payload_gap_rejected(self) -> None:
+        pkg = fmxpkg.pack_entries({"a.bin": b"ABC"})
+        # 1. Trailing unauthenticated bytes beyond header.total_size
+        with self.assertRaisesRegex(ValueError, "Trailing unauthenticated bytes"):
+            fmxpkg.verify_package_bytes(pkg + b"\x00" * 8)
+
+        # 2. Non-zero alignment padding byte inside payload tail
+        bad_pad = bytearray(pkg)
+        bad_pad[-1] = 0xAA
+        _refresh_package_crc(bad_pad)
+        with self.assertRaisesRegex(ValueError, "non-zero alignment padding"):
+            fmxpkg.verify_package_bytes(bytes(bad_pad))
+
+        # 3. Trailing gap (total_size larger than last padded payload end)
+        gapped = bytearray(pkg) + b"\x00" * 8
+        struct.pack_into("<I", gapped, 24, len(gapped))
+        _refresh_package_crc(gapped)
+        with self.assertRaisesRegex(ValueError, "does not match packed payload end"):
+            fmxpkg.verify_package_bytes(bytes(gapped))
+
+    def test_aa_font_packer_rejects_invalid_ranges_duplicates_and_oob_slice(self) -> None:
+        # Out-of-bounds pixel slice
+        with self.assertRaisesRegex(ValueError, "exceeds pixel_blob length"):
+            fmxpkg.pack_aa_font_binary([(0x0041, 0, 8, 8, 0, 0, 8)], b"\x00" * 31)
+        # Duplicate codepoint
+        with self.assertRaisesRegex(ValueError, "Duplicate AA font glyph codepoint"):
+            fmxpkg.pack_aa_font_binary(
+                [(0x0041, 0, 2, 2, 0, 0, 4), (0x0041, 0, 2, 2, 0, 0, 4)], b"\x00" * 4
+            )
+        # Negative / overflow fields
+        with self.assertRaisesRegex(ValueError, "codepoint out of u32 range"):
+            fmxpkg.pack_aa_font_binary([(-1, 0, 0, 0, 0, 0, 0)], b"")
+        with self.assertRaisesRegex(ValueError, "data_off out of u32 range"):
+            fmxpkg.pack_aa_font_binary([(0x0041, -1, 0, 0, 0, 0, 0)], b"")
+        with self.assertRaisesRegex(ValueError, "dimensions out of u8 range"):
+            fmxpkg.pack_aa_font_binary([(0x0041, 0, 256, 1, 0, 0, 0)], b"\x00" * 200)
+
+    def test_duplicate_asset_paths_fail_closed_in_cli_and_build_core(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            f1 = td_path / "one.bin"
+            f2 = td_path / "two.bin"
+            f1.write_bytes(b"one")
+            f2.write_bytes(b"two")
+            out_pkg = td_path / "dup.fmxpkg"
+
+            # CLI duplicate exact path
+            rc_exact = fmxpkg.main(
+                ["--file", f"a/b={f1}", "--file", f"a/b={f2}", "--output", str(out_pkg)]
+            )
+            self.assertEqual(rc_exact, 1)
+
+            # CLI duplicate via traversal alias ./a/b
+            rc_alias = fmxpkg.main(
+                ["--file", f"a/b={f1}", "--file", f"./a/b={f2}", "--output", str(out_pkg)]
+            )
+            self.assertEqual(rc_alias, 1)
+
+            # build_core_fmxpkg duplicate via extra_entries colliding with existing asset
+            with self.assertRaisesRegex(ValueError, "Duplicate asset path"):
+                fmxpkg.build_core_fmxpkg(
+                    out_pkg,
+                    include_user_bins=False,
+                    extra_entries={"fonts/zh16.bin": b"override"},
+                )
 
 if __name__ == "__main__":
     unittest.main()

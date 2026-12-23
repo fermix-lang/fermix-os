@@ -235,8 +235,8 @@ class FmxPkgTests(unittest.TestCase):
                 "#define FERMIX_AA_FONT_HEIGHT 18\n"
                 "#define FERMIX_AA_FONT_BASELINE 14\n"
                 "static const AaGlyph FERMIX_AA_GLYPHS[2] = {\n"
-                "    {0x4E2DU, 2U, 14U, 14U, 1, 2, 15U},\n"
-                "    {0x0041U, 0U, 8U, 12U, 0, 2, 9U},\n"
+                "    {0x4E2DU, 2U, 2U, 2U, 1, 2, 15U},\n"
+                "    {0x0041U, 0U, 2U, 2U, 0, 2, 9U},\n"
                 "};\n"
                 "static const uint8_t FERMIX_AA_PIXELS[6] = "
                 "{ 0x0FU, 0xF0U, 0xAAU, 0x55U, 0x12U, 0x34U };\n",

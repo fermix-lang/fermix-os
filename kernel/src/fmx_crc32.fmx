@@ -1,0 +1,79 @@
+module fermix_os_fmx_crc32;
+
+// Shared pure-Fermix IEEE 802.3 CRC-32 helpers spliced via `import` into
+// `fmxpkg.fmx`, `desktop_iso.fmx`, and `host_bridge.fmx` (deduplicating the
+// repo-internal copies aligned with `fermix-wheels/wheels/fmx_crc32`).
+//
+// Zero export "C", zero raw(FFI), zero using(FFI), zero raw(Asm), zero extern "C",
+// zero heap allocation, strictly bounded `loop(max = N)` and `@no_recursion`.
+
+const FMX_CRC32_POLY: u32 = 0xEDB88320;
+const FMX_CRC32_MAX_BLOCKS: u32 = 4096;
+const FMX_CRC32_BLOCK_SIZE: u32 = 4096;
+
+@no_recursion
+fn fmx_crc32_update_byte(crc_in: u32, byte_val: u8) -> u32 {
+    var crc = crc_in ^ (byte_val as u32);
+    var bit: u32 = 0;
+    loop(max = 8) {
+        if bit >= 8 {
+            break;
+        }
+        if (crc & 1) != 0 {
+            crc = (crc >> 1) ^ FMX_CRC32_POLY;
+        } else {
+            crc = crc >> 1;
+        }
+        bit = bit + 1;
+    }
+    return crc;
+}
+
+@no_recursion
+fn fmx_crc32_update_u32(crc_in: u32, v: u32) -> u32 {
+    var c = fmx_crc32_update_byte(crc_in, (v & 255) as u8);
+    c = fmx_crc32_update_byte(c, ((v >> 8) & 255) as u8);
+    c = fmx_crc32_update_byte(c, ((v >> 16) & 255) as u8);
+    c = fmx_crc32_update_byte(c, ((v >> 24) & 255) as u8);
+    return c;
+}
+
+@no_recursion
+fn fmx_crc32_update_u64(crc_in: u32, v: u64) -> u32 {
+    let lo = (v & 4294967295) as u32;
+    let hi = ((v >> 32) & 4294967295) as u32;
+    let c1 = fmx_crc32_update_u32(crc_in, lo);
+    return fmx_crc32_update_u32(c1, hi);
+}
+
+@no_recursion
+fn fmx_crc32_update_range(crc_in: u32, buf: [u8], start: u32, len: u32) -> u32 {
+    let total_len = buf.len as u32;
+    var end: u32 = 0;
+    if !@checked_add.[u32](start, len, inout end) {
+        return crc_in;
+    }
+    if end > total_len {
+        return crc_in;
+    }
+
+    var crc = crc_in;
+    var pos = start;
+    var blk: u32 = 0;
+    loop(max = 4096) {
+        if pos >= end || blk >= FMX_CRC32_MAX_BLOCKS {
+            break;
+        }
+        var step: u32 = 0;
+        loop(max = 4096) {
+            if pos >= end || step >= FMX_CRC32_BLOCK_SIZE {
+                break;
+            }
+            crc = fmx_crc32_update_byte(crc, buf[pos]);
+            pos = pos + 1;
+            step = step + 1;
+        }
+        blk = blk + 1;
+    }
+    return crc;
+}

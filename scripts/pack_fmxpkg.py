@@ -1,9 +1,14 @@
 #!/usr/bin/env python3
-"""Deterministic arch-independent FMXPKG v1 asset container packer and verifier.
+"""Deterministic arch-independent FMXOSIM v1 bare-metal asset container packer and verifier.
+
+Domain-separated from managed `fermix-pkg` `.fmxlib` (`FMXPKG1\\x00`) containers:
+  - Uses bare-metal magic `b"FMXOSIM\\x00"`, 32B header, fixed-stride 64B TOC, inline 48B paths.
+  - Legacy `b"FMXPKG1\\x00"` payloads (32B/64B bare-metal or 40B/40B managed) fail closed.
+  - Supports detached SHA-256 verification matching boot-measured kernel SHA-256 binding.
 
 Binary Layout (Little-Endian, 8-byte aligned for zero-copy x86_64 / aarch64 / riscv64):
   Header (32 bytes, offset 0..32):
-    [0..8]   magic       : b"FMXPKG1\\x00"
+    [0..8]   magic       : b"FMXOSIM\\x00"
     [8..10]  version     : u16 = 1
     [10..12] flags       : u16 = 0
     [12..16] entry_count : u32 (0..=256)
@@ -24,6 +29,8 @@ Binary Layout (Little-Endian, 8-byte aligned for zero-copy x86_64 / aarch64 / ri
 from __future__ import annotations
 
 import argparse
+import hashlib
+import hmac
 import re
 import shutil
 import struct
@@ -41,13 +48,15 @@ DEFAULT_USER_DIR = ROOT / "user"
 L1_HELLO_ASSET_PATH = "bin/hello_l1.elf"
 ELF64_MAX_BYTES = 1024
 
-FMXPKG_MAGIC = b"FMXPKG1\x00"
+FMXOSIM_MAGIC = b"FMXOSIM\x00"
+LEGACY_FMXPKG_MAGIC = b"FMXPKG1\x00"
 FMXPKG_VERSION = 1
 FMXPKG_HEADER_SIZE = 32
 FMXPKG_TOC_ENTRY_SIZE = 64
 FMXPKG_PATH_MAX = 48
 FMXPKG_MAX_ENTRIES = 256
 FMXPKG_ALIGN = 8
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 _HEADER_STRUCT = struct.Struct("<8sHHIIIII")
 _TOC_ENTRY_STRUCT = struct.Struct("<IIIHH48s")
@@ -106,6 +115,18 @@ def align_up(value: int, alignment: int = FMXPKG_ALIGN) -> int:
 
 def ieee_crc32(data: bytes | bytearray | memoryview) -> int:
     return zlib.crc32(data) & 0xFFFFFFFF
+
+
+def compute_package_sha256(data: bytes | bytearray | memoryview) -> str:
+    """Return the lowercase 64-hex SHA-256 digest of a packed FMXOSIM container."""
+    return hashlib.sha256(data).hexdigest()
+
+
+def _normalize_sha256_hex(raw_digest: str) -> str:
+    cleaned = raw_digest.strip().lower()
+    if not _SHA256_HEX_RE.match(cleaned):
+        raise ValueError(f"Expected 64-character hex SHA-256 digest, got {raw_digest!r}")
+    return cleaned
 
 
 def normalize_asset_path(raw_path: str) -> bytes:
@@ -295,7 +316,7 @@ def pack_entries(entries: Mapping[str, bytes] | Iterable[tuple[str, bytes]]) -> 
 
     header_prefix = struct.pack(
         "<8sHHIIII",
-        FMXPKG_MAGIC,
+        FMXOSIM_MAGIC,
         FMXPKG_VERSION,
         0,
         entry_count,
@@ -311,40 +332,52 @@ def pack_entries(entries: Mapping[str, bytes] | Iterable[tuple[str, bytes]]) -> 
     return header_prefix + struct.pack("<I", pkg_crc) + body
 
 
-def verify_package_bytes(data: bytes) -> list[FmxPkgEntryInfo]:
-    """Validate an FMXPKG v1 binary buffer and return verified TOC metadata."""
+def verify_package_bytes(
+    data: bytes, *, expected_sha256: str | None = None
+) -> list[FmxPkgEntryInfo]:
+    """Validate an FMXOSIM v1 binary buffer and return verified TOC metadata."""
     if len(data) < FMXPKG_HEADER_SIZE:
-        raise ValueError(f"Truncated FMXPKG header: {len(data)} < {FMXPKG_HEADER_SIZE}")
+        raise ValueError(f"Truncated FMXOSIM header: {len(data)} < {FMXPKG_HEADER_SIZE}")
 
     magic, version, flags, entry_count, toc_offset, data_offset, total_size, expected_crc = (
         _HEADER_STRUCT.unpack_from(data, 0)
     )
-    if magic != FMXPKG_MAGIC:
-        raise ValueError(f"Invalid FMXPKG magic: {magic!r} != {FMXPKG_MAGIC!r}")
+    if magic == LEGACY_FMXPKG_MAGIC:
+        raise ValueError(
+            "Invalid FMXOSIM magic: legacy FMXPKG1\\0 container rejected (domain separation)"
+        )
+    if magic != FMXOSIM_MAGIC:
+        raise ValueError(f"Invalid FMXOSIM magic: {magic!r} != {FMXOSIM_MAGIC!r}")
     if version != FMXPKG_VERSION:
-        raise ValueError(f"Unsupported FMXPKG version: {version}")
+        raise ValueError(f"Unsupported FMXOSIM version: {version}")
     if flags != 0:
-        raise ValueError(f"Unsupported FMXPKG flags: {flags:#x}")
+        raise ValueError(f"Unsupported FMXOSIM flags: {flags:#x}")
     if entry_count > FMXPKG_MAX_ENTRIES:
-        raise ValueError(f"FMXPKG entry_count {entry_count} exceeds max {FMXPKG_MAX_ENTRIES}")
+        raise ValueError(f"FMXOSIM entry_count {entry_count} exceeds max {FMXPKG_MAX_ENTRIES}")
 
     expected_data_offset = toc_offset + entry_count * FMXPKG_TOC_ENTRY_SIZE
     if toc_offset != FMXPKG_HEADER_SIZE or data_offset != expected_data_offset:
         raise ValueError(
-            f"Invalid FMXPKG layout: toc_offset={toc_offset} data_offset={data_offset} "
+            f"Invalid FMXOSIM layout: toc_offset={toc_offset} data_offset={data_offset} "
             f"(expected {expected_data_offset})"
         )
     if total_size % FMXPKG_ALIGN != 0:
-        raise ValueError(f"FMXPKG total_size {total_size} is not {FMXPKG_ALIGN}-byte aligned")
+        raise ValueError(f"FMXOSIM total_size {total_size} is not {FMXPKG_ALIGN}-byte aligned")
     if total_size < data_offset:
-        raise ValueError(f"Invalid FMXPKG total_size {total_size} < data_offset {data_offset}")
+        raise ValueError(f"Invalid FMXOSIM total_size {total_size} < data_offset {data_offset}")
     if total_size > len(data):
-        raise ValueError(f"Truncated FMXPKG package: declared {total_size} > actual {len(data)}")
+        raise ValueError(f"Truncated FMXOSIM package: declared {total_size} > actual {len(data)}")
+
+    if expected_sha256 is not None:
+        want = _normalize_sha256_hex(expected_sha256)
+        got = compute_package_sha256(data[:total_size])
+        if not hmac.compare_digest(got, want):
+            raise ValueError(f"FMXOSIM SHA-256 mismatch: got {got}, expected {want}")
 
     calc_crc = zlib.crc32(data[FMXPKG_HEADER_SIZE:total_size], zlib.crc32(data[:28])) & 0xFFFFFFFF
     if calc_crc != expected_crc:
         raise ValueError(
-            f"FMXPKG whole-package CRC-32 mismatch: got {calc_crc:#010x}, "
+            f"FMXOSIM whole-package CRC-32 mismatch: got {calc_crc:#010x}, "
             f"expected {expected_crc:#010x}"
         )
 
@@ -558,7 +591,7 @@ def _parse_mapping_arg(spec: str) -> tuple[str, Path]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Pack or verify arch-independent FMXPKG v1 asset containers."
+        description="Pack or verify arch-independent FMXOSIM v1 bare-metal asset containers."
     )
     parser.add_argument("--input", type=Path, default=None, help="Input directory tree to bundle.")
     parser.add_argument(
@@ -566,7 +599,7 @@ def main(argv: list[str] | None = None) -> int:
         action="append",
         default=[],
         metavar="RELPATH=HOSTPATH",
-        help="Add an individual file at RELPATH inside the FMXPKG container.",
+        help="Add an individual file at RELPATH inside the FMXOSIM container.",
     )
     parser.add_argument(
         "--extract-c-font",
@@ -577,20 +610,43 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--output", type=Path, default=None, help="Output .fmxpkg file path.")
     parser.add_argument(
+        "--write-sha256",
+        type=Path,
+        default=None,
+        help="Write detached SHA-256 sidecar digest for the packed FMXOSIM container.",
+    )
+    parser.add_argument(
+        "--expected-sha256",
+        type=str,
+        default=None,
+        help="Expected 64-hex SHA-256 digest (or path to sidecar file) during --verify.",
+    )
+    parser.add_argument(
         "--verify",
         type=Path,
         default=None,
-        help="Verify an existing .fmxpkg file (header, 8B alignment, sorted TOC, IEEE CRC-32).",
+        help=(
+            "Verify an existing FMXOSIM file "
+            "(magic, 8B alignment, sorted TOC, CRC-32, optional SHA-256)."
+        ),
     )
     args = parser.parse_args(argv)
 
     try:
         if args.verify is not None:
             raw = args.verify.read_bytes()
-            entries = verify_package_bytes(raw)
+            expected_digest: str | None = None
+            if args.expected_sha256 is not None:
+                candidate = Path(args.expected_sha256)
+                if candidate.is_file():
+                    expected_digest = candidate.read_text(encoding="utf-8").split()[0]
+                else:
+                    expected_digest = args.expected_sha256
+            entries = verify_package_bytes(raw, expected_sha256=expected_digest)
+            actual_sha256 = compute_package_sha256(raw)
             print(
                 f"[pack_fmxpkg] VERIFY OK: {args.verify} "
-                f"({len(raw)} bytes, {len(entries)} entries)"
+                f"({len(raw)} bytes, {len(entries)} entries, sha256={actual_sha256})"
             )
             for e in entries:
                 print(
@@ -622,9 +678,14 @@ def main(argv: list[str] | None = None) -> int:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_bytes(blob)
         entries = verify_package_bytes(blob)
+        digest = compute_package_sha256(blob)
+        if args.write_sha256 is not None:
+            args.write_sha256.parent.mkdir(parents=True, exist_ok=True)
+            args.write_sha256.write_text(f"{digest}  {args.output.name}\n", encoding="utf-8")
         print(
             f"[pack_fmxpkg] PACKED {args.output}: "
-            f"{len(blob)} bytes, {len(entries)} entries (8-byte aligned, IEEE CRC-32 verified)"
+            f"{len(blob)} bytes, {len(entries)} entries "
+            f"(FMXOSIM, 8-byte aligned, IEEE CRC-32 verified, sha256={digest})"
         )
         return 0
     except (OSError, ValueError, KeyError) as exc:

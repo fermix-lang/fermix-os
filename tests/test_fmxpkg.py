@@ -1,4 +1,4 @@
-"""Unit tests for FMXPKG v1 packer, canonical assets/, unified handoff, and P3 CI governance."""
+"""Unit tests for FMXOSIM v1 packer, canonical assets/, unified handoff, and P3 CI governance."""
 
 from __future__ import annotations
 
@@ -38,9 +38,9 @@ class FmxPkgTests(unittest.TestCase):
 
         blob_a = fmxpkg.pack_entries(entries_a)
         blob_b = fmxpkg.pack_entries(entries_b)
-        self.assertEqual(blob_a, blob_b, "FMXPKG packing must be 100% deterministic")
+        self.assertEqual(blob_a, blob_b, "FMXOSIM packing must be 100% deterministic")
         self.assertEqual(len(blob_a) % 8, 0)
-        self.assertTrue(blob_a.startswith(b"FMXPKG1\x00"))
+        self.assertTrue(blob_a.startswith(b"FMXOSIM\x00"))
 
         verified = fmxpkg.verify_package_bytes(blob_a)
         self.assertEqual(
@@ -72,20 +72,20 @@ class FmxPkgTests(unittest.TestCase):
             )
         )
 
-        with self.assertRaisesRegex(ValueError, "Truncated FMXPKG header"):
+        with self.assertRaisesRegex(ValueError, "Truncated FMXOSIM header"):
             fmxpkg.verify_package_bytes(bytes(blob[:16]))
 
-        with self.assertRaisesRegex(ValueError, "Truncated FMXPKG package"):
+        with self.assertRaisesRegex(ValueError, "Truncated FMXOSIM package"):
             fmxpkg.verify_package_bytes(bytes(blob[:-1]))
 
         bad_magic = bytearray(blob)
-        bad_magic[6] = ord("2")
-        with self.assertRaisesRegex(ValueError, "Invalid FMXPKG magic"):
+        bad_magic[6] = ord("N")
+        with self.assertRaisesRegex(ValueError, "Invalid FMXOSIM magic"):
             fmxpkg.verify_package_bytes(bytes(bad_magic))
 
         bad_ver = bytearray(blob)
         struct.pack_into("<H", bad_ver, 8, 2)
-        with self.assertRaisesRegex(ValueError, "Unsupported FMXPKG version"):
+        with self.assertRaisesRegex(ValueError, "Unsupported FMXOSIM version"):
             fmxpkg.verify_package_bytes(bytes(bad_ver))
 
         bad_crc = bytearray(blob)
@@ -109,6 +109,60 @@ class FmxPkgTests(unittest.TestCase):
         struct.pack_into("<I", unsorted, 28, new_crc2)
         with self.assertRaisesRegex(ValueError, "strictly sorted"):
             fmxpkg.verify_package_bytes(bytes(unsorted))
+
+    def test_rejects_legacy_fmxpkg1_and_verifies_detached_sha256(self) -> None:
+        blob = bytearray(fmxpkg.pack_entries({"a.bin": b"hello"}))
+        # Legacy bare-metal FMXPKG1\0 (32B header / 64B TOC) with valid CRC-32 must fail closed
+        legacy_bare = bytearray(blob)
+        legacy_bare[0:8] = b"FMXPKG1\x00"
+        leg_crc = zlib.crc32(legacy_bare[32:], zlib.crc32(legacy_bare[:28])) & 0xFFFFFFFF
+        struct.pack_into("<I", legacy_bare, 28, leg_crc)
+        with self.assertRaisesRegex(ValueError, r"legacy FMXPKG1\\0 container rejected"):
+            fmxpkg.verify_package_bytes(bytes(legacy_bare))
+
+        # Legacy managed fermix-pkg FMXPKG1\0 (40B header / 40B TOC) must fail closed
+        legacy_managed = struct.pack("<8sHHIIIII", b"FMXPKG1\x00", 1, 0, 0, 0, 40, 0, 0)
+        legacy_managed += b"\x00" * 8
+        with self.assertRaisesRegex(ValueError, r"legacy FMXPKG1\\0 container rejected"):
+            fmxpkg.verify_package_bytes(legacy_managed)
+
+        # Detached SHA-256 verification succeeds on exact digest and fails on 1-bit flip
+        digest = fmxpkg.compute_package_sha256(blob)
+        self.assertEqual(len(fmxpkg.verify_package_bytes(bytes(blob), expected_sha256=digest)), 1)
+        bad_digest = ("0" if digest[0] != "0" else "1") + digest[1:]
+        with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+            fmxpkg.verify_package_bytes(bytes(blob), expected_sha256=bad_digest)
+        with self.assertRaisesRegex(ValueError, "64-character hex"):
+            fmxpkg.verify_package_bytes(bytes(blob), expected_sha256="not-a-sha")
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            src = td_path / "payload.bin"
+            src.write_bytes(b"hello")
+            out_pkg = td_path / "out.fmxpkg"
+            out_sha = td_path / "out.fmxpkg.sha256"
+            self.assertEqual(
+                fmxpkg.main(
+                    [
+                        "--file",
+                        f"a.bin={src}",
+                        "--output",
+                        str(out_pkg),
+                        "--write-sha256",
+                        str(out_sha),
+                    ]
+                ),
+                0,
+            )
+            self.assertTrue(out_sha.is_file())
+            self.assertEqual(
+                fmxpkg.main(["--verify", str(out_pkg), "--expected-sha256", str(out_sha)]),
+                0,
+            )
+            self.assertEqual(
+                fmxpkg.main(["--verify", str(out_pkg), "--expected-sha256", bad_digest]),
+                1,
+            )
 
     def test_rejects_unsafe_asset_paths(self) -> None:
         for bad_path in (

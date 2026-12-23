@@ -1,5 +1,7 @@
 module fermix_os_domain_drv;
 
+import "fmx1_vwt.fmx";
+
 // Fermix OS (#11 D1-D3 & #2 K9) — Pluggable IsolationDomain + "FMX1" Resilient ABI
 // Live Kernel Driver Hot-Upgrade.
 // Zero raw(FFI), zero extern "C", zero libc.
@@ -16,14 +18,6 @@ const DOMAIN_BAREMETAL: i64 = 0;
 const DOMAIN_HARDWARE: i64 = 1;
 const DOMAIN_LANGUAGE: i64 = 2;
 
-const FMX1_VWT_MAGIC: u32 = 0x464D5831; // 1179473969 ("FMX1" canonical wire magic)
-const FMX1_VWT_FLAG_TRIVIAL: u32 = 1;
-const FMX1_VWT_FLAG_BITWISE_TAKABLE: u32 = 2;
-const FMX1_VWT_FLAG_COMPAT_MASK: u32 = 0x0000FFFF;
-const FMX1_VWT_FLAG_INCOMPAT_MASK: u32 = 0xFFFF0000;
-const FMX1_PROOF_ALG_NONE: u16 = 0;
-const FMX1_PROOF_ALG_SHA256: u16 = 1;
-const FMX1_PROOF_ALG_BLAKE3: u16 = 2;
 const DRV_MAGIC: u64 = 5065803444329590833; // 0x464D584452563101
 
 const SVC_OP_PING: u64 = 1;
@@ -34,26 +28,6 @@ const DRV_ERR_VWT_MAGIC: i64 = -1;
 const DRV_ERR_ABI_INCOMPAT: i64 = -2;
 const DRV_ERR_CAP_DENIED: i64 = -3;
 const DRV_ERR_DOMAIN: i64 = -4;
-
-// Canonical "FMX1" Value Witness Table matching fermix_vwt_t (LP64: 136 B, ILP32: 112 B).
-pub resilient struct Fmx1Vwt {
-    magic: u32,
-    vwt_size: u32,
-    flags: u32,
-    abi_minor: u16,
-    proof_alg: u16,
-    size: u64,
-    align: u64,
-    stride: u64,
-    proof_hash: [u8; 32],
-    init_default: usize,
-    init_with_copy: usize,
-    assign_with_copy: usize,
-    destroy: usize,
-    init_with_take: usize,
-    assign_with_take: usize,
-    reserved: [u64; 2],
-}
 
 // Resilient Driver v1 state layout.
 pub resilient struct NetDriverV1 {
@@ -122,7 +96,7 @@ export "C" fn fermix_drv_hot_upgrade_v1_to_v2(
     if has_upgrade_cap == 0 {
         return DRV_ERR_CAP_DENIED;
     }
-    if vwt_v1.magic != FMX1_VWT_MAGIC || vwt_v2.magic != FMX1_VWT_MAGIC {
+    if vwt_v1.magic != FMX1_MAGIC || vwt_v2.magic != FMX1_MAGIC {
         return DRV_ERR_VWT_MAGIC;
     }
     let expected_vwt_size: u32 = @sizeof.[Fmx1Vwt]() as u32;
@@ -224,7 +198,7 @@ export "C" fn fermix_k9_hot_upgrade_self_test() -> i64 {
 
     let expected_vwt_size: u32 = @sizeof.[Fmx1Vwt]() as u32;
     var vwt1: Fmx1Vwt = @zeroed();
-    vwt1.magic = FMX1_VWT_MAGIC;
+    vwt1.magic = FMX1_MAGIC;
     vwt1.vwt_size = expected_vwt_size;
     vwt1.flags = FMX1_VWT_FLAG_TRIVIAL | FMX1_VWT_FLAG_BITWISE_TAKABLE;
     vwt1.abi_minor = 0;
@@ -234,7 +208,7 @@ export "C" fn fermix_k9_hot_upgrade_self_test() -> i64 {
     vwt1.stride = 40;
 
     var vwt2: Fmx1Vwt = @zeroed();
-    vwt2.magic = FMX1_VWT_MAGIC;
+    vwt2.magic = FMX1_MAGIC;
     vwt2.vwt_size = expected_vwt_size;
     vwt2.flags = FMX1_VWT_FLAG_TRIVIAL | FMX1_VWT_FLAG_BITWISE_TAKABLE;
     vwt2.abi_minor = 1;
@@ -253,7 +227,7 @@ export "C" fn fermix_k9_hot_upgrade_self_test() -> i64 {
     if d1.inout.to_v2(inout d2, inout vwt1, inout vwt2, 1) != DRV_ERR_VWT_MAGIC {
         return -12;
     }
-    vwt2.magic = FMX1_VWT_MAGIC;
+    vwt2.magic = FMX1_MAGIC;
 
     // Authorized live hot-upgrade v1 -> v2 (zero reboot).
     if d1.inout.to_v2(inout d2, inout vwt1, inout vwt2, 1) != DRV_OK {

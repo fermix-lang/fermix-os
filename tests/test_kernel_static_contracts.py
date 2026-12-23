@@ -52,6 +52,7 @@ STRICT_BOUNDED_MODULES: frozenset[str] = frozenset(
         "elf64",
         "fb",
         "filer",
+        "fmx_crc32",
         "fmxpkg",
         "heap",
         "hid",
@@ -76,6 +77,7 @@ STRICT_BOUNDED_MODULES: frozenset[str] = frozenset(
 REQUIRED_KERNEL_ATTRS: dict[str, frozenset[str]] = {
     "desktop_iso": frozenset({"@no_recursion", "@checked_add"}),
     "elf64": frozenset({"@no_recursion"}),
+    "fmx_crc32": frozenset({"@no_recursion", "@checked_add"}),
     "fmxpkg": frozenset({"@no_recursion", "@checked_add"}),
     "host_bridge": frozenset({"@no_recursion"}),
     "net_dns": frozenset({"@no_recursion", "@checked_add"}),
@@ -256,24 +258,72 @@ class KernelStaticContractAudit(unittest.TestCase):
             "assign_with_take: usize,",
             "reserved: [u64; 2],",
         )
+        vwt_defs: list[str] = []
+        for path in (*_fmx_files(KERNEL_SRC), *_fmx_files(HAL_DIR)):
+            cleaned = _strip_comments(path.read_text(encoding="utf-8"))
+            self.assertNotIn(
+                "827870534",
+                cleaned,
+                f"{path.relative_to(ROOT)}: stale LE VWT magic",
+            )
+            self.assertNotIn(
+                "0x31584D46",
+                cleaned,
+                f"{path.relative_to(ROOT)}: non-canonical LE FMX1 magic",
+            )
+            if re.search(r"\bstruct\s+Fmx1Vwt\s*\{", cleaned):
+                vwt_defs.append(path.relative_to(ROOT).as_posix())
+        self.assertEqual(
+            vwt_defs,
+            ["kernel/src/fmx1_vwt.fmx"],
+            "struct Fmx1Vwt must have exactly one canonical SSOT definition",
+        )
+
+        fmx1_ssot = (KERNEL_SRC / "fmx1_vwt.fmx").read_text(encoding="utf-8")
+        self.assertIn("const FMX1_MAGIC: u32 = 0x464D5831;", fmx1_ssot)
+        match = re.search(r"struct Fmx1Vwt \{(.*?)\}", fmx1_ssot, re.DOTALL)
+        self.assertIsNotNone(match, "kernel/src/fmx1_vwt.fmx: missing struct Fmx1Vwt")
+        body = match.group(1) if match else ""
+        cursor = 0
+        for field in expected_fields:
+            pos = body.find(field, cursor)
+            self.assertGreaterEqual(
+                pos,
+                0,
+                f"kernel/src/fmx1_vwt.fmx: Fmx1Vwt missing/misordered field `{field}`",
+            )
+            cursor = pos + len(field)
+
         for rel in (
             "kernel/src/domain_drv.fmx",
+            "kernel/src/desktop_iso.fmx",
             "hal/uefi_boot.fmx",
             "hal/x86_boot.fmx",
         ):
-            text = (ROOT / rel).read_text(encoding="utf-8")
-            self.assertNotIn("827870534", text, f"{rel}: stale LE VWT magic")
-            self.assertIn("0x464D5831", text, f"{rel}: missing canonical FMX1 magic")
-            match = re.search(r"struct Fmx1Vwt \{(.*?)\}", text, re.DOTALL)
-            self.assertIsNotNone(match, f"{rel}: missing struct Fmx1Vwt")
-            body = match.group(1) if match else ""
-            cursor = 0
-            for field in expected_fields:
-                pos = body.find(field, cursor)
-                self.assertGreaterEqual(
-                    pos, 0, f"{rel}: Fmx1Vwt missing/misordered field `{field}`"
-                )
-                cursor = pos + len(field)
+            text = _strip_comments((ROOT / rel).read_text(encoding="utf-8"))
+            self.assertIn("fmx1_vwt.fmx", text, f"{rel}: must import fmx1_vwt.fmx SSOT")
+            self.assertIn("FMX1_MAGIC", text, f"{rel}: must reference canonical FMX1_MAGIC")
+
+        for rel in (
+            "kernel/src/fmxpkg.fmx",
+            "kernel/src/desktop_iso.fmx",
+            "kernel/src/host_bridge.fmx",
+        ):
+            text = _strip_comments((ROOT / rel).read_text(encoding="utf-8"))
+            self.assertIn("fmx_crc32.fmx", text, f"{rel}: must import fmx_crc32.fmx SSOT")
+            self.assertNotIn("0xEDB88320", text, f"{rel}: duplicated CRC-32 polynomial")
+            self.assertNotIn("fn crc32_update_byte", text, f"{rel}: duplicated CRC-32 helper")
+
+        fmxpkg_src = _strip_comments((KERNEL_SRC / "fmxpkg.fmx").read_text(encoding="utf-8"))
+        vfs_src = _strip_comments((KERNEL_SRC / "vfs.fmx").read_text(encoding="utf-8"))
+        self.assertIn("0x4F584D46", fmxpkg_src)
+        self.assertIn("0x004D4953", fmxpkg_src)
+        self.assertNotIn("0x50584D46", fmxpkg_src)
+        self.assertNotIn("0x0031474B", fmxpkg_src)
+        self.assertIn("0x4F", vfs_src)
+        self.assertIn("0x53", vfs_src)
+        self.assertIn("0x49", vfs_src)
+        self.assertNotIn("0x50", vfs_src)
 
         uefi_abi = (HAL_DIR / "uefi_abi.fmx").read_text(encoding="utf-8")
         x86_core = (HAL_DIR / "x86_core.fmx").read_text(encoding="utf-8")
@@ -333,7 +383,7 @@ class KernelStaticContractAudit(unittest.TestCase):
         actual_modules = {
             f"kernel/src/{p.name}" for p in _fmx_files(KERNEL_SRC)
         } | {f"hal/{p.name}" for p in _fmx_files(HAL_DIR)}
-        self.assertEqual(len(actual_modules), 34)
+        self.assertEqual(len(actual_modules), 36)
 
         for rel in DOC_PATHS:
             doc_path = ROOT / rel

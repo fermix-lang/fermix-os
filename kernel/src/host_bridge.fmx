@@ -1,5 +1,7 @@
 module fermix_os_host_bridge;
 
+import "fmx_crc32.fmx";
+
 // Fermix OS (Issue #23 · L3 fmx-bridge) — Pure-Fermix Zero-Copy Host-Bridge IPC Protocol.
 // Zero libc, zero heap allocation, @no_recursion + bounded loops.
 //
@@ -17,7 +19,6 @@ const BRIDGE_RING_CAP: u64 = 8;
 const BRIDGE_RING_MASK: i64 = 7;
 const BRIDGE_MAX_PAYLOAD: i64 = 64;
 const BRIDGE_RING_PAYLOAD_BYTES: i64 = 512; // 8 slots * 64 bytes
-const BRIDGE_CRC_POLY: u32 = 0xEDB88320;
 
 // Guest OS classes (L3a Linux, L3b Windows, generic UEFI Virtio).
 const GUEST_KIND_NONE: u32 = 0;
@@ -114,41 +115,6 @@ pub resilient struct HostBridgeState {
 }
 
 @no_recursion
-fn crc32_update_byte(crc_in: u32, b: u8) -> u32 {
-    var crc = crc_in ^ (b as u32);
-    var bit: i64 = 0;
-    loop(max = 8) {
-        if bit >= 8 {
-            break;
-        }
-        if (crc & 1) != 0 {
-            crc = (crc >> 1) ^ BRIDGE_CRC_POLY;
-        } else {
-            crc = crc >> 1;
-        }
-        bit = bit + 1;
-    }
-    return crc;
-}
-
-@no_recursion
-fn crc32_update_u32(crc_in: u32, v: u32) -> u32 {
-    var c = crc32_update_byte(crc_in, (v & 255) as u8);
-    c = crc32_update_byte(c, ((v >> 8) & 255) as u8);
-    c = crc32_update_byte(c, ((v >> 16) & 255) as u8);
-    c = crc32_update_byte(c, ((v >> 24) & 255) as u8);
-    return c;
-}
-
-@no_recursion
-fn crc32_update_u64(crc_in: u32, v: u64) -> u32 {
-    let lo = (v & 4294967295) as u32;
-    let hi = ((v >> 32) & 4294967295) as u32;
-    let c1 = crc32_update_u32(crc_in, lo);
-    return crc32_update_u32(c1, hi);
-}
-
-@no_recursion
 fn pack_cap_handle(slot: u32, gen: u32) -> u64 {
     return (slot as u64) | ((gen as u64) << 32);
 }
@@ -173,11 +139,11 @@ fn required_scope_for_opcode(opcode: u32) -> u32 {
 // Compute IEEE 802.3 CRC-32 over BridgeFrame header fields + payload[0..payload_len].
 export "C" fn fermix_bridge_frame_crc32(inout frame: BridgeFrame) -> u32 {
     var crc: u32 = 0xFFFFFFFF;
-    crc = crc32_update_u32(crc, frame.guest_id);
-    crc = crc32_update_u32(crc, frame.channel_id);
-    crc = crc32_update_u64(crc, frame.cap_handle);
-    crc = crc32_update_u32(crc, frame.opcode);
-    crc = crc32_update_u32(crc, frame.payload_len);
+    crc = fmx_crc32_update_u32(crc, frame.guest_id);
+    crc = fmx_crc32_update_u32(crc, frame.channel_id);
+    crc = fmx_crc32_update_u64(crc, frame.cap_handle);
+    crc = fmx_crc32_update_u32(crc, frame.opcode);
+    crc = fmx_crc32_update_u32(crc, frame.payload_len);
 
     let plen = frame.payload_len as i64;
     var lim = plen;
@@ -192,7 +158,7 @@ export "C" fn fermix_bridge_frame_crc32(inout frame: BridgeFrame) -> u32 {
         if i >= lim {
             break;
         }
-        crc = crc32_update_byte(crc, frame.payload[i]);
+        crc = fmx_crc32_update_byte(crc, frame.payload[i]);
         i = i + 1;
     }
     return crc ^ 0xFFFFFFFF;

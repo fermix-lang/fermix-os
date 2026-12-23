@@ -696,6 +696,32 @@ class TestUefiBootHarnessTimeout(unittest.TestCase):
         self.assertEqual(seen, ["line1", "line2", "trailing"])
         self.assertIn("warn-msg", err)
 
+    def test_stream_waits_for_exit_after_stdio_eof(self) -> None:
+        """Closing stdout/stderr before process exit must not trigger a false timeout."""
+        import subprocess
+
+        child_code = (
+            "import os, sys, time; "
+            "sys.stdout.write('[fermix-uefi] BOOT PASS\\n'); "
+            "sys.stdout.flush(); "
+            "os.close(1); os.close(2); "
+            "time.sleep(0.15); "
+            "sys.exit(33)"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", child_code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        lines, _ = uefi_build.stream_process_stdout_with_deadline(
+            proc,
+            timeout_s=5.0,
+            poll_interval_s=0.05,
+            timeout_label="dummy QEMU exit race",
+        )
+        self.assertEqual(proc.returncode, 33)
+        self.assertIn("[fermix-uefi] BOOT PASS", lines)
+
     def test_uefi_unaligned_access_guards_present(self) -> None:
         uefi_abi = (ROOT / "hal" / "uefi_abi.fmx").read_text(encoding="utf-8")
         uefi_boot = (ROOT / "hal" / "uefi_boot.fmx").read_text(encoding="utf-8")

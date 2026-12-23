@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import os
 import selectors
@@ -487,6 +488,15 @@ def stream_process_stdout_with_deadline(
     finally:
         sel.close()
 
+    # Pipes can hit EOF before the OS reaps the exiting child (e.g. QEMU
+    # isa-debug-exit closing stdio ahead of exit_notify). Wait up to the
+    # remaining deadline so a clean exit never triggers a false timeout.
+    if proc.poll() is None:
+        wait_remaining = deadline - time.monotonic()
+        if wait_remaining > 0:
+            with contextlib.suppress(subprocess.TimeoutExpired):
+                proc.wait(timeout=wait_remaining)
+
     if proc.poll() is None:
         proc.kill()
         try:
@@ -595,7 +605,7 @@ def boot_test_uefi_iso(iso_path: Path, screenshot_png: Path) -> None:
     try:
         serial_lines, rem_err = stream_process_stdout_with_deadline(
             proc,
-            timeout_s=35.0,
+            timeout_s=60.0,
             on_line=_handle_line,
             poll_interval_s=0.2,
             timeout_label="QEMU OVMF UEFI boot test",

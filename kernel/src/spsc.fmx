@@ -52,7 +52,10 @@ export "C" fn spsc_capacity() -> u64 {
 
 export "C" fn spsc_init(inout q: SpscRing64) {
     var i: i64 = 0;
-    while i < 64 {
+    loop(max = 64) {
+        if i >= 64 {
+            break;
+        }
         q.buf[i] = 0;
         i = i + 1;
     }
@@ -155,7 +158,10 @@ export "C" fn spsc_self_test() -> i64 {
     }
     // Fill all 64 slots
     var i: u64 = 0;
-    while i < CAP {
+    loop(max = 64) {
+        if i >= CAP {
+            break;
+        }
         if q.inout.push(1000 + i) != OK {
             return -12;
         }
@@ -183,14 +189,20 @@ export "C" fn spsc_self_test() -> i64 {
     }
     // Pop 32 items, then push 32 more to force wrap-around across index 0
     var j: u64 = 0;
-    while j < 32 {
+    loop(max = 32) {
+        if j >= 32 {
+            break;
+        }
         if q.inout.try_pop(inout val) != OK || val != 1000 + j {
             return -19;
         }
         j = j + 1;
     }
     var k: u64 = 0;
-    while k < 32 {
+    loop(max = 32) {
+        if k >= 32 {
+            break;
+        }
         if q.inout.push(2000 + k) != OK {
             return -20;
         }
@@ -201,14 +213,20 @@ export "C" fn spsc_self_test() -> i64 {
     }
     // Drain remaining 32 from first batch + 32 wrapped items
     var m: u64 = 32;
-    while m < 64 {
+    loop(max = 64) {
+        if m >= 64 {
+            break;
+        }
         if q.inout.try_pop(inout val) != OK || val != 1000 + m {
             return -22;
         }
         m = m + 1;
     }
     var n: u64 = 0;
-    while n < 32 {
+    loop(max = 32) {
+        if n >= 32 {
+            break;
+        }
         if q.inout.try_pop(inout val) != OK || val != 2000 + n {
             return -23;
         }

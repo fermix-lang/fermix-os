@@ -53,7 +53,10 @@ export "C" fn fermix_cap_table_init(inout tbl: CapTable, task_id: i64, domain_ki
     tbl.domain_kind = domain_kind;
     tbl.active_count = 0;
     var i: i64 = 0;
-    while i < CAP_MAX_SLOTS {
+    loop(max = 16) {
+        if i >= CAP_MAX_SLOTS {
+            break;
+        }
         tbl.in_use[i] = 0;
         tbl.kind[i] = CAP_KIND_NONE;
         tbl.obj_id[i] = 0;
@@ -86,7 +89,10 @@ export "C" fn fermix_cap_slot_rights(inout tbl: CapTable, slot: i64) -> u32 {
 
 fn find_free_slot(inout tbl: CapTable) -> i64 {
     var i: i64 = 0;
-    while i < CAP_MAX_SLOTS {
+    loop(max = 16) {
+        if i >= CAP_MAX_SLOTS {
+            break;
+        }
         if tbl.in_use[i] == 0 {
             return i;
         }
@@ -250,7 +256,10 @@ export "C" fn fermix_cap_dir_path_safe(inout p: DirPathBuf) -> i64 {
     }
     var seg_start: i64 = 0;
     var i: i64 = 0;
-    while i < len {
+    loop(max = 32) {
+        if i >= len {
+            break;
+        }
         let ch = p.bytes[i];
         if ch < 32 || ch == 92 { // control characters and '\' forbidden
             return CAP_ERR_PATH_ESCAPE;

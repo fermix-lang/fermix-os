@@ -50,7 +50,14 @@ jobs:
               }'
           )"
 
-          printf 'header = "Authorization: Bearer %s"
-' "${DISPATCH_TOKEN}"             | curl --fail-with-body -sS                 -X POST                 -K -                 -H "Accept: application/vnd.github+json"                 -H "X-GitHub-Api-Version: 2022-11-28"                 -H "Content-Type: application/json"                 -d "${payload}"                 "https://api.github.com/repos/${TARGET_REPO}/dispatches"
+          printf 'header = "Authorization: Bearer %s"\n' "${DISPATCH_TOKEN}" \
+            | curl --fail-with-body -sS \
+              -X POST \
+              -K - \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -H "Content-Type: application/json" \
+              -d "${payload}" \
+              "https://api.github.com/repos/${TARGET_REPO}/dispatches"
 
           echo "[notify-pin-sync] dispatched pin-sync for ${SOURCE_REPO}@${SOURCE_SHA} (${SOURCE_EVENT})"

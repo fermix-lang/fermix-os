@@ -41,7 +41,10 @@ fn align_down_frame(addr: i64) -> i64 {
 export "C" fn fermix_pmm_init(inout pmm: PhysFrameAllocator) {
     let full = all_ones_u64();
     var i: i64 = 0;
-    while i < BITMAP_WORDS {
+    loop(max = 1024) {
+        if i >= BITMAP_WORDS {
+            break;
+        }
         pmm.words[i] = full;
         i = i + 1;
     }
@@ -74,7 +77,10 @@ export "C" fn fermix_pmm_add_usable_region(inout pmm: PhysFrameAllocator, base: 
     let one: u64 = 1;
     var added: i64 = 0;
     var f = start_f;
-    while f < end_f {
+    loop(max = 65536) {
+        if f >= end_f {
+            break;
+        }
         let w = f >> 6;
         let b = (f & 63) as u64;
         let mask = one << b;
@@ -120,7 +126,10 @@ export "C" fn fermix_pmm_reserve_region(inout pmm: PhysFrameAllocator, base: i64
     let one: u64 = 1;
     var reserved: i64 = 0;
     var f = start_f;
-    while f < end_f {
+    loop(max = 65536) {
+        if f >= end_f {
+            break;
+        }
         let w = f >> 6;
         let b = (f & 63) as u64;
         let mask = one << b;
@@ -143,11 +152,17 @@ export "C" fn fermix_pmm_alloc(inout pmm: PhysFrameAllocator) -> i64 {
     let full = all_ones_u64();
     let one: u64 = 1;
     var w: i64 = 0;
-    while w < BITMAP_WORDS {
+    loop(max = 1024) {
+        if w >= BITMAP_WORDS {
+            break;
+        }
         let word = pmm.words[w];
         if word != full {
             var b: u64 = 0;
-            while b < 64 {
+            loop(max = 64) {
+                if b >= 64 {
+                    break;
+                }
                 let mask = one << b;
                 if (word & mask) == 0 {
                     pmm.words[w] = word | mask;

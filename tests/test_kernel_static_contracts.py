@@ -47,23 +47,28 @@ ALLOWED_PRIVILEGED_USAGE: dict[str, frozenset[str]] = {
 # Modules that must stay strictly loop(max = N) only (no unbounded `while`).
 STRICT_BOUNDED_MODULES: frozenset[str] = frozenset(
     {
+        "cap",
         "desktop_iso",
         "elf64",
         "fb",
         "filer",
         "fmxpkg",
+        "heap",
         "hid",
         "host_bridge",
         "hybrid_sched",
         "net_dns",
         "panel",
+        "pmm",
         "smp",
+        "spsc",
         "terminal",
         "uefi_desktop",
         "uefi_desktop_font",
         "uefi_desktop_apps",
         "virtio",
         "virtio_net",
+        "vmm",
         "wm_comp",
     }
 )

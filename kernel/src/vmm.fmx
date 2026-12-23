@@ -101,7 +101,10 @@ fn alloc_table(inout vmm: VmmPageTables) -> i64 {
     vmm.used_tables = idx + 1;
     let base = idx * ENTRIES_PER_TABLE;
     var i: i64 = 0;
-    while i < ENTRIES_PER_TABLE {
+    loop(max = 512) {
+        if i >= ENTRIES_PER_TABLE {
+            break;
+        }
         vmm.entries[base + i] = 0;
         i = i + 1;
     }
@@ -153,7 +156,10 @@ export "C" fn fermix_vmm_init(inout vmm: VmmPageTables, phys_base: i64) -> i64 {
         return -1;
     }
     var i: i64 = 0;
-    while i < TOTAL_ENTRIES {
+    loop(max = 4096) {
+        if i >= TOTAL_ENTRIES {
+            break;
+        }
         vmm.entries[i] = 0;
         i = i + 1;
     }

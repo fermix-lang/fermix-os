@@ -41,7 +41,10 @@ export "C" fn fermix_heap_init(inout h: KernelHeap, arena_base: i64) -> i64 {
     h.slab32_bitmap = 0;
     h.slab64_bitmap = 0;
     var i: i64 = 0;
-    while i < BLOCK_COUNT {
+    loop(max = 128) {
+        if i >= BLOCK_COUNT {
+            break;
+        }
         h.block_state[i] = STATE_TAIL;
         h.block_span[i] = 0;
         i = i + 1;
@@ -57,7 +60,10 @@ export "C" fn fermix_heap_init(inout h: KernelHeap, arena_base: i64) -> i64 {
 fn alloc_slab32(inout h: KernelHeap) -> i64 {
     let one: u64 = 1;
     var b: u64 = 0;
-    while b < 64 {
+    loop(max = 64) {
+        if b >= 64 {
+            break;
+        }
         let mask = one << b;
         if (h.slab32_bitmap & mask) == 0 {
             h.slab32_bitmap = h.slab32_bitmap | mask;
@@ -73,7 +79,10 @@ fn alloc_slab32(inout h: KernelHeap) -> i64 {
 fn alloc_slab64(inout h: KernelHeap) -> i64 {
     let one: u64 = 1;
     var b: u64 = 0;
-    while b < 64 {
+    loop(max = 64) {
+        if b >= 64 {
+            break;
+        }
         let mask = one << b;
         if (h.slab64_bitmap & mask) == 0 {
             h.slab64_bitmap = h.slab64_bitmap | mask;
@@ -92,7 +101,10 @@ fn alloc_blocks(inout h: KernelHeap, size: i64) -> i64 {
         return -1;
     }
     var idx: i64 = 0;
-    while idx < BLOCK_COUNT {
+    loop(max = 128) {
+        if idx >= BLOCK_COUNT {
+            break;
+        }
         let span = h.block_span[idx] as i64;
         if span <= 0 {
             return -1;
@@ -135,7 +147,10 @@ export "C" fn fermix_heap_alloc(inout h: KernelHeap, size: i64) -> i64 {
 
 fn coalesce_free_blocks(inout h: KernelHeap) {
     var idx: i64 = 0;
-    while idx < BLOCK_COUNT {
+    loop(max = 128) {
+        if idx >= BLOCK_COUNT {
+            break;
+        }
         let span = h.block_span[idx] as i64;
         if span <= 0 {
             return;
@@ -143,7 +158,13 @@ fn coalesce_free_blocks(inout h: KernelHeap) {
         if h.block_state[idx] == STATE_FREE {
             var merged_span = span;
             var next_idx = idx + merged_span;
-            while next_idx < BLOCK_COUNT && h.block_state[next_idx] == STATE_FREE {
+            loop(max = 128) {
+                if next_idx >= BLOCK_COUNT {
+                    break;
+                }
+                if h.block_state[next_idx] != STATE_FREE {
+                    break;
+                }
                 let next_span = h.block_span[next_idx] as i64;
                 if next_span <= 0 {
                     break;

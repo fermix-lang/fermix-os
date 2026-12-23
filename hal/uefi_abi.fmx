@@ -62,11 +62,13 @@ export "C" fn memset(dst: usize, c: i32, n: usize) -> usize using (Mem, Asm) {
         }
         i = end64 - dst;
     }
-    while i + 8 <= n {
-        raw(Mem) {
-            @mmio_write.[u64](dst + i, pat);
+    if (dst & 7) == 0 {
+        while i + 8 <= n {
+            raw(Mem) {
+                @mmio_write.[u64](dst + i, pat);
+            }
+            i = i + 8;
         }
-        i = i + 8;
     }
     while i < n {
         raw(Mem) {
@@ -112,12 +114,14 @@ export "C" fn memcpy(dst: usize, src: usize, n: usize) -> usize using (Mem, Asm)
         }
         i = end64 - dst;
     }
-    while i + 8 <= n {
-        let v: u64 = raw(Mem) { @mmio_read.[u64](src + i) };
-        raw(Mem) {
-            @mmio_write.[u64](dst + i, v);
+    if (dst & 7) == 0 && (src & 7) == 0 {
+        while i + 8 <= n {
+            let v: u64 = raw(Mem) { @mmio_read.[u64](src + i) };
+            raw(Mem) {
+                @mmio_write.[u64](dst + i, v);
+            }
+            i = i + 8;
         }
-        i = i + 8;
     }
     while i < n {
         let b: u8 = raw(Mem) { @mmio_read.[u8](src + i) };

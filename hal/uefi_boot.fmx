@@ -1201,6 +1201,12 @@ fn read_le32(addr: usize) -> u32 using (FFI) {
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
 }
 
+fn read_le64(addr: usize) -> u64 using (FFI) {
+    let lo = read_le32(addr) as u64;
+    let hi = read_le32(addr + 4) as u64;
+    return lo | (hi << 32);
+}
+
 fn put_le32(addr: usize, v: u32) using (FFI) {
     raw(FFI) {
         uefi_mmio_w8(addr + 0, (v & 0xFF) as u8);
@@ -1415,7 +1421,7 @@ fn parse_acpi_madt(rsdp: usize, bsp_lapic_id: u32) using (Mem, FFI) {
     }
     let rev: u8 = raw(FFI) { uefi_mmio_r8(rsdp + 15) };
     let rsdt_addr = read_le32(rsdp + 16);
-    let xsdt_addr: u64 = raw(FFI) { uefi_mmio_r64(rsdp + 24) };
+    let xsdt_addr = read_le64(rsdp + 24);
     var madt: usize = 0;
 
     if rev >= 2 && xsdt_addr != 0 {
@@ -1425,7 +1431,7 @@ fn parse_acpi_madt(rsdp: usize, bsp_lapic_id: u32) using (Mem, FFI) {
             let entries = (xlen - 36) / 8;
             var i: u32 = 0;
             while i < entries && i < 128 {
-                let hdr: usize = raw(FFI) { (uefi_mmio_r64(xsdt + 36 + (i as usize) * 8)) as usize };
+                let hdr = read_le64(xsdt + 36 + (i as usize) * 8) as usize;
                 if is_apic_sig(hdr) != 0 {
                     madt = hdr;
                     break;
@@ -1535,8 +1541,8 @@ fn bring_up_aps(tramp_phys: u64) using (Mem, Asm, FFI) {
     ];
     for pi in 0..7 {
         let loc = dst + patches[pi];
-        let cur: u32 = raw(FFI) { uefi_mmio_r32(loc) };
-        raw(FFI) { uefi_mmio_w32(loc, cur + base32); }
+        let cur = read_le32(loc);
+        put_le32(loc, cur + base32);
     }
     raw(FFI) { uefi_mb(); }
 

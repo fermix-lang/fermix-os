@@ -634,5 +634,77 @@ class FermixOsHarnessTests(unittest.TestCase):
             self.assertTrue(any("raw(Asm)" in e for e in k_errs), k_errs)
 
 
+class TestUefiBootHarnessTimeout(unittest.TestCase):
+    """Regression tests for non-blocking UEFI serial streaming and alignment guards."""
+
+    def test_stream_timeout_enforced_when_child_hangs_silently(self) -> None:
+        import subprocess
+        import time
+
+        code = (
+            "import sys, time; "
+            "sys.stdout.write('[fermix-uefi] before hang\\n'); sys.stdout.flush(); "
+            "sys.stderr.write('diag-stderr\\n'); sys.stderr.flush(); "
+            "time.sleep(30)"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        seen: list[str] = []
+        t0 = time.monotonic()
+        with self.assertRaises(RuntimeError) as ctx:
+            uefi_build.stream_process_stdout_with_deadline(
+                proc,
+                timeout_s=0.4,
+                on_line=seen.append,
+                poll_interval_s=0.05,
+                timeout_label="dummy QEMU hang",
+            )
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 3.0)
+        self.assertIsNotNone(proc.poll())
+        self.assertEqual(seen, ["[fermix-uefi] before hang"])
+        msg = str(ctx.exception)
+        self.assertIn("dummy QEMU hang timed out after 0.4s", msg)
+        self.assertIn("[fermix-uefi] before hang", msg)
+        self.assertIn("diag-stderr", msg)
+
+    def test_stream_collects_lines_including_trailing_partial_and_stderr(self) -> None:
+        import subprocess
+
+        code = (
+            "import sys; "
+            "sys.stdout.write('line1\\r\\nline2\\ntrailing'); sys.stdout.flush(); "
+            "sys.stderr.write('warn-msg\\n'); sys.stderr.flush()"
+        )
+        proc = subprocess.Popen(
+            [sys.executable, "-c", code],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        seen: list[str] = []
+        lines, err = uefi_build.stream_process_stdout_with_deadline(
+            proc,
+            timeout_s=5.0,
+            on_line=seen.append,
+            poll_interval_s=0.05,
+        )
+        self.assertEqual(proc.returncode, 0)
+        self.assertEqual(lines, ["line1", "line2", "trailing"])
+        self.assertEqual(seen, ["line1", "line2", "trailing"])
+        self.assertIn("warn-msg", err)
+
+    def test_uefi_unaligned_access_guards_present(self) -> None:
+        uefi_abi = (ROOT / "hal" / "uefi_abi.fmx").read_text(encoding="utf-8")
+        uefi_boot = (ROOT / "hal" / "uefi_boot.fmx").read_text(encoding="utf-8")
+        self.assertIn("if (dst & 7) == 0 {", uefi_abi)
+        self.assertIn("if (dst & 7) == 0 && (src & 7) == 0 {", uefi_abi)
+        self.assertIn("fn read_le64(addr: usize) -> u64 using (FFI)", uefi_boot)
+        self.assertIn("read_le64(xsdt + 36 + (i as usize) * 8)", uefi_boot)
+        self.assertNotIn("uefi_mmio_r64(xsdt + 36", uefi_boot)
+
+
 if __name__ == "__main__":
     unittest.main()

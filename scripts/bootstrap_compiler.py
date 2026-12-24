@@ -185,6 +185,7 @@ def bootstrap_fermix1(
             f"-I{runtime_dir}",
             str(seed_c),
             str(std_c),
+            *(["-pthread"] if os.name != "nt" else []),
             "-o",
             str(fermix1_bin),
         ]

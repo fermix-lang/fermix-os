@@ -1,5 +1,8 @@
 # Fermix OS Architecture
 
+> **Note / 说明** *(last synced at commit `b42c75d` / 最后同步基线：`b42c75d`)*: The implementation covered by this document is evolving rapidly; the source code in this repository is the source of truth.  
+> 文件涉及的相关代码正在快速演化中，一切以仓库内的实际代码为准。
+
 This document is the architecture reference for `fermix-lang/fermix-os`. It is
 derived from the audited source tree (`boot/`, `hal/`, `kernel/src/`, `user/`).
 The companion Chinese edition is [ARCHITECTURE.zh-CN.md](ARCHITECTURE.zh-CN.md);
@@ -54,8 +57,8 @@ tiered compatibility is specified in [COMPAT_BRIDGE_SPEC.md](COMPAT_BRIDGE_SPEC.
    the `fermix_trap_code(code)` trap hook.
 3. `hal/uefi_boot.fmx` implements `efi_main` via the MS ABI / `efiapi`
    convention, consumes BootServices/RuntimeServices, GOP, SimpleFileSystem,
-   LoadedImage, ACPI RSDP/XSDT/MADT, and SMP AP bring-up, loads the FMXPKG
-   asset container, hands framebuffer/RAM resources across
+   LoadedImage, ACPI RSDP/XSDT/MADT, and SMP AP bring-up, loads the FMXOSIM
+   asset container (`core.fmxpkg`), hands framebuffer/RAM resources across
    `ExitBootServices`, and runs the live desktop and self-test loop.
 4. `hal/xhci.fmx` drives xHCI USB 3.x controllers, hubs, and HID boot-protocol
    keyboard/mouse devices with bounded timeouts and a RAM-only DMA pool.
@@ -193,7 +196,7 @@ multi-guest Linux L3a / Windows L3b class identifiers. See
 - Multiboot1 bare-metal boot path with K1–K13, M1–M4, P1–P2, D2–D4, L1/L3
   serial assertions and clean ISA debug-exit code `33`.
 - UEFI Live ISO under QEMU OVMF with `-smp 4` and QEMU xHCI HID devices; serial
-  markers for GOP, FMXPKG `@assets`, ACPI MADT, SMP, xHCI, hybrid scheduler,
+  markers for GOP, FMXOSIM `@assets`, ACPI MADT, SMP, xHCI, hybrid scheduler,
   HID/framebuffer, window compositor, VFS/shell, live desktop, and D4
   Ring-3/hot-upgrade pass.
 - Ring-3 ELF64 execution of `user/hello_l1.S` with W^X enforcement.
@@ -211,14 +214,14 @@ multi-guest Linux L3a / Windows L3b class identifiers. See
 - Full POSIX syscall coverage (`mlibc`/`musl`), L2 Linux ABI personality, and
   L3 VMX/EPT hypervisor with real Linux/Windows guests. See
   [COMPAT_BRIDGE_SPEC.md](COMPAT_BRIDGE_SPEC.md).
-- Non-x86_64 ports (aarch64/riscv64): FMXPKG and other binary formats are
+- Non-x86_64 ports (aarch64/riscv64): FMXOSIM and other binary formats are
   designed little-endian/arch-independent, but only x86_64 is built and booted.
 
 ## 7. Verification Commands
 
 ```bash
-uv run --with ruff ruff check scripts tests
-uv run --with mypy mypy scripts tests
+uv run --with ruff==0.11.2 ruff check scripts tests
+uv run --with mypy==1.15.0 mypy scripts tests
 python3 scripts/verify_governance.py
 python3 -m unittest discover -s tests -v
 # QEMU-dependent checks (not required for static-only work):

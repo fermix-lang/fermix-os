@@ -1,5 +1,8 @@
 # Fermix OS 系统架构
 
+> **Note / 说明** *(last synced at commit `b42c75d` / 最后同步基线：`b42c75d`)*: The implementation covered by this document is evolving rapidly; the source code in this repository is the source of truth.  
+> 文件涉及的相关代码正在快速演化中，一切以仓库内的实际代码为准。
+
 本文档是 `fermix-lang/fermix-os` 的架构参考，内容对照真实源码树
 `boot/`、`hal/`、`kernel/src/`、`user/` 核实。英文版见
 [ARCHITECTURE.md](ARCHITECTURE.md)；L0–L3 兼容与宿主桥规范见
@@ -47,7 +50,7 @@
    陷阱钩子。
 3. `hal/uefi_boot.fmx` 通过 MS ABI / `efiapi` 约定实现 `efi_main`，使用
    BootServices/RuntimeServices、GOP、SimpleFileSystem、LoadedImage、ACPI
-   RSDP/XSDT/MADT 与 SMP AP 启动，加载 FMXPKG 资源包，在
+   RSDP/XSDT/MADT 与 SMP AP 启动，加载 FMXOSIM 资源包（`core.fmxpkg`），在
    `ExitBootServices` 前完成帧缓冲/内存交接，并运行实时桌面与自检循环。
 4. `hal/xhci.fmx` 驱动真实/QEMU xHCI USB 3.x 控制器、Hub 与 HID Boot-Protocol
    键鼠，使用有界超时与纯内存 DMA 池。
@@ -178,7 +181,7 @@ Semver 防降级、原子代际切换与故障回滚。
 - Multiboot1 裸机启动路径：K1–K13、M1–M4、P1–P2、D2–D4、L1/L3 串口断言与
   ISA debug-exit 退出码 `33`。
 - QEMU OVMF 下 UEFI Live ISO，`-smp 4` 与 QEMU xHCI HID 设备；串口覆盖 GOP、
-  FMXPKG `@assets`、ACPI MADT、SMP、xHCI、混合调度器、HID/帧缓冲、窗口合成器、
+  FMXOSIM `@assets`、ACPI MADT、SMP、xHCI、混合调度器、HID/帧缓冲、窗口合成器、
   VFS/Shell、实时桌面与 D4 Ring-3/热升级标记。
 - `user/hello_l1.S` 的 Ring-3 ELF64 执行与 W^X 强制。
 - `scripts/pack_fmxpkg.py` 确定性打包与损坏拒绝由单元/对抗测试覆盖，并有静态
@@ -193,14 +196,14 @@ Semver 防降级、原子代际切换与故障回滚。
 - 完整 POSIX 系统调用覆盖（`mlibc`/`musl`）、L2 Linux ABI Personality 与带真实
   Linux/Windows Guest 的 L3 VMX/EPT Hypervisor。详见
   [COMPAT_BRIDGE_SPEC.md](COMPAT_BRIDGE_SPEC.md)。
-- 非 x86_64 移植（aarch64/riscv64）：FMXPKG 等二进制格式按小端/架构无关设计，
+- 非 x86_64 移植（aarch64/riscv64）：FMXOSIM 等二进制格式按小端/架构无关设计，
   但当前仅构建并启动 x86_64。
 
 ## 7. 验证命令
 
 ```bash
-uv run --with ruff ruff check scripts tests
-uv run --with mypy mypy scripts tests
+uv run --with ruff==0.11.2 ruff check scripts tests
+uv run --with mypy==1.15.0 mypy scripts tests
 python3 scripts/verify_governance.py
 python3 -m unittest discover -s tests -v
 # 需要 QEMU 的检查（纯静态工作不要求）：

@@ -2,6 +2,9 @@
 
 # Fermix OS (`fermix-lang/fermix-os`)
 
+> **Note / 说明** *(last synced at commit `b42c75d` / 最后同步基线：`b42c75d`)*: The implementation covered by this document is evolving rapidly; the source code in this repository is the source of truth.  
+> 文件涉及的相关代码正在快速演化中，一切以仓库内的实际代码为准。
+
 [![CI](https://github.com/fermix-lang/fermix-os/actions/workflows/ci.yml/badge.svg)](https://github.com/fermix-lang/fermix-os/actions/workflows/ci.yml)
 [![License: Apache-2.0 WITH LLVM-exception OR MulanPSL-2.0](https://img.shields.io/badge/License-Apache--2.0%20WITH%20LLVM--exception%20OR%20MulanPSL--2.0-blue.svg)](LICENSE)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25446058.svg)](https://doi.org/10.5281/zenodo.25446058)
@@ -25,7 +28,7 @@ Following the classic GNU architectural split, `fermix-lang` separates the compi
 - **Zero-C `x86_64` long-mode boot, SMP `swapgs` & Fermix HAL (`M0` / `K1` / `#37`)**: Minimal pure-assembly trampolines (`boot/x86_64/multiboot.S`, `isr.S` with SMP-safe `swapgs` per-CPU `GS` syscall stack isolation, `ap_trampoline.S`, `boot/uefi_x86_64/uefi_ap_tramp.S`, and `linker.ld`) hand off directly to Fermix HAL modules (`hal/x86_core.fmx`, `hal/x86_boot.fmx`, `hal/uefi_abi.fmx`, `hal/xhci.fmx`, `hal/uefi_boot.fmx`) — **0 handwritten `.c` files across the entire repository** and **0 `.h` files under `boot/`**.
 - **Pure-Fermix kernel subsystems (`M1` `K2–K4` & `M2` `K5–K6`)**: 100% safe Fermix (zero `raw(FFI)`, zero `extern "C"`, zero `libc`) covering physical memory management (`K2`), 4-level W^X page-table VMM (`K3`), Slab + coalescing kernel heap (`K4`), PIT timer + round-robin kernel thread scheduler (`K5`), lock-free SPSC ring buffer dogfooded from `fermix-wheels` (`K6`), and a VirtIO 1.0 modern block driver (`K6`) built on Fermix `@bitfield`, typed `@mmio`, bounded `loop(max = N)`, and `@no_recursion`.
 - **Native `--profile=freestanding` + Zero-C `fermix_trap_code` (`K7` & `#37` complete)**: Every `kernel/src/*.fmx` and `hal/*.fmx` module is emitted directly with `fermix1 emit --lib --profile=freestanding` (zero `<stdio.h>`/`<stdlib.h>`/`<string.h>`, `boot/freestanding_shim/`, `boot/x86_64/hal.c`, and `boot/x86_64/fmx_trap.h` all deleted), with [`hal/x86_core.fmx`](hal/x86_core.fmx) providing `fermix_trap_code(code)` natively in Fermix.
-- **Automated QEMU CI**: Every push and PR builds `fermix-os.elf`, boots it headless in `qemu-system-x86_64`, verifies COM1 serial output across M0–M2 self-tests, and checks the clean ISA debug-exit code (`33`).
+- **Automated QEMU CI**: Every push and PR builds `fermix-os.elf`, boots it headless in `qemu-system-x86_64`, verifies COM1 serial output across M0–M4, P1, D2–D4, and L1/L3 self-tests, and checks the clean ISA debug-exit code (`33`).
 
 ### Pure-Fermix Kernel Module Inventory (`kernel/src/*.fmx`)
 

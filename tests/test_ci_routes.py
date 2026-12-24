@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import fnmatch
 import importlib
 import json
 import re
 import subprocess
 import unittest
+from functools import cache
 from pathlib import Path
 from typing import Any
 
@@ -71,6 +73,96 @@ def _is_concrete_path(pattern: str) -> bool:
     return not any(ch in pattern for ch in "*?[")
 
 
+def _normalize_repo_path(raw_path: str) -> str:
+    cleaned = raw_path.strip().replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned.lstrip("/")
+
+
+def _match_pattern(path: str, pattern: str) -> bool:
+    p_parts = tuple(_normalize_repo_path(path).split("/"))
+    g_parts = tuple(_normalize_repo_path(pattern).split("/"))
+
+    @cache
+    def _match(p_idx: int, g_idx: int) -> bool:
+        if g_idx == len(g_parts):
+            return p_idx == len(p_parts)
+        token = g_parts[g_idx]
+        if token == "**":
+            return _match(p_idx, g_idx + 1) or (
+                p_idx < len(p_parts) and _match(p_idx + 1, g_idx)
+            )
+        if p_idx == len(p_parts):
+            return False
+        return fnmatch.fnmatchcase(p_parts[p_idx], token) and _match(p_idx + 1, g_idx + 1)
+
+    return _match(0, 0)
+
+
+def _evaluate_org_ci_route_contract(
+    manifest: dict[str, Any],
+    *,
+    event: str,
+    files: list[str] | None = None,
+) -> dict[str, Any]:
+    """Mirror of `fermix-lang/.github/.github/actions/ci-route` fail-closed contract."""
+    lanes_cfg: dict[str, dict[str, Any]] = manifest["lanes"]
+    all_true = {lane: True for lane in lanes_cfg}
+    always_full_events = set(manifest.get("always_full_events", []))
+    always_full_paths = list(manifest.get("always_full_paths", []))
+    known_top = set(manifest.get("known_top_level_paths", []))
+    docs_events = set(manifest.get("docs_only_routable_events", []))
+    docs_patterns = list(manifest.get("docs_only_patterns", []))
+    is_docs_candidate = bool(event and event in docs_events and docs_patterns)
+
+    if not event or (event in always_full_events and not is_docs_candidate):
+        return {"mode": "full", "lanes": all_true}
+
+    changed = [_normalize_repo_path(f) for f in (files or []) if _normalize_repo_path(f)]
+    if not changed:
+        return {"mode": "full", "lanes": all_true}
+
+    for path in changed:
+        if any(_match_pattern(path, pat) for pat in always_full_paths):
+            return {"mode": "full", "lanes": all_true}
+
+    if known_top:
+        for path in changed:
+            if path.split("/", 1)[0] not in known_top:
+                return {"mode": "full", "lanes": all_true}
+
+    if is_docs_candidate:
+        non_doc = next(
+            (p for p in changed if not any(_match_pattern(p, pat) for pat in docs_patterns)),
+            None,
+        )
+        if non_doc is None:
+            return {
+                "mode": "merge-group-docs-only",
+                "lanes": {
+                    k: bool(cfg.get("always_run", False)) or bool(cfg.get("always", False))
+                    for k, cfg in lanes_cfg.items()
+                },
+            }
+        if event in always_full_events:
+            return {"mode": "full", "lanes": all_true}
+
+    return {
+        "mode": "pr-routed",
+        "lanes": {
+            k: (
+                True
+                if bool(cfg.get("always_run", False)) or bool(cfg.get("always", False))
+                else any(
+                    _match_pattern(p, pat) for p in changed for pat in cfg.get("patterns", [])
+                )
+            )
+            for k, cfg in lanes_cfg.items()
+        },
+    }
+
+
 class TestCiRoutesManifest(unittest.TestCase):
     def setUp(self) -> None:
         self.manifest: dict[str, Any] = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
@@ -79,6 +171,11 @@ class TestCiRoutesManifest(unittest.TestCase):
         self.assertEqual(self.manifest.get("schema"), "fermix-ci-routes-v1")
         always_full_events = set(self.manifest.get("always_full_events", []))
         self.assertTrue({"push", "merge_group", "workflow_dispatch"}.issubset(always_full_events))
+        self.assertEqual(
+            self.manifest.get("docs_only_routable_events"),
+            ["pull_request", "merge_group"],
+        )
+        self.assertTrue(self.manifest.get("docs_only_patterns"))
 
         always_full_paths = set(self.manifest.get("always_full_paths", []))
         self.assertIn(".github/ci-routes.json", always_full_paths)
@@ -90,6 +187,65 @@ class TestCiRoutesManifest(unittest.TestCase):
         self.assertTrue(lanes["governance"].get("always_run"))
         self.assertIn("qemu_boot", lanes)
         self.assertIn("uefi_iso_boot", lanes)
+
+    def test_docs_only_pr_fast_path_and_fail_closed_routing(self) -> None:
+        docs_res = _evaluate_org_ci_route_contract(
+            self.manifest,
+            event="pull_request",
+            files=["README.md", "docs/design.md", "CITATION.cff"],
+        )
+        self.assertEqual(docs_res["mode"], "merge-group-docs-only")
+        self.assertEqual(
+            docs_res["lanes"],
+            {
+                "governance": True,
+                "qemu_boot": False,
+                "uefi_iso_boot": False,
+            },
+        )
+
+        merge_docs_res = _evaluate_org_ci_route_contract(
+            self.manifest,
+            event="merge_group",
+            files=["README.md", "docs/design.md"],
+        )
+        self.assertEqual(merge_docs_res["mode"], "merge-group-docs-only")
+        self.assertEqual(
+            merge_docs_res["lanes"],
+            {
+                "governance": True,
+                "qemu_boot": False,
+                "uefi_iso_boot": False,
+            },
+        )
+
+        kernel_res = _evaluate_org_ci_route_contract(
+            self.manifest,
+            event="pull_request",
+            files=["kernel/src/main.fmx"],
+        )
+        self.assertEqual(kernel_res["mode"], "pr-routed")
+        self.assertEqual(
+            kernel_res["lanes"],
+            {
+                "governance": True,
+                "qemu_boot": True,
+                "uefi_iso_boot": True,
+            },
+        )
+
+        for full_path in (
+            ".github/ci-routes.json",
+            ".github/workflows/ci.yml",
+            "TOOLCHAIN.toml",
+        ):
+            full_res = _evaluate_org_ci_route_contract(
+                self.manifest,
+                event="pull_request",
+                files=[full_path],
+            )
+            self.assertEqual(full_res["mode"], "full", full_path)
+            self.assertTrue(all(full_res["lanes"].values()), full_path)
 
     def test_known_top_level_paths_match_repo(self) -> None:
         manifest_paths = self.manifest.get("known_top_level_paths", [])

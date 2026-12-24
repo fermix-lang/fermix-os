@@ -1,5 +1,8 @@
 # AGENTS.md · Fermix OS 内核仓库执行手册
 
+> **Note / 说明** *(last synced at commit `b42c75d` / 最后同步基线：`b42c75d`)*: The implementation covered by this document is evolving rapidly; the source code in this repository is the source of truth.  
+> 文件涉及的相关代码正在快速演化中，一切以仓库内的实际代码为准。
+
 本手册定义 `fermix-lang/fermix-os` 操作系统内核仓库的工程红线与裸机狗粮协作规范；组织治理见 [fermix-lang/.github/GOVERNANCE.md](https://github.com/fermix-lang/.github/blob/main/GOVERNANCE.md)。
 
 ## 1. 六条绝对红线
@@ -9,7 +12,7 @@
 3. **纯 Fermix 内核业务逻辑与零静默绕过**：`kernel/src/*.fmx` 必须以安全 Fermix 编写（严禁私自夹带 `raw(FFI)` / `extern "C"` 绕过检查；跨模块共享须使用 `import` 源码拼接或既有 C-ABI 边界，不得引入 `.c`/`.h` 文件）；凡因编写内核暴露出的编译器前端、区间证明、代码生成或裸机 ABI 缺陷，必须向 `fermix-lang/fermix` 提交最小复现并跟踪修复。
 4. **每次改动必须真机/QEMU 实跑验证**：内核改动必须在 QEMU 无头引导验证中通过串口断言与 ISA debug-exit 退出码校验，禁止用仅通过编译代替实际启动测试；按函数/子系统契约边界组织测试，禁止按补丁/PR/ADR 叙事追加僵尸用例。
 5. **供应链与门禁底线**：GitHub Actions 第三方 Action 必须锁定 40 位（SHA-1）或 64 位（SHA-256）完整 Commit SHA 并声明最小 `permissions:`；禁止根目录 `TODO.md`；保持 `.gitattributes` 统一 `eol=lf`。
-6. **分支与 PR 规范**：仅可在独立分支（`feat/*`、`fix/*`、`kernel/*`、`agent/*`）开发并提 PR，严禁直推或擅自合并 `main`；PR 标题使用英文 Conventional Commits，正文顶部（`## Summary` 之前）使用原生 `## 简体中文` 章节（禁止套 `<details>`）。
+6. **分支与 PR 规范**：仅可在独立分支（`feat/*`、`fix/*`、`kernel/*`、`agent/*`）开发并提 PR，严禁直推或擅自合并 `main`；PR 标题使用英文 Conventional Commits，正文顶部（`## Summary` 之前）须包含 `<details><summary>简体中文</summary>...</details>` 折叠块（`scripts/verify_governance.py` 亦兼容旧式原生 `## 简体中文`）。
 
 ## 2. 本地验证命令
 
@@ -19,6 +22,7 @@ uv run --with mypy==1.15.0 mypy scripts tests
 python3 scripts/verify_governance.py
 python3 -m unittest discover -s tests -v
 python3 scripts/build_and_boot_qemu.py
+python3 scripts/build_uefi_iso.py --boot-test
 ```
 
 ## 3. 组织级圆桌治理与 4 通道 Trae 云端认领协议

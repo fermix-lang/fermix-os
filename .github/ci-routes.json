@@ -76,6 +76,7 @@
     }
   },
   "docs_only_routable_events": [
+    "pull_request",
     "merge_group"
   ],
   "docs_only_patterns": [

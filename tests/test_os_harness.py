@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -740,6 +741,47 @@ class TestUefiBootHarnessTimeout(unittest.TestCase):
                     uefi_build.verify_boot_sha_sidecar(sidecar, "sha256=deadbeef")
                 self.assertIn(f"Empty SHA-256 sidecar: {sidecar}", str(ctx.exception))
 
+
+    def test_bootstrap_compiler_passes_pthread_only_on_posix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_root = tmp_path / "os_root"
+            fake_root.mkdir(parents=True)
+            (fake_root / "TOOLCHAIN.toml").write_text(
+                (ROOT / "TOOLCHAIN.toml").read_text(encoding="utf-8"),
+                encoding="utf-8",
+            )
+            fake_fermix = tmp_path / "fermix"
+            (fake_fermix / "bootstrap" / "seed").mkdir(parents=True)
+            (fake_fermix / "runtime").mkdir(parents=True)
+            (fake_fermix / "bootstrap" / "seed" / "fermix1.c").write_text("int main(){return 0;}\n")
+            (fake_fermix / "runtime" / "fermix_std.c").write_text("/* std */\n")
+            (fake_fermix / "runtime" / "fermix_std.h").write_text("/* hdr */\n")
+
+            for os_name, expect_pthread in (("posix", True), ("nt", False)):
+                captured: list[list[str]] = []
+
+                def fake_run(
+                    cmd: list[str],
+                    *,
+                    _out: list[list[str]] = captured,
+                    **_kwargs: object,
+                ) -> mock.Mock:
+                    _out.append(list(cmd))
+                    return mock.Mock(returncode=0, stdout="", stderr="")
+
+                with (
+                    mock.patch("bootstrap_compiler.os.name", os_name),
+                    mock.patch.object(bc, "detect_cc", return_value=["cc"]),
+                    mock.patch("bootstrap_compiler.subprocess.run", side_effect=fake_run),
+                ):
+                    bc.bootstrap_fermix1(root=fake_root, fermix_dir=fake_fermix)
+
+                self.assertEqual(len(captured), 1)
+                if expect_pthread:
+                    self.assertIn("-pthread", captured[0])
+                else:
+                    self.assertNotIn("-pthread", captured[0])
 
 if __name__ == "__main__":
     unittest.main()

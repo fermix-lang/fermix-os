@@ -731,6 +731,15 @@ class TestUefiBootHarnessTimeout(unittest.TestCase):
         self.assertIn("read_le64(xsdt + 36 + (i as usize) * 8)", uefi_boot)
         self.assertNotIn("uefi_mmio_r64(xsdt + 36", uefi_boot)
 
+    def test_empty_sha_sidecar_raises_runtime_error(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            sidecar = Path(td) / "core.fmxpkg.sha256"
+            for content in ("", "   \n\t  \n"):
+                sidecar.write_text(content, encoding="utf-8")
+                with self.assertRaises(RuntimeError) as ctx:
+                    uefi_build.verify_boot_sha_sidecar(sidecar, "sha256=deadbeef")
+                self.assertIn(f"Empty SHA-256 sidecar: {sidecar}", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

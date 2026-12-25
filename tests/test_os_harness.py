@@ -762,9 +762,9 @@ class TestUefiBootHarnessTimeout(unittest.TestCase):
                     return mock.Mock(returncode=0, stdout="", stderr="")
 
                 with (
-                    mock.patch.object(bc.os, "name", os_name),
+                    mock.patch("bootstrap_compiler.os.name", os_name),
                     mock.patch.object(bc, "detect_cc", return_value=["cc"]),
-                    mock.patch.object(bc.subprocess, "run", side_effect=fake_run),
+                    mock.patch("bootstrap_compiler.subprocess.run", side_effect=fake_run),
                 ):
                     bc.bootstrap_fermix1(root=fake_root, fermix_dir=fake_fermix)
 

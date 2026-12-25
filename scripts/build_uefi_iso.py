@@ -529,6 +529,20 @@ def stream_process_stdout_with_deadline(
     return serial_lines, stderr_buf.decode("utf-8", errors="replace")
 
 
+def verify_boot_sha_sidecar(sha_sidecar: Path, full_output: str) -> None:
+    """Verify boot-measured FMXOSIM SHA-256 against sidecar file if present."""
+    if not sha_sidecar.is_file():
+        return
+    parts = sha_sidecar.read_text(encoding="utf-8").split()
+    if not parts:
+        raise RuntimeError(f"Empty SHA-256 sidecar: {sha_sidecar}")
+    expected_sha = parts[0]
+    if f"sha256={expected_sha}" not in full_output:
+        raise RuntimeError(
+            f"UEFI boot-measured FMXOSIM SHA-256 mismatch or missing: sha256={expected_sha}"
+        )
+
+
 def boot_test_uefi_iso(iso_path: Path, screenshot_png: Path) -> None:
     """Boot fermix-os.iso in QEMU OVMF UEFI (-smp 4 + xHCI mouse/kbd) & capture screenshot."""
     qemu_bin = shutil.which("qemu-system-x86_64")
@@ -631,12 +645,7 @@ def boot_test_uefi_iso(iso_path: Path, screenshot_png: Path) -> None:
     ):
         raise RuntimeError("WM_COMP serial marker did not report PASS.")
     sha_sidecar = iso_path.parent / "uefi" / "iso_root" / "fermix" / "assets" / "core.fmxpkg.sha256"
-    if sha_sidecar.is_file():
-        expected_sha = sha_sidecar.read_text(encoding="utf-8").split()[0]
-        if f"sha256={expected_sha}" not in full_output:
-            raise RuntimeError(
-                f"UEFI boot-measured FMXOSIM SHA-256 mismatch or missing: sha256={expected_sha}"
-            )
+    verify_boot_sha_sidecar(sha_sidecar, full_output)
 
     if not ppm_path.is_file():
         raise RuntimeError("Failed to capture QEMU OVMF framebuffer screendump PPM.")

@@ -39,7 +39,16 @@ fn mix_checksum(acc: u64, cpu_idx: i64, task_id: u64, payload: u64) -> u64 {
 }
 
 @no_recursion
-export "C" fn fermix_smp_init(inout s: SmpState, bsp_lapic_id: i64) -> i64 {
+fn cpu_slot_valid(cpu_idx: i64) -> bool
+    where static requires(SMP_MAX_CPUS == 8)
+{
+    return cpu_idx >= 0 && cpu_idx < SMP_MAX_CPUS;
+}
+
+@no_recursion
+export "C" fn fermix_smp_init(inout s: SmpState, bsp_lapic_id: i64) -> i64
+    where static requires(SMP_MAX_CPUS == 8)
+{
     if bsp_lapic_id < 0 || bsp_lapic_id > 255 {
         return -1;
     }
@@ -61,7 +70,7 @@ export "C" fn fermix_smp_init(inout s: SmpState, bsp_lapic_id: i64) -> i64 {
         s.cpu_lapic_id[i] = -1;
         s.cpu_apic_ticks[i] = 0;
         s.cpu_sched_tasks[i] = 0;
-        i = i + 1;
+        i += 1;
     }
 
     s.cpu_online[0] = 1;
@@ -108,7 +117,7 @@ export "C" fn fermix_smp_register_cpu(inout s: SmpState, cpu_idx: i64, lapic_id:
     }
     s.cpu_online[cpu_idx] = 1;
     s.cpu_lapic_id[cpu_idx] = lapic_id;
-    s.online_cpus = s.online_cpus + 1;
+    s.online_cpus += 1;
     if cpu_idx == 1 {
         s.ap_lapic_id = lapic_id;
     }
@@ -117,7 +126,7 @@ export "C" fn fermix_smp_register_cpu(inout s: SmpState, cpu_idx: i64, lapic_id:
 
 @no_recursion
 export "C" fn fermix_smp_record_ticks(inout s: SmpState, cpu_idx: i64, ticks: i64) -> i64 {
-    if cpu_idx < 0 || cpu_idx >= SMP_MAX_CPUS || ticks < 0 {
+    if !cpu_slot_valid(cpu_idx) || ticks < 0 {
         return -1;
     }
     if s.cpu_online[cpu_idx] == 0 {
@@ -129,13 +138,13 @@ export "C" fn fermix_smp_record_ticks(inout s: SmpState, cpu_idx: i64, ticks: i6
 
 @no_recursion
 export "C" fn fermix_smp_dispatch_task(inout s: SmpState, target_cpu: i64, task_id: u64) -> i64 {
-    if target_cpu < 0 || target_cpu >= SMP_MAX_CPUS || task_id == 0 {
+    if !cpu_slot_valid(target_cpu) || task_id == 0 {
         return -1;
     }
     if s.cpu_online[target_cpu] == 0 {
         return -2;
     }
-    s.xcore_dispatched = s.xcore_dispatched + 1;
+    s.xcore_dispatched += 1;
     return s.xcore_dispatched;
 }
 
@@ -146,14 +155,14 @@ export "C" fn fermix_smp_complete_task(
     task_id: u64,
     payload: u64,
 ) -> i64 {
-    if cpu_idx < 0 || cpu_idx >= SMP_MAX_CPUS || task_id == 0 {
+    if !cpu_slot_valid(cpu_idx) || task_id == 0 {
         return -1;
     }
     if s.cpu_online[cpu_idx] == 0 {
         return -2;
     }
-    s.cpu_sched_tasks[cpu_idx] = s.cpu_sched_tasks[cpu_idx] + 1;
-    s.xcore_completed = s.xcore_completed + 1;
+    s.cpu_sched_tasks[cpu_idx] += 1;
+    s.xcore_completed += 1;
     s.xcore_checksum = mix_checksum(s.xcore_checksum, cpu_idx, task_id, payload);
     return s.xcore_completed;
 }
@@ -196,33 +205,27 @@ export "C" fn fermix_smp_online_cpus(inout s: SmpState) -> i64 {
 }
 
 @no_recursion
-export "C" fn fermix_smp_total_apic_ticks(inout s: SmpState) -> i64 {
+export "C" fn fermix_smp_total_apic_ticks(inout s: SmpState) -> i64
+    where static requires(SMP_MAX_CPUS == 8)
+{
     var total: i64 = 0;
-    var i: i64 = 0;
-    loop(max = 8) {
-        if i >= SMP_MAX_CPUS {
-            break;
-        }
+    for i in 0..SMP_MAX_CPUS {
         if s.cpu_online[i] != 0 {
-            total = total + s.cpu_apic_ticks[i];
+            total += s.cpu_apic_ticks[i];
         }
-        i = i + 1;
     }
     return total;
 }
 
 @no_recursion
-export "C" fn fermix_smp_total_sched_tasks(inout s: SmpState) -> i64 {
+export "C" fn fermix_smp_total_sched_tasks(inout s: SmpState) -> i64
+    where static requires(SMP_MAX_CPUS == 8)
+{
     var total: i64 = 0;
-    var i: i64 = 0;
-    loop(max = 8) {
-        if i >= SMP_MAX_CPUS {
-            break;
-        }
+    for i in 0..SMP_MAX_CPUS {
         if s.cpu_online[i] != 0 {
-            total = total + s.cpu_sched_tasks[i];
+            total += s.cpu_sched_tasks[i];
         }
-        i = i + 1;
     }
     return total;
 }

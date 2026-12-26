@@ -16,41 +16,53 @@ pub resilient struct FrameAllocator {
     base_addr: i64,
 }
 
-fn frame_alloc_init(inout fa: FrameAllocator) {
-    var i: i64 = 0;
-    while i < BITMAP_WORDS {
+fn frame_addr(base_addr: i64, frame_idx: i64) -> i64
+    where requires(frame_idx >= 0), requires(frame_idx < TOTAL_FRAMES)
+{
+    return base_addr + frame_idx * FRAME_SIZE;
+}
+
+fn bit_mask(bit: u64) -> u64
+    where requires(bit < 64)
+{
+    let one: u64 = 1;
+    return one << bit;
+}
+
+fn frame_alloc_init(inout fa: FrameAllocator)
+    where static requires(BITMAP_WORDS * 64 == TOTAL_FRAMES)
+{
+    for i in 0..BITMAP_WORDS {
         fa.words[i] = 0;
-        i = i + 1;
     }
     fa.free_count = TOTAL_FRAMES;
     fa.base_addr = PHYS_POOL_BASE;
 }
 
-fn frame_alloc(inout fa: FrameAllocator) -> i64 {
+fn frame_alloc(inout fa: FrameAllocator) -> i64
+    where static requires(FRAME_SIZE == 0x1000)
+{
     if fa.free_count <= 0 {
         return -1;
     }
-    let one: u64 = 1;
-    var w: i64 = 0;
-    while w < BITMAP_WORDS {
+    for w in 0..BITMAP_WORDS {
         let word = fa.words[w];
-        var b: u64 = 0;
-        while b < 64 {
-            let mask = one << b;
+        for b in 0..64 {
+            let mask = bit_mask(b as u64);
             if (word & mask) == 0 {
                 fa.words[w] = word | mask;
-                fa.free_count = fa.free_count - 1;
-                let frame_idx = w * 64 + (b as i64);
-                return fa.base_addr + frame_idx * FRAME_SIZE;
+                fa.free_count -= 1;
+                let frame_idx = w * 64 + b;
+                return frame_addr(fa.base_addr, frame_idx);
             }
-            b = b + 1;
         }
-        w = w + 1;
     }
     return -1;
 }
 
-fn frame_free(inout fa: FrameAllocator, addr: i64) -> i64 {
+fn frame_free(inout fa: FrameAllocator, addr: i64) -> i64
+    where static requires(FRAME_SIZE == 0x1000)
+{
     if addr < fa.base_addr {
         return -1;
     }
@@ -64,14 +76,13 @@ fn frame_free(inout fa: FrameAllocator, addr: i64) -> i64 {
     }
     let w = frame_idx >> 6;
     let b = (frame_idx & 63) as u64;
-    let one: u64 = 1;
-    let mask = one << b;
+    let mask = bit_mask(b);
     let word = fa.words[w];
     if (word & mask) == 0 {
         return -2; // Double-free detected
     }
     fa.words[w] = word ^ mask;
-    fa.free_count = fa.free_count + 1;
+    fa.free_count += 1;
     return 0;
 }
 
@@ -110,13 +121,11 @@ export "C" fn fermix_kmain() -> i64 {
     }
 
     // 3. Exhaust remaining 253 frames across all 4 bitmap words, verify OOM (-1)
-    var count: i64 = 3;
-    while count < TOTAL_FRAMES {
+    for count in 3..TOTAL_FRAMES {
         let addr = fa.inout.alloc();
         if addr != PHYS_POOL_BASE + count * FRAME_SIZE {
             return -16;
         }
-        count = count + 1;
     }
     if fa.free_count != 0 {
         return -17;
@@ -126,13 +135,11 @@ export "C" fn fermix_kmain() -> i64 {
     }
 
     // 4. Release all 256 frames and confirm clean full recovery
-    var idx: i64 = 0;
-    while idx < TOTAL_FRAMES {
+    for idx in 0..TOTAL_FRAMES {
         let rc = fa.inout.free(PHYS_POOL_BASE + idx * FRAME_SIZE);
         if rc != 0 {
             return -19;
         }
-        idx = idx + 1;
     }
     if fa.free_count != TOTAL_FRAMES {
         return -20;

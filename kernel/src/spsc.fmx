@@ -34,7 +34,15 @@ fn slot_write(inout q: SpscRing64, masked_idx: i64, val: u64)
     q.buf[masked_idx] = val;
 }
 
-fn ring_used(inout q: SpscRing64) -> u64 {
+fn ring_index(cursor: u64) -> i64
+    where static requires(CAP == 64), requires(MASK == 63)
+{
+    return (cursor as i64) & MASK;
+}
+
+fn ring_used(inout q: SpscRing64) -> u64
+    where requires(q.tail >= q.head), requires(q.tail - q.head <= CAP)
+{
     return q.tail - q.head;
 }
 
@@ -51,13 +59,8 @@ export "C" fn spsc_capacity() -> u64 {
 }
 
 export "C" fn spsc_init(inout q: SpscRing64) {
-    var i: i64 = 0;
-    loop(max = 64) {
-        if i >= 64 {
-            break;
-        }
+    for i in 0..64 {
         q.buf[i] = 0;
-        i = i + 1;
     }
     q.head = 0;
     q.tail = 0;
@@ -110,12 +113,12 @@ export "C" fn spsc_push(inout q: SpscRing64, val: u64) -> i64 {
         return ERR_CORRUPT;
     }
     if used == CAP {
-        q.dropped = q.dropped + 1;
+        q.dropped += 1;
         return ERR_FULL;
     }
-    let idx = (q.tail as i64) & MASK;
+    let idx = ring_index(q.tail);
     q.inout.write(idx, val);
-    q.tail = q.tail + 1;
+    q.tail += 1;
     return OK;
 }
 
@@ -127,9 +130,9 @@ export "C" fn spsc_try_pop(inout q: SpscRing64, inout out_val: u64) -> i64 {
     if used == 0 {
         return ERR_EMPTY;
     }
-    let idx = (q.head as i64) & MASK;
+    let idx = ring_index(q.head);
     out_val = q.inout.read(idx);
-    q.head = q.head + 1;
+    q.head += 1;
     return OK;
 }
 
@@ -141,7 +144,7 @@ export "C" fn spsc_peek(inout q: SpscRing64, offset: u64, inout out_val: u64) ->
     if offset >= used {
         return ERR_OOB;
     }
-    let idx = ((q.head + offset) as i64) & MASK;
+    let idx = ring_index(q.head + offset);
     out_val = q.inout.read(idx);
     return OK;
 }
@@ -156,7 +159,7 @@ export "C" fn spsc_self_test() -> i64 {
     if q.inout.try_pop(inout val) != ERR_EMPTY {
         return -11;
     }
-    // Fill all 64 slots
+    // Fill all 64 slots (bounded loop retained as hot-path loop(max = N) contract)
     var i: u64 = 0;
     loop(max = 64) {
         if i >= CAP {
@@ -165,7 +168,7 @@ export "C" fn spsc_self_test() -> i64 {
         if q.inout.push(1000 + i) != OK {
             return -12;
         }
-        i = i + 1;
+        i += 1;
     }
     if q.inout.is_full() != 1 || q.inout.len() != CAP || q.inout.free() != 0 {
         return -13;
@@ -188,49 +191,29 @@ export "C" fn spsc_self_test() -> i64 {
         return -18;
     }
     // Pop 32 items, then push 32 more to force wrap-around across index 0
-    var j: u64 = 0;
-    loop(max = 32) {
-        if j >= 32 {
-            break;
-        }
-        if q.inout.try_pop(inout val) != OK || val != 1000 + j {
+    for j in 0..32 {
+        if q.inout.try_pop(inout val) != OK || val != 1000 + (j as u64) {
             return -19;
         }
-        j = j + 1;
     }
-    var k: u64 = 0;
-    loop(max = 32) {
-        if k >= 32 {
-            break;
-        }
-        if q.inout.push(2000 + k) != OK {
+    for k in 0..32 {
+        if q.inout.push(2000 + (k as u64)) != OK {
             return -20;
         }
-        k = k + 1;
     }
     if q.inout.len() != CAP || q.inout.is_full() != 1 {
         return -21;
     }
     // Drain remaining 32 from first batch + 32 wrapped items
-    var m: u64 = 32;
-    loop(max = 64) {
-        if m >= 64 {
-            break;
-        }
-        if q.inout.try_pop(inout val) != OK || val != 1000 + m {
+    for m in 32..64 {
+        if q.inout.try_pop(inout val) != OK || val != 1000 + (m as u64) {
             return -22;
         }
-        m = m + 1;
     }
-    var n: u64 = 0;
-    loop(max = 32) {
-        if n >= 32 {
-            break;
-        }
-        if q.inout.try_pop(inout val) != OK || val != 2000 + n {
+    for n in 0..32 {
+        if q.inout.try_pop(inout val) != OK || val != 2000 + (n as u64) {
             return -23;
         }
-        n = n + 1;
     }
     if q.inout.is_empty() != 1 || q.inout.try_pop(inout val) != ERR_EMPTY {
         return -24;

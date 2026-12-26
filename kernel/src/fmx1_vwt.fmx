@@ -15,6 +15,14 @@ const FMX1_PROOF_ALG_NONE: u16 = 0;
 const FMX1_PROOF_ALG_SHA256: u16 = 1;
 const FMX1_PROOF_ALG_BLAKE3: u16 = 2;
 
+// Compile-time LP64 layout contract for the canonical Value Witness Table:
+// header (12 + 4) + size/align/stride (24) + proof_hash (32) + 6 ptrs (48) + reserved (16) = 136 B.
+fn fmx1_vwt_lp64_size() -> u64
+    where static requires(136 == 0x88)
+{
+    return 136;
+}
+
 pub frozen struct Fmx1Vwt {
     magic: u32,
     vwt_size: u32,

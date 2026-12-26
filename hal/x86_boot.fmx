@@ -636,7 +636,7 @@ fn cstr_len(addr: usize) -> usize using (FFI) {
         if !(_raw_v7 != 0) {
             break;
         }
-        n = n + 1;
+        n += 1;
     }
     return n;
 }
@@ -647,14 +647,12 @@ fn bytes_eq_str(buf: usize, len: usize, expected: str) -> i32 using (Mem, FFI) {
     if len != elen {
         return 0;
     }
-    var i: usize = 0;
-    while i < len {
+    for i in 0..len {
         let a: u8 = raw(FFI) { hal_mmio_r8(buf + i) };
         let b: u8 = raw(FFI) { hal_mmio_r8(exp_addr + i) };
         if a != b {
             return 0;
         }
-        i = i + 1;
     }
     return 1;
 }
@@ -697,7 +695,7 @@ fn init_k2_pmm_from_multiboot(mb_magic: u32, mb_info_addr: u32) using (Mem, FFI)
         if step < 24 {
             break;
         }
-        cursor = cursor + step;
+        cursor += step;
     }
 
     let kstart: i64 = raw(Mem) { (@ptr_to_int(@ptr_of(__kernel_start[0]))) as i64 };
@@ -716,8 +714,7 @@ fn init_k2_pmm_from_multiboot(mb_magic: u32, mb_info_addr: u32) using (Mem, FFI)
     if (flags & ((1 as u32) << 3)) != 0 && mods_count > 0 && mods_addr != 0 {
         let mod_table_bytes = (mods_count as u64) * 16;
         let _rm: i64 = raw(FFI) { fermix_pmm_reserve_region(pmm_addr, mods_addr as i64, mod_table_bytes as i64) };
-        var i: u32 = 0;
-        while i < mods_count {
+        for i in 0..mods_count {
             let m_ent = (mods_addr as usize) + (i as usize) * 16;
             let mod_start = read_le32(m_ent + 0);
             let mod_end = read_le32(m_ent + 4);
@@ -732,7 +729,6 @@ fn init_k2_pmm_from_multiboot(mb_magic: u32, mb_info_addr: u32) using (Mem, FFI)
                     }
                 }
             }
-            i = i + 1;
         }
     }
 
@@ -788,7 +784,7 @@ fn init_and_verify_k3_vmm() using (Mem, FFI) {
         if _raw_v20 != 0 {
             raw(FFI) { fermix_os_panic("K3 VMM 4K map failed"); }
         }
-        addr = addr + 4096;
+        addr += 4096;
     }
 
     addr = 0x00600000;
@@ -797,7 +793,7 @@ fn init_and_verify_k3_vmm() using (Mem, FFI) {
         if _raw_v21 != 0 {
             raw(FFI) { fermix_os_panic("K3 VMM 2M map failed"); }
         }
-        addr = addr + 0x00200000;
+        addr += 0x00200000;
     }
 
     raw(FFI) {
@@ -883,8 +879,7 @@ fn init_and_verify_k4_heap() using (Mem, FFI) {
     let heap_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_heap[0])) };
     let heap_va_base: i64 = 0x00410000;
 
-    var page: i64 = 0;
-    while page < 4 {
+    for page in 0..4 {
         let pa: i64 = raw(FFI) { fermix_pmm_alloc(pmm_addr) };
         if pa < 0 {
             raw(FFI) { fermix_os_panic("K4 HEAP PMM frame alloc failed"); }
@@ -895,7 +890,6 @@ fn init_and_verify_k4_heap() using (Mem, FFI) {
             raw(FFI) { fermix_os_panic("K4 HEAP VMM map failed"); }
         }
         raw(FFI) { hal_invlpg(va as u64); }
-        page = page + 1;
     }
 
     let rc: i64 = raw(FFI) { fermix_heap_self_test(heap_addr, heap_va_base) };
@@ -1026,8 +1020,7 @@ fn wait_one_pit_tick() using (Mem, FFI) {
 
 export "C" fn kworker_entry(tid: i64) using (Mem, FFI) {
     let sched_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_sched[0])) };
-    var step: i64 = 0;
-    while step < K5_STEPS_PER_WORKER {
+    for step in 0..K5_STEPS_PER_WORKER {
         wait_one_pit_tick();
         raw(FFI) { hal_cli(); }
         let done: i64 = raw(FFI) { fermix_sched_record_work(sched_addr, tid) };
@@ -1036,7 +1029,6 @@ export "C" fn kworker_entry(tid: i64) using (Mem, FFI) {
         }
         kthread_yield_locked();
         raw(FFI) { hal_sti(); }
-        step = step + 1;
     }
 }
 
@@ -1047,19 +1039,19 @@ fn kthread_prepare_stack(tid: i64, entry_addr: u64) using (Mem, Asm, FFI) {
     }
     let stacks_base: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_kthread_stacks[0])) };
     var sp = stacks_base + ((tid as usize) + 1) * K5_STACK_SIZE;
-    sp = sp - 8;
+    sp -= 8;
     raw(FFI) { hal_mmio_w64(sp, tramp_addr); }
-    sp = sp - 8;
+    sp -= 8;
     raw(FFI) { hal_mmio_w64(sp, 0); } // rbp
-    sp = sp - 8;
+    sp -= 8;
     raw(FFI) { hal_mmio_w64(sp, 0); } // rbx
-    sp = sp - 8;
+    sp -= 8;
     raw(FFI) { hal_mmio_w64(sp, entry_addr); } // r12
-    sp = sp - 8;
+    sp -= 8;
     raw(FFI) { hal_mmio_w64(sp, tid as u64); } // r13
-    sp = sp - 8;
+    sp -= 8;
     raw(FFI) { hal_mmio_w64(sp, 0); } // r14
-    sp = sp - 8;
+    sp -= 8;
     raw(FFI) { hal_mmio_w64(sp, 0); } // r15
     raw(Mem) { g_kthread_rsp[tid as usize] = sp as u64; }
 }
@@ -1086,14 +1078,12 @@ fn init_and_verify_k5_sched() using (Mem, Asm, FFI) {
         @asm("leaq kworker_entry(%%rip), %0", out("=r", worker_fn));
     }
 
-    var w: i64 = 1;
-    while w <= K5_NUM_WORKERS {
+    for w in 1..=K5_NUM_WORKERS {
         let tid: i64 = raw(FFI) { fermix_sched_spawn(sched_addr, 1) };
         if tid != w {
             raw(FFI) { fermix_os_panic("K5 SCHED worker spawn failed"); }
         }
         kthread_prepare_stack(tid, worker_fn);
-        w = w + 1;
     }
 
     raw(Mem) {
@@ -1169,9 +1159,8 @@ fn k6_encode_frame(seq: u64) -> u64 {
     return (seq << 32) | tag;
 }
 
-fn k6_mix_checksum(acc: u64, frame: u64) -> u64 {
-    return (acc ^ frame) * 0x100000001B3;
-}
+fn k6_mix_checksum(acc: u64, frame: u64) -> u64 where static requires(0x100000001B3 > 0) =>
+    (acc ^ frame) * 0x100000001B3;
 
 export "C" fn k6_producer_entry(tid: i64) using (Mem, FFI) {
     let ring_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_k6_ring[0])) };
@@ -1186,16 +1175,14 @@ export "C" fn k6_producer_entry(tid: i64) using (Mem, FFI) {
         if slice == 0 {
             count = 64;
         }
-        var i: u64 = 0;
-        while i < count {
+        for i in 0..count {
             let frame = k6_encode_frame(seq);
             let _raw_v31: i64 = raw(FFI) { spsc_push(ring_addr, frame) };
             if _raw_v31 != 0 {
                 raw(FFI) { fermix_os_panic("K6 SPSC producer unexpected push failure"); }
             }
             csum = k6_mix_checksum(csum, frame);
-            seq = seq + 1;
-            i = i + 1;
+            seq += 1;
         }
         if slice == 0 {
             let _raw_v32: i64 = raw(FFI) { spsc_is_full(ring_addr) };
@@ -1203,15 +1190,13 @@ export "C" fn k6_producer_entry(tid: i64) using (Mem, FFI) {
             if _raw_v32 != 1 || _raw_v33 != 0 {
                 raw(FFI) { fermix_os_panic("K6 SPSC expected full ring after initial burst"); }
             }
-            var p: u64 = 0;
-            while p < K6_OVERFLOW_PROBES {
-                let _raw_v34: i64 = raw(FFI) { spsc_push(ring_addr, 0xDEAD0000 + p) };
+            for p in 0..(K6_OVERFLOW_PROBES as i64) {
+                let _raw_v34: i64 = raw(FFI) { spsc_push(ring_addr, 0xDEAD0000 + (p as u64)) };
                 if _raw_v34 != -1 {
                     raw(FFI) { fermix_os_panic("K6 SPSC expected ERR_FULL on overflow probe"); }
                 }
                 let ov: u64 = raw(Mem) { g_k6_overflow_rejected };
                 raw(Mem) { g_k6_overflow_rejected = ov + 1; }
-                p = p + 1;
             }
         }
         raw(Mem) {
@@ -1226,7 +1211,7 @@ export "C" fn k6_producer_entry(tid: i64) using (Mem, FFI) {
         }
         kthread_yield_locked();
         raw(FFI) { hal_sti(); }
-        slice = slice + 1;
+        slice += 1;
     }
 }
 
@@ -1239,8 +1224,7 @@ export "C" fn k6_consumer_entry(tid: i64) using (Mem, FFI) {
     var slice: i64 = 0;
     while slice < K6_SLICES_PER_THREAD {
         wait_one_pit_tick();
-        var i: u64 = 0;
-        while i < 32 {
+        for i in 0..32 {
             var frame: u64 = 0;
             let f_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(frame)) };
             let _raw_v35: i64 = raw(FFI) { spsc_try_pop(ring_addr, f_addr) };
@@ -1251,8 +1235,7 @@ export "C" fn k6_consumer_entry(tid: i64) using (Mem, FFI) {
                 raw(FFI) { fermix_os_panic("K6 SPSC frame sequence/payload mismatch"); }
             }
             csum = k6_mix_checksum(csum, frame);
-            expected_seq = expected_seq + 1;
-            i = i + 1;
+            expected_seq += 1;
         }
         if slice == K6_SLICES_PER_THREAD - 1 {
             var dummy: u64 = 0;
@@ -1277,7 +1260,7 @@ export "C" fn k6_consumer_entry(tid: i64) using (Mem, FFI) {
         }
         kthread_yield_locked();
         raw(FFI) { hal_sti(); }
-        slice = slice + 1;
+        slice += 1;
     }
 }
 
@@ -1407,8 +1390,7 @@ fn init_and_verify_k6_virtio() using (Mem, FFI) {
 
     var found: i32 = 0;
     var vdev: u8 = 0;
-    var dev: u8 = 0;
-    while dev < 32 {
+    for dev in 0..32 {
         let vendor: u16 = raw(FFI) { hal_pci_read16(0, dev, 0, 0x00) };
         let device: u16 = raw(FFI) { hal_pci_read16(0, dev, 0, 0x02) };
         if vendor == 0x1AF4 && device == 0x1042 {
@@ -1416,7 +1398,6 @@ fn init_and_verify_k6_virtio() using (Mem, FFI) {
             vdev = dev;
             break;
         }
-        dev = dev + 1;
     }
     if found == 0 {
         raw(FFI) { fermix_os_panic("K6 VIRTIO modern virtio-blk-pci (1af4:1042) not found on PCI bus 0"); }
@@ -1456,7 +1437,7 @@ fn init_and_verify_k6_virtio() using (Mem, FFI) {
             }
         }
         cap = cap_next;
-        step = step + 1;
+        step += 1;
     }
 
     if common_bar == 0xFF || notify_bar == 0xFF || device_bar == 0xFF ||
@@ -1483,8 +1464,7 @@ fn init_and_verify_k6_virtio() using (Mem, FFI) {
 
     let vmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_vmm[0])) };
     let mmio_va_base: i64 = 0x00420000;
-    var p: u32 = 0;
-    while p < mmio_pages {
+    for p in 0..mmio_pages {
         let va = mmio_va_base + (p as i64) * 4096;
         let pa = (bar_pa + (p as u64) * 4096) as i64;
         let _raw_v40: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, va, pa, 3) };
@@ -1492,7 +1472,6 @@ fn init_and_verify_k6_virtio() using (Mem, FFI) {
             raw(FFI) { fermix_os_panic("K6 VIRTIO VMM MMIO map failed"); }
         }
         raw(FFI) { hal_invlpg(va as u64); }
-        p = p + 1;
     }
 
     let vq_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_virtio_vq_page[0])) };
@@ -1536,7 +1515,7 @@ fn init_and_verify_k6_virtio() using (Mem, FFI) {
             raw(FFI) { fermix_os_panic("K6 VIRTIO->SPSC push failed"); }
         }
         in_csum = k6_mix_checksum(in_csum, w);
-        i = i + 1;
+        i += 1;
     }
     var out_csum: u64 = 0xCBF29CE484222325;
     i = 0;
@@ -1549,7 +1528,7 @@ fn init_and_verify_k6_virtio() using (Mem, FFI) {
             raw(FFI) { fermix_os_panic("K6 VIRTIO->SPSC pop/verify failed"); }
         }
         out_csum = k6_mix_checksum(out_csum, w);
-        i = i + 1;
+        i += 1;
     }
     let _raw_v43: i64 = raw(FFI) { spsc_is_empty(ring_addr) };
     if in_csum != out_csum || _raw_v43 != 1 {
@@ -2596,10 +2575,8 @@ fn init_and_verify_k11_vfs_and_shell() using (Mem, FFI) {
         hal_memzero(v2_addr, 56);
         fermix_drv_v1_init(v1_addr);
     }
-    var p: u64 = 1;
-    while p <= 4 {
+    for p in 1..=4 {
         let _h: u64 = raw(FFI) { fermix_drv_v1_handle(v1_addr, 0x2000 + p) };
-        p = p + 1;
     }
 
     var out_buf: [u8; 512] = @zeroed;
@@ -2672,11 +2649,9 @@ fn init_and_verify_k11_vfs_and_shell() using (Mem, FFI) {
 
 fn acpi_checksum_ok(addr: usize, len: usize) -> i32 using (FFI) {
     var sum: u8 = 0;
-    var i: usize = 0;
-    while i < len {
+    for i in 0..len {
         let b: u8 = raw(FFI) { hal_mmio_r8(addr + i) };
         sum = (sum + b) & 0xFF;
-        i = i + 1;
     }
     if sum == 0 {
         return 1;
@@ -2686,19 +2661,17 @@ fn acpi_checksum_ok(addr: usize, len: usize) -> i32 using (FFI) {
 
 fn acpi_sig_eq(addr: usize, expected: str, n: usize) -> i32 using (Mem, FFI) {
     let exp_addr: usize = raw(Mem) { @ptr_to_int(expected) };
-    var i: usize = 0;
-    while i < n {
+    for i in 0..n {
         let a: u8 = raw(FFI) { hal_mmio_r8(addr + i) };
         let b: u8 = raw(FFI) { hal_mmio_r8(exp_addr + i) };
         if a != b {
             return 0;
         }
-        i = i + 1;
     }
     return 1;
 }
 
-fn acpi_scan_rsdp_range(start: u32, end: u32) -> usize using (Mem, FFI) {
+fn acpi_scan_rsdp_range(start: u32, end: u32) -> usize using (Mem, FFI) where static requires(20 == 0x14) {
     var addr = start;
     while addr + 20 <= end {
         let a = addr as usize;
@@ -2713,7 +2686,7 @@ fn acpi_scan_rsdp_range(start: u32, end: u32) -> usize using (Mem, FFI) {
                 return a;
             }
         }
-        addr = addr + 16;
+        addr += 16;
     }
     return 0;
 }
@@ -2750,8 +2723,7 @@ fn acpi_parse_madt() -> i32 using (Mem, FFI) {
 
     let entry_count = (rsdt_len - 36) / 4;
     var madt: usize = 0;
-    var i: u32 = 0;
-    while i < entry_count {
+    for i in 0..entry_count {
         let tbl_phys = read_le32(rsdt + 36 + (i as usize) * 4);
         if tbl_phys != 0 && tbl_phys < 0x3FF00000 {
             let hdr = tbl_phys as usize;
@@ -2761,7 +2733,6 @@ fn acpi_parse_madt() -> i32 using (Mem, FFI) {
                 break;
             }
         }
-        i = i + 1;
     }
     if madt == 0 {
         return 0;
@@ -2803,7 +2774,7 @@ fn acpi_parse_madt() -> i32 using (Mem, FFI) {
             let ov = read_le64(madt + (off as usize) + 4);
             raw(Mem) { g_madt.lapic_phys = ov; }
         }
-        off = off + (rec_len as u32);
+        off += (rec_len as u32);
     }
 
     let lp: u64 = raw(Mem) { g_madt.lapic_phys };
@@ -2876,13 +2847,11 @@ export "C" fn x86_64_apic_timer_handler() using (Mem, FFI) {
 }
 
 fn lapic_wait_icr_idle() using (FFI) {
-    var i: u32 = 0;
-    while i < 1000000 {
+    for i in 0..1000000 {
         if (lapic_read(0x300) & (1 << 12)) == 0 {
             return;
         }
         raw(FFI) { hal_pause(); }
-        i = i + 1;
     }
 }
 
@@ -2924,8 +2893,7 @@ export "C" fn ap_entry() using (Mem, FFI) {
     let lock_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_smp_lock)) };
     let smp_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_smp[0])) };
 
-    var i: u32 = 0;
-    while i < K12_TASKS_PER_CPU {
+    for i in 0..K12_TASKS_PER_CPU {
         while true {
             let _raw_v9: u32 = raw(FFI) { hal_atomic_load32(wseq_addr) };
             if !(_raw_v9 <= i) {
@@ -2943,7 +2911,6 @@ export "C" fn ap_entry() using (Mem, FFI) {
             hal_spin_unlock(lock_addr);
             hal_atomic_store32(dseq_addr, i + 1);
         }
-        i = i + 1;
     }
 
     let cstage_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_cap_stage)) };
@@ -3048,12 +3015,10 @@ fn init_and_verify_k12_smp() using (Mem, Asm, FFI) {
     if ioapic_ver == 0 || ioapic_max_redir <= 0 || ioapic_max_redir > 240 {
         raw(FFI) { fermix_os_panic("K12 IOAPIC version/max_redir invalid"); }
     }
-    var r: i64 = 0;
-    while r < ioapic_max_redir {
+    for r in 0..ioapic_max_redir {
         let lo_reg = 0x10 + (r as u32) * 2;
         ioapic_write(lo_reg, 0x00010000);
         ioapic_write(lo_reg + 1, 0);
-        r = r + 1;
     }
 
     lapic_enable_local();
@@ -3062,14 +3027,12 @@ fn init_and_verify_k12_smp() using (Mem, Asm, FFI) {
     raw(FFI) { hal_atomic_store32(bsp_id_addr, bsp_id); }
 
     var ap_target_id: i32 = -1;
-    var ci: u32 = 0;
-    while ci < madt.cpu_count {
+    for ci in 0..madt.cpu_count {
         let cid = madt.cpu_lapic_ids[ci as usize] as u32;
         if cid != bsp_id {
             ap_target_id = cid as i32;
             break;
         }
-        ci = ci + 1;
     }
     if ap_target_id < 0 {
         raw(FFI) { fermix_os_panic("K12 MADT did not report an AP CPU (is QEMU running with -smp 2?)"); }
@@ -3161,7 +3124,7 @@ fn init_and_verify_k12_smp() using (Mem, Asm, FFI) {
             break;
         }
         raw(FFI) { hal_pause(); }
-        wait = wait + 1;
+        wait += 1;
     }
     let _raw_v91: u32 = raw(FFI) { hal_atomic_load32(on_addr) };
     if _raw_v91 == 0 {
@@ -3173,7 +3136,7 @@ fn init_and_verify_k12_smp() using (Mem, Asm, FFI) {
                 break;
             }
             raw(FFI) { hal_pause(); }
-            wait = wait + 1;
+            wait += 1;
         }
     }
     let _raw_v93: u32 = raw(FFI) { hal_atomic_load32(on_addr) };
@@ -3194,8 +3157,7 @@ fn init_and_verify_k12_smp() using (Mem, Asm, FFI) {
         raw(FFI) { fermix_os_panic("K12 SmpState register AP failed"); }
     }
 
-    var ti: u32 = 0;
-    while ti < K12_TASKS_PER_CPU {
+    for ti in 0..K12_TASKS_PER_CPU {
         let ap_tid = 100 + (ti as u64);
         let bsp_tid = 200 + (ti as u64);
         let payload = 0x4B313200 + (ti as u64);
@@ -3220,7 +3182,6 @@ fn init_and_verify_k12_smp() using (Mem, Asm, FFI) {
             }
             raw(FFI) { hal_pause(); }
         }
-        ti = ti + 1;
     }
 
     let smpcaps_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_smp_caps[0])) };
@@ -3334,8 +3295,7 @@ fn init_and_verify_k13_virtio_net() using (Mem, FFI) {
 
     var found: i32 = 0;
     var ndev: u8 = 0;
-    var dev: u8 = 0;
-    while dev < 32 {
+    for dev in 0..32 {
         let vendor: u16 = raw(FFI) { hal_pci_read16(0, dev, 0, 0x00) };
         let device: u16 = raw(FFI) { hal_pci_read16(0, dev, 0, 0x02) };
         if vendor == 0x1AF4 && device == 0x1041 {
@@ -3343,7 +3303,6 @@ fn init_and_verify_k13_virtio_net() using (Mem, FFI) {
             ndev = dev;
             break;
         }
-        dev = dev + 1;
     }
     if found == 0 {
         raw(FFI) { fermix_os_panic("K13 VIRTIO-NET modern virtio-net-pci (1af4:1041) not found on PCI bus 0"); }
@@ -3383,7 +3342,7 @@ fn init_and_verify_k13_virtio_net() using (Mem, FFI) {
             }
         }
         cap = cap_next;
-        step = step + 1;
+        step += 1;
     }
 
     if common_bar == 0xFF || notify_bar == 0xFF || device_bar == 0xFF ||
@@ -3410,8 +3369,7 @@ fn init_and_verify_k13_virtio_net() using (Mem, FFI) {
 
     let vmm_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_vmm[0])) };
     let net_mmio_va: i64 = 0x00430000;
-    var p: u32 = 0;
-    while p < mmio_pages {
+    for p in 0..mmio_pages {
         let va = net_mmio_va + (p as i64) * 4096;
         let pa = (bar_pa + (p as u64) * 4096) as i64;
         let _raw_v98: i64 = raw(FFI) { fermix_vmm_map_4k(vmm_addr, va, pa, 3) };
@@ -3419,7 +3377,6 @@ fn init_and_verify_k13_virtio_net() using (Mem, FFI) {
             raw(FFI) { fermix_os_panic("K13 VIRTIO-NET VMM MMIO map failed"); }
         }
         raw(FFI) { hal_invlpg(va as u64); }
-        p = p + 1;
     }
 
     let rx_vq: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_virtio_net_rx_vq[0])) };
@@ -3475,7 +3432,7 @@ fn init_and_verify_k13_virtio_net() using (Mem, FFI) {
             got_arp = 1;
             break;
         }
-        tries = tries + 1;
+        tries += 1;
     }
     let arp_res: u8 = raw(Mem) { g_virtio_net.arp_resolved };
     if got_arp == 0 || arp_res != 1 {
@@ -3508,7 +3465,7 @@ fn init_and_verify_k13_virtio_net() using (Mem, FFI) {
             got_udp = 1;
             break;
         }
-        tries = tries + 1;
+        tries += 1;
     }
     if got_udp == 0 || pay_len < 12 || (pay_off as usize) + (pay_len as usize) > 512 {
         raw(FFI) { fermix_os_panic("K13 UDP/DNS reply RX/checksum verification failed"); }
@@ -3529,14 +3486,12 @@ fn init_and_verify_k13_virtio_net() using (Mem, FFI) {
     }
 
     raw(FFI) { hal_serial_puts("[fermix-os] K13 VIRTIO-NET ok | pci=1af4:1041 mac="); }
-    var m: usize = 0;
-    while m < 6 {
+    for m in 0..6 {
         if m > 0 {
             raw(FFI) { hal_serial_putc(58); } // ':'
         }
         let mb: u8 = raw(Mem) { g_virtio_net.mac[m] };
         raw(FFI) { hal_serial_write_hex8(mb); }
-        m = m + 1;
     }
     let tx_p: u32 = raw(Mem) { g_virtio_net.tx_packets };
     let rx_p: u32 = raw(Mem) { g_virtio_net.rx_packets };
@@ -3651,11 +3606,9 @@ fn init_and_verify_p2_fmxpkg_assets() using (Mem, FFI) {
         hal_serial_write_i64(zh_glyphs as i64);
         hal_serial_puts(" sha256=");
     }
-    var si: usize = 0;
-    while si < 32 {
+    for si in 0..32 {
         let sb: u8 = raw(Mem) { g_assets_sha256[si] };
         raw(FFI) { hal_serial_write_hex8(sb); }
-        si = si + 1;
     }
     raw(FFI) { hal_serial_puts(" ro_cap=1 PASS\n"); }
 }
@@ -3721,8 +3674,7 @@ fn init_and_verify_l1_elf64_exec() using (Mem, FFI) {
     let one64: u64 = 1;
     let nx_bit = one64 << 63;
 
-    var s: i64 = 0;
-    while s < multi.seg_count {
+    for s in 0..multi.seg_count {
         let su = s as usize;
         let seg_va = multi.seg_vaddr[su];
         let seg_off = multi.seg_offset[su];
@@ -3733,8 +3685,7 @@ fn init_and_verify_l1_elf64_exec() using (Mem, FFI) {
             raw(FFI) { fermix_os_panic("L1 EXEC segment VA or W^X perm invalid"); }
         }
         let num_pages = (seg_memsz + 4095) / 4096;
-        var p: u64 = 0;
-        while p < num_pages {
+        for p in 0..num_pages {
             if mapped_count >= 32 {
                 raw(FFI) { fermix_os_panic("L1 EXEC segment page count exceeded"); }
             }
@@ -3743,9 +3694,9 @@ fn init_and_verify_l1_elf64_exec() using (Mem, FFI) {
                 raw(FFI) { fermix_os_panic("L1 EXEC PMM frame alloc failed"); }
             }
             mapped_pas[mapped_count] = pa;
-            mapped_count = mapped_count + 1;
+            mapped_count += 1;
 
-            let page_off = p * 4096;
+            let page_off = (p as u64) * 4096;
             if page_off < seg_filesz {
                 let rem = seg_filesz - page_off;
                 var copy_len: usize = 4096;
@@ -3766,9 +3717,7 @@ fn init_and_verify_l1_elf64_exec() using (Mem, FFI) {
             if (pte & 1) == 0 || (pte & 4) == 0 || ((pte & 2) != 0 && (pte & nx_bit) == 0) {
                 raw(FFI) { fermix_os_panic("L1 EXEC VMM W^X PTE invariant failed"); }
             }
-            p = p + 1;
         }
-        s = s + 1;
     }
 
     let page_mask: u64 = 0xFFFFFFFFFFFFF000;
@@ -3827,10 +3776,8 @@ fn init_and_verify_l1_elf64_exec() using (Mem, FFI) {
     if _raw_v114 != 0 {
         raw(FFI) { fermix_os_panic("L1 EXEC fermix_proc_wait failed"); }
     }
-    var fi: usize = 0;
-    while fi < mapped_count {
+    for fi in 0..mapped_count {
         let _fp: i64 = raw(FFI) { fermix_pmm_free(pmm_addr, mapped_pas[fi]) };
-        fi = fi + 1;
     }
     let _fs: i64 = raw(FFI) { fermix_pmm_free(pmm_addr, stack_pa) };
 

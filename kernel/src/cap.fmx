@@ -36,6 +36,36 @@ const CAP_ERR_FULL: i64 = -5;
 const CAP_ERR_BAD_KIND: i64 = -6;
 const CAP_ERR_PATH_ESCAPE: i64 = -7;
 
+enum CapKind {
+    None = 0,
+    Dir = 1,
+    Net = 2,
+    DrvUpgrade = 3,
+    EphemeralAdmin = 4,
+    Unknown = 5,
+}
+
+enum CapRight {
+    Read = 0,
+    Write = 1,
+    Exec = 2,
+    Delegate = 3,
+    Revoke = 4,
+    Upgrade = 5,
+    Bind = 6,
+}
+
+fn cap_kind_of(val: u32) -> CapKind {
+    return match val {
+        0 => CapKind.None,
+        1 => CapKind.Dir,
+        2 => CapKind.Net,
+        3 => CapKind.DrvUpgrade,
+        4 => CapKind.EphemeralAdmin,
+        _ => CapKind.Unknown,
+    };
+}
+
 // Task Control Block without uid/gid/root: only task_id, domain_kind, and CapTable.
 pub resilient struct CapTable {
     task_id: i64,
@@ -48,21 +78,16 @@ pub resilient struct CapTable {
     generation: [u32; 16],
 }
 
-export "C" fn fermix_cap_table_init(inout tbl: CapTable, task_id: i64, domain_kind: i64) {
+export "C" fn fermix_cap_table_init(inout tbl: CapTable, task_id: i64, domain_kind: i64) where static requires(CAP_MAX_SLOTS == 16) {
     tbl.task_id = task_id;
     tbl.domain_kind = domain_kind;
     tbl.active_count = 0;
-    var i: i64 = 0;
-    loop(max = 16) {
-        if i >= CAP_MAX_SLOTS {
-            break;
-        }
+    for i in 0..CAP_MAX_SLOTS {
         tbl.in_use[i] = 0;
         tbl.kind[i] = CAP_KIND_NONE;
         tbl.obj_id[i] = 0;
         tbl.rights[i] = 0;
         tbl.generation[i] = 1;
-        i = i + 1;
     }
 }
 
@@ -87,16 +112,11 @@ export "C" fn fermix_cap_slot_rights(inout tbl: CapTable, slot: i64) -> u32 {
     return tbl.rights[slot];
 }
 
-fn find_free_slot(inout tbl: CapTable) -> i64 {
-    var i: i64 = 0;
-    loop(max = 16) {
-        if i >= CAP_MAX_SLOTS {
-            break;
-        }
+fn find_free_slot(inout tbl: CapTable) -> i64 where static requires(CAP_MAX_SLOTS == 16) {
+    for i in 0..CAP_MAX_SLOTS {
         if tbl.in_use[i] == 0 {
             return i;
         }
-        i = i + 1;
     }
     return -1;
 }
@@ -107,8 +127,12 @@ export "C" fn fermix_cap_mint(
     kind: u32,
     obj_id: u64,
     rights: u32
-) -> i64 {
-    if kind == CAP_KIND_NONE {
+) -> i64 where static requires(CAP_MAX_SLOTS == 16) {
+    let bad_kind: bool = match cap_kind_of(kind) {
+        CapKind.None => true,
+        _ => false,
+    };
+    if bad_kind {
         return CAP_ERR_BAD_KIND;
     }
     let slot = tbl.inout.free_slot();
@@ -119,7 +143,7 @@ export "C" fn fermix_cap_mint(
     tbl.kind[slot] = kind;
     tbl.obj_id[slot] = obj_id;
     tbl.rights[slot] = rights;
-    tbl.active_count = tbl.active_count + 1;
+    tbl.active_count += 1;
     return slot;
 }
 
@@ -144,7 +168,10 @@ export "C" fn fermix_cap_check(
     if expected_kind != CAP_KIND_NONE && tbl.kind[slot] != expected_kind {
         return CAP_ERR_BAD_KIND;
     }
-    if (tbl.rights[slot] & req_rights) != req_rights {
+    let have: BitSet[CapRight, u32] = BitSet.[CapRight, u32].from_raw(tbl.rights[slot]);
+    let req: BitSet[CapRight, u32] = BitSet.[CapRight, u32].from_raw(req_rights);
+    let missing: BitSet[CapRight, u32] = req.diff(have);
+    if !missing.is_empty() {
         return CAP_ERR_DENIED;
     }
     return CAP_OK;
@@ -164,8 +191,10 @@ export "C" fn fermix_cap_attenuate(
     if tbl.in_use[parent_slot] == 0 || tbl.generation[parent_slot] != parent_gen {
         return CAP_ERR_REVOKED;
     }
-    let parent_r = tbl.rights[parent_slot];
-    if (new_rights & parent_r) != new_rights {
+    let parent_bits: BitSet[CapRight, u32] = BitSet.[CapRight, u32].from_raw(tbl.rights[parent_slot]);
+    let new_bits: BitSet[CapRight, u32] = BitSet.[CapRight, u32].from_raw(new_rights);
+    let extra: BitSet[CapRight, u32] = new_bits.diff(parent_bits);
+    if !extra.is_empty() {
         return CAP_ERR_AMPLIFY;
     }
     let child_slot = tbl.inout.free_slot();
@@ -176,7 +205,7 @@ export "C" fn fermix_cap_attenuate(
     tbl.kind[child_slot] = tbl.kind[parent_slot];
     tbl.obj_id[child_slot] = tbl.obj_id[parent_slot];
     tbl.rights[child_slot] = new_rights;
-    tbl.active_count = tbl.active_count + 1;
+    tbl.active_count += 1;
     return child_slot;
 }
 
@@ -195,11 +224,13 @@ export "C" fn fermix_cap_delegate_sink(
     if src.in_use[src_slot] == 0 || src.generation[src_slot] != src_gen {
         return CAP_ERR_REVOKED;
     }
-    let cur_r = src.rights[src_slot];
-    if (cur_r & RIGHT_DELEGATE) == 0 {
+    let cur_bits: BitSet[CapRight, u32] = BitSet.[CapRight, u32].from_raw(src.rights[src_slot]);
+    if !cur_bits.contains(CapRight.Delegate) {
         return CAP_ERR_DENIED;
     }
-    if (attenuated_rights & cur_r) != attenuated_rights {
+    let att_bits: BitSet[CapRight, u32] = BitSet.[CapRight, u32].from_raw(attenuated_rights);
+    let extra: BitSet[CapRight, u32] = att_bits.diff(cur_bits);
+    if !extra.is_empty() {
         return CAP_ERR_AMPLIFY;
     }
     let dst_slot = dst.inout.free_slot();
@@ -210,15 +241,15 @@ export "C" fn fermix_cap_delegate_sink(
     dst.kind[dst_slot] = src.kind[src_slot];
     dst.obj_id[dst_slot] = src.obj_id[src_slot];
     dst.rights[dst_slot] = attenuated_rights;
-    dst.active_count = dst.active_count + 1;
+    dst.active_count += 1;
 
     // Move semantics (sink): revoke & clear source slot immediately.
     src.in_use[src_slot] = 0;
     src.kind[src_slot] = CAP_KIND_NONE;
     src.obj_id[src_slot] = 0;
     src.rights[src_slot] = 0;
-    src.generation[src_slot] = src.generation[src_slot] + 1;
-    src.active_count = src.active_count - 1;
+    src.generation[src_slot] += 1;
+    src.active_count -= 1;
     return dst_slot;
 }
 
@@ -234,8 +265,8 @@ export "C" fn fermix_cap_revoke(inout tbl: CapTable, slot: i64) -> i64 {
     tbl.kind[slot] = CAP_KIND_NONE;
     tbl.obj_id[slot] = 0;
     tbl.rights[slot] = 0;
-    tbl.generation[slot] = tbl.generation[slot] + 1;
-    tbl.active_count = tbl.active_count - 1;
+    tbl.generation[slot] += 1;
+    tbl.active_count -= 1;
     return CAP_OK;
 }
 
@@ -246,7 +277,7 @@ pub resilient struct DirPathBuf {
 
 // C2 DirCap path confinement: aligned with vfs.fmx/filer.fmx, rejects leading/trailing `/`,
 // empty or `.`/`..` segments, control characters (`ch < 32`), and `\`.
-export "C" fn fermix_cap_dir_path_safe(inout p: DirPathBuf) -> i64 {
+export "C" fn fermix_cap_dir_path_safe(inout p: DirPathBuf) -> i64 where static requires(32 == 0x20) {
     let len = p.len;
     if len <= 0 || len > 32 {
         return CAP_ERR_PATH_ESCAPE;
@@ -277,7 +308,7 @@ export "C" fn fermix_cap_dir_path_safe(inout p: DirPathBuf) -> i64 {
             }
             seg_start = i + 1;
         }
-        i = i + 1;
+        i += 1;
     }
     let final_len = len - seg_start;
     if final_len == 0 {

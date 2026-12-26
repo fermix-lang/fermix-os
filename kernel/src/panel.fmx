@@ -28,6 +28,13 @@ const PANEL_HIT_TAB_BASE: i64 = 200;
 const PANEL_HIT_TELEMETRY: i64 = 300;
 const PANEL_HIT_CLOCK: i64 = 400;
 
+// USB / HID readiness bits evaluated via zero-cost BitSet.
+enum PanelHidBit {
+    Usb = 0,
+    Mouse = 1,
+    Keyboard = 2,
+}
+
 // Top-bar panel geometry aligned with `fb.fmx` (30px logical, HiDPI auto-scaled).
 pub resilient struct FbPanelLayout {
     screen_w: i64,
@@ -92,7 +99,9 @@ pub resilient struct PanelState {
 }
 
 @no_recursion
-fn calc_panel_scale(screen_w: i64, screen_h: i64) -> i64 {
+fn calc_panel_scale(screen_w: i64, screen_h: i64) -> i64
+    where requires(screen_w >= 0), requires(screen_h >= 0)
+{
     if screen_w >= 1920 && screen_h >= 1080 {
         return 2;
     }
@@ -105,7 +114,9 @@ export "C" fn fermix_panel_compute_layout(
     screen_w: i64,
     screen_h: i64,
     scale_override: i64,
-) -> i64 {
+) -> i64
+    where static requires(PANEL_LAUNCHER_COUNT == 4), requires(PANEL_LOGICAL_H == 30)
+{
     if screen_w < 640 || screen_h < 480 {
         return -1;
     }
@@ -131,28 +142,28 @@ export "C" fn fermix_panel_compute_layout(
     lay.launcher_y[0] = btn_y;
     lay.launcher_w[0] = w0;
     lay.launcher_h[0] = btn_h;
-    cur_x = cur_x + w0 + gap;
+    cur_x += w0 + gap;
 
     let w1 = 52 * sc;
     lay.launcher_x[1] = cur_x;
     lay.launcher_y[1] = btn_y;
     lay.launcher_w[1] = w1;
     lay.launcher_h[1] = btn_h;
-    cur_x = cur_x + w1 + gap;
+    cur_x += w1 + gap;
 
     let w2 = 64 * sc;
     lay.launcher_x[2] = cur_x;
     lay.launcher_y[2] = btn_y;
     lay.launcher_w[2] = w2;
     lay.launcher_h[2] = btn_h;
-    cur_x = cur_x + w2 + gap;
+    cur_x += w2 + gap;
 
     let w3 = 56 * sc;
     lay.launcher_x[3] = cur_x;
     lay.launcher_y[3] = btn_y;
     lay.launcher_w[3] = w3;
     lay.launcher_h[3] = btn_h;
-    cur_x = cur_x + w3 + (10 * sc);
+    cur_x += w3 + (10 * sc);
 
     // Right side: [Telemetry: 4P+4LPE | RAM | USB/HID] [Clock HH:MM:SS]
     lay.clock_w = 72 * sc;
@@ -175,18 +186,17 @@ export "C" fn fermix_panel_init(
     screen_w: i64,
     screen_h: i64,
     scale_override: i64,
-) -> i64 {
+) -> i64
+    where static requires(PANEL_MAX_TABS == 8), requires(PANEL_LAUNCHER_COUNT == 4),
+        requires(PANEL_LOGICAL_H == 30)
+{
     let rc = p.layout.inout.compute_layout(screen_w, screen_h, scale_override);
     if rc != 0 {
         return rc;
     }
     p.tab_count = 0;
     p.active_tab_slot = -1;
-    var i: i64 = 0;
-    loop(max = 8) {
-        if i >= PANEL_MAX_TABS {
-            break;
-        }
+    for i in 0..PANEL_MAX_TABS {
         p.tab_used[i] = 0;
         p.tab_win_id[i] = 0;
         p.tab_app_kind[i] = 0;
@@ -194,7 +204,6 @@ export "C" fn fermix_panel_init(
         p.tab_minimized[i] = 0;
         p.tab_x[i] = 0;
         p.tab_w[i] = 0;
-        i = i + 1;
     }
     p.p_cores = 4;
     p.lpe_cores = 4;
@@ -219,15 +228,13 @@ export "C" fn fermix_panel_init(
 export "C" fn panel_sync_windows(
     inout p: PanelState,
     inout snap: PanelWindowSnapshot,
-) -> i64 {
+) -> i64
+    where static requires(PANEL_MAX_TABS == 8)
+{
     var count: i64 = 0;
     p.active_tab_slot = -1;
 
-    var i: i64 = 0;
-    loop(max = 8) {
-        if i >= PANEL_MAX_TABS {
-            break;
-        }
+    for i in 0..PANEL_MAX_TABS {
         if snap.win_used[i] != 0 {
             p.tab_used[i] = 1;
             p.tab_win_id[i] = snap.win_id[i];
@@ -239,7 +246,7 @@ export "C" fn panel_sync_windows(
             } else {
                 p.tab_focused[i] = 0;
             }
-            count = count + 1;
+            count += 1;
         } else {
             p.tab_used[i] = 0;
             p.tab_win_id[i] = 0;
@@ -249,7 +256,6 @@ export "C" fn panel_sync_windows(
             p.tab_x[i] = 0;
             p.tab_w[i] = 0;
         }
-        i = i + 1;
     }
 
     p.tab_count = count;
@@ -270,11 +276,7 @@ export "C" fn panel_sync_windows(
             tab_w = 24 * sc;
         }
         var cur_x = p.layout.tabs_start_x;
-        var k: i64 = 0;
-        loop(max = 8) {
-            if k >= PANEL_MAX_TABS {
-                break;
-            }
+        for k in 0..PANEL_MAX_TABS {
             if p.tab_used[k] != 0 {
                 p.tab_x[k] = cur_x;
                 if cur_x + tab_w <= p.layout.tabs_end_x {
@@ -284,9 +286,8 @@ export "C" fn panel_sync_windows(
                 } else {
                     p.tab_w[k] = 0;
                 }
-                cur_x = cur_x + tab_w + gap;
+                cur_x += tab_w + gap;
             }
-            k = k + 1;
         }
     }
 
@@ -336,17 +337,27 @@ export "C" fn panel_update_telemetry(
     p.lpe_load_pct = ll;
     p.ram_used_mb = rused;
     p.ram_total_mb = ram_total_mb;
+    var ready: BitSet[PanelHidBit, u8] = BitSet.[PanelHidBit, u8].empty();
     if usb_ready != 0 {
+        ready.inout.insert(PanelHidBit.Usb);
+    }
+    if hid_mouse_ok != 0 {
+        ready.inout.insert(PanelHidBit.Mouse);
+    }
+    if hid_kbd_ok != 0 {
+        ready.inout.insert(PanelHidBit.Keyboard);
+    }
+    if ready.contains(PanelHidBit.Usb) {
         p.usb_ready = 1;
     } else {
         p.usb_ready = 0;
     }
-    if hid_mouse_ok != 0 {
+    if ready.contains(PanelHidBit.Mouse) {
         p.hid_mouse_ok = 1;
     } else {
         p.hid_mouse_ok = 0;
     }
-    if hid_kbd_ok != 0 {
+    if ready.contains(PanelHidBit.Keyboard) {
         p.hid_kbd_ok = 1;
     } else {
         p.hid_kbd_ok = 0;
@@ -365,7 +376,7 @@ export "C" fn fermix_panel_tick_clock(
     if ticks_per_sec == 0 {
         return -1;
     }
-    p.clock_ticks = p.clock_ticks + delta_ticks;
+    p.clock_ticks += delta_ticks;
     let total_sec = p.clock_ticks / ticks_per_sec;
     let sec = (total_sec % 60) as i64;
     let min = ((total_sec / 60) % 60) as i64;
@@ -382,7 +393,9 @@ export "C" fn fermix_panel_tick_clock(
 // Hit-test pointer coordinates (px, py) against launcher slots, window tabs,
 // telemetry strip, and clock.
 @no_recursion
-export "C" fn panel_hit_test(inout p: PanelState, px: i64, py: i64) -> i64 {
+export "C" fn panel_hit_test(inout p: PanelState, px: i64, py: i64) -> i64
+    where static requires(PANEL_LAUNCHER_COUNT == 4), requires(PANEL_MAX_TABS == 8)
+{
     if px < 0 || px >= p.layout.screen_w {
         p.last_hit_code = PANEL_HIT_NONE;
         return PANEL_HIT_NONE;
@@ -407,18 +420,14 @@ export "C" fn panel_hit_test(inout p: PanelState, px: i64, py: i64) -> i64 {
             p.last_hit_code = code;
             return code;
         }
-        i = i + 1;
+        i += 1;
     }
 
     // 2. Check synced active window task tabs (up to 8)
     let tab_y = 4 * p.layout.scale;
     let tab_h = 22 * p.layout.scale;
     if py >= tab_y && py < tab_y + tab_h {
-        var t: i64 = 0;
-        loop(max = 8) {
-            if t >= PANEL_MAX_TABS {
-                break;
-            }
+        for t in 0..PANEL_MAX_TABS {
             if p.tab_used[t] != 0 && p.tab_w[t] > 0 {
                 let tx = p.tab_x[t];
                 let tw = p.tab_w[t];
@@ -428,7 +437,6 @@ export "C" fn panel_hit_test(inout p: PanelState, px: i64, py: i64) -> i64 {
                     return code;
                 }
             }
-            t = t + 1;
         }
     }
 
@@ -450,7 +458,12 @@ export "C" fn panel_hit_test(inout p: PanelState, px: i64, py: i64) -> i64 {
 
 // Deterministic pure-Fermix self-test for Mini-Xfce D2 panel service.
 @no_recursion
-export "C" fn fermix_panel_self_test() -> i64 {
+export "C" fn fermix_panel_self_test() -> i64
+    where static requires(PANEL_LOGICAL_H == 30), requires(PANEL_LAUNCHER_COUNT == 4),
+        requires(PANEL_MAX_TABS == 8), requires(PANEL_APP_TERMINAL == 0), requires(PANEL_APP_FILER == 1),
+        requires(PANEL_APP_SYSMON == 2), requires(PANEL_APP_REBOOT == 3), requires(PANEL_HIT_NONE == 0),
+        requires(PANEL_HIT_LAUNCHER_BASE == 100), requires(PANEL_HIT_TAB_BASE == 200)
+{
     // 1. HiDPI 2880x1800 layout (2x scale -> 60px top panel)
     var p: PanelState = @zeroed();
     if p.inout.init(2880, 1800, 0) != 0 {
@@ -556,16 +569,11 @@ export "C" fn fermix_panel_self_test() -> i64 {
     var full_snap: PanelWindowSnapshot = @zeroed();
     full_snap.win_count = 8;
     full_snap.focused_slot = 7;
-    var s: i64 = 0;
-    loop(max = 8) {
-        if s >= PANEL_MAX_TABS {
-            break;
-        }
+    for s in 0..PANEL_MAX_TABS {
         full_snap.win_used[s] = 1;
         full_snap.win_id[s] = 200 + s;
         full_snap.win_app_kind[s] = s % 4;
         full_snap.win_minimized[s] = 0;
-        s = s + 1;
     }
     if p1x.inout.sync_windows(inout full_snap) != 8 || p1x.active_tab_slot != 7 {
         return -30;

@@ -30,7 +30,9 @@ export "C" fn fermix_desktop_init(
     fb_stride: i64,
     fb_fmt: u32,
     scale: i64,
-) {
+)
+where static requires(FB_FMT_RGBX == 0), requires(FB_FMT_BGRX == 1)
+{
     ctx.fb_w = fb_w;
     ctx.fb_h = fb_h;
     ctx.fb_stride = fb_stride;
@@ -71,7 +73,9 @@ export "C" fn fermix_desktop_present_rect(
     y0_in: i64,
     x1_in: i64,
     y1_in: i64,
-) -> i64 {
+) -> i64
+where requires(ctx.fb_w >= 0), requires(ctx.fb_h >= 0)
+{
     let vlen = vram.len as i64;
     let blen = backbuf.len as i64;
     if vlen <= 0 || blen <= 0 || ctx.fb_stride <= 0 {
@@ -173,15 +177,11 @@ export "C" fn fermix_desktop_cursor_restore(inout ctx: DesktopCtx, inout fb: [u3
         return;
     }
     let fblen = fb.len as i64;
-    var dy: i64 = 0;
-    loop(max = 36) {
-        if dy >= ch { break; }
+    for dy in 0..ch {
         let py = ctx.cursor_saved_y + dy;
         if py >= 0 && py < ctx.fb_h {
             let row_base = py * ctx.fb_stride;
-            var dx: i64 = 0;
-            loop(max = 24) {
-                if dx >= cw { break; }
+            for dx in 0..cw {
                 let px = ctx.cursor_saved_x + dx;
                 if px >= 0 && px < ctx.fb_w {
                     let fb_idx = row_base + px;
@@ -190,10 +190,8 @@ export "C" fn fermix_desktop_cursor_restore(inout ctx: DesktopCtx, inout fb: [u3
                         fb[fb_idx] = ctx.cursor_bg[bg_idx];
                     }
                 }
-                dx = dx + 1;
             }
         }
-        dy = dy + 1;
     }
     let saved_x = ctx.cursor_saved_x;
     let saved_y = ctx.cursor_saved_y;
@@ -221,13 +219,9 @@ export "C" fn fermix_desktop_cursor_draw(inout ctx: DesktopCtx, inout fb: [u32],
     ctx.cursor_x = cx;
     ctx.cursor_y = cy;
 
-    var dy: i64 = 0;
-    loop(max = 36) {
-        if dy >= ch { break; }
+    for dy in 0..ch {
         let py = cy + dy;
-        var dx: i64 = 0;
-        loop(max = 24) {
-            if dx >= cw { break; }
+        for dx in 0..cw {
             let px = cx + dx;
             var saved: u32 = 0;
             var in_bounds: i64 = 0;
@@ -244,9 +238,7 @@ export "C" fn fermix_desktop_cursor_draw(inout ctx: DesktopCtx, inout fb: [u32],
             if k != 0 && in_bounds == 1 && fb_idx >= 0 && fb_idx < fblen {
                 if k == 1 { fb[fb_idx] = col_border; } else { fb[fb_idx] = col_fill; }
             }
-            dx = dx + 1;
         }
-        dy = dy + 1;
     }
     ctx.inout.dirty(cx, cy, cw, ch);
     ctx.cursor_drawn = 1;
@@ -290,9 +282,8 @@ export "C" fn fermix_desktop_render_wallpaper(
     var wh_safe: i64 = 1;
     if work_h > 0 { wh_safe = work_h; }
 
-    var py = ry0;
-    loop(max = 4096) {
-        if py >= ry1 { break; }
+    for row in 0..(ry1 - ry0) {
+        let py = ry0 + row;
         let t = (py * 256) / wh_safe;
         let vr = 24 - (6 * t) / 256;
         let vg = 32 - (8 * t) / 256;
@@ -320,7 +311,6 @@ export "C" fn fermix_desktop_render_wallpaper(
                 }
             }
         }
-        py = py + 1;
     }
 
     // Centered circular green-accent watermark
@@ -349,9 +339,9 @@ export "C" fn fermix_desktop_render_wallpaper(
         let wspan = wx1 - wx0;
 
         if wspan > 0 && wy1 > wy0 {
-            var rpy = wy0;
-            loop(max = 512) {
-                if rpy >= wy1 { break; }
+            let wh_span = wy1 - wy0;
+            for row in 0..wh_span {
+                let rpy = wy0 + row;
                 let dy = rpy - cy;
                 let dy2 = dy * dy;
                 let base = rpy * ctx.fb_stride + wx0;
@@ -366,7 +356,6 @@ export "C" fn fermix_desktop_render_wallpaper(
                         }
                     }
                 }
-                rpy = rpy + 1;
             }
         }
 
@@ -472,17 +461,13 @@ export "C" fn fermix_desktop_draw_boot_splash(
         fill_rounded_rect(inout ctx, inout fb, card_x, card_y, card_w, card_h, 5 * sc, 0x1E2523);
         fill_rect(inout ctx, inout fb, card_x, card_y, card_w, 4 * sc, MINT_ACCENT_GREEN);
 
-        let title: [u8; 9] = [70, 69, 82, 77, 73, 88, 32, 79, 83]; // "FERMIX OS"
+        let title: [u8; 9] = b"FERMIX OS";
         let title_sc = sc * 2;
         let tw = measure_utf8(ctx, aa_blob, title, 9, title_sc);
         let _x1 = draw_utf8(inout ctx, inout fb, aa_blob, card_x + (card_w - tw) / 2, card_y + 24 * sc, title, 9, MINT_TEXT_PRIMARY, title_sc);
 
         // "Linux Mint Cinnamon (Mint-Y-Dark)  |  UEFI Live"
-        let sub: [u8; 47] = [
-            76, 105, 110, 117, 120, 32, 77, 105, 110, 116, 32, 67, 105, 110, 110, 97,
-            109, 111, 110, 32, 40, 77, 105, 110, 116, 45, 89, 45, 68, 97, 114, 107,
-            41, 32, 32, 124, 32, 32, 85, 69, 70, 73, 32, 76, 105, 118, 101,
-        ];
+        let sub: [u8; 47] = b"Linux Mint Cinnamon (Mint-Y-Dark)  |  UEFI Live";
         let sw = measure_utf8(ctx, aa_blob, sub, 47, sc);
         let _x2 = draw_utf8(inout ctx, inout fb, aa_blob, card_x + (card_w - sw) / 2, card_y + 68 * sc, sub, 47, MINT_ACCENT_BRIGHT, sc);
 
@@ -548,11 +533,8 @@ export "C" fn fermix_desktop_start_menu_rect(inout ctx: DesktopCtx, inout out_r:
     let mh = 296 * sc;
     let mx = 4 * sc;
     let my = panel_y(ctx) - mh - 4 * sc;
-    out_r.x0 = mx;
-    out_r.y0 = my;
-    out_r.x1 = mx + mw;
-    out_r.y1 = my + mh;
-    out_r.non_empty = 1;
+    let r = DesktopRect.{ x0: mx, y0: my, x1: mx + mw, y1: my + mh, non_empty: 1 };
+    out_r = r;
 }
 
 @no_recursion
@@ -584,7 +566,7 @@ export "C" fn fermix_desktop_render_panel(
         fill_rect(inout ctx, inout fb, 4 * sc, py + ph - 3 * sc, 88 * sc, 3 * sc, MINT_ACCENT_BRIGHT);
     }
     fill_circle(inout ctx, inout fb, 22 * sc, py + ph / 2, 11 * sc, MINT_ACCENT_BADGE);
-    let lbl_m: [u8; 1] = [77]; // "M"
+    let lbl_m: [u8; 1] = b"M";
     let mw_ch = measure_utf8(ctx, aa_blob, lbl_m, 1, sc);
     let _x0 = draw_utf8(inout ctx, inout fb, aa_blob, 22 * sc - mw_ch / 2, py + 11 * sc, lbl_m, 1, 0xFFFFFF, sc);
     let lbl_menu: [u8; 6] = [0xE8, 0x8F, 0x9C, 0xE5, 0x8D, 0x95]; // "菜单"
@@ -595,9 +577,7 @@ export "C" fn fermix_desktop_render_panel(
 
     // 2. Pinned Quick Launchers (buttons 1, 2, 3)
     let ql_x = 102 * sc;
-    var qi: i64 = 0;
-    loop(max = 3) {
-        if qi >= 3 { break; }
+    for qi in 0..3 {
         let bx = ql_x + qi * 40 * sc;
         let by = py + 4 * sc;
         if ctx.hovered_btn == qi + 1 {
@@ -613,7 +593,6 @@ export "C" fn fermix_desktop_render_panel(
         } else {
             draw_icon_monitor(inout ctx, inout fb, ix, iy, isz);
         }
-        qi = qi + 1;
     }
 
     let div2_x = ql_x + 3 * 40 * sc + 4 * sc;
@@ -626,9 +605,7 @@ export "C" fn fermix_desktop_render_panel(
     let lbl_files: [u8; 15] = [0xE6, 0x96, 0x87, 0xE4, 0xBB, 0xB6, 0xE7, 0xAE, 0xA1, 0xE7, 0x90, 0x86, 0xE5, 0x99, 0xA8]; // "文件管理器"
     let lbl_mon: [u8; 15] = [0xE7, 0xB3, 0xBB, 0xE7, 0xBB, 0x9F, 0xE7, 0x9B, 0x91, 0xE8, 0xA7, 0x86, 0xE5, 0x99, 0xA8]; // "系统监视器"
 
-    var ti: i64 = 0;
-    loop(max = 3) {
-        if ti >= 3 { break; }
+    for ti in 0..3 {
         if snap.tab_used[ti] != 0 {
             var focused: i64 = 0;
             if snap.tab_focused[ti] != 0 && snap.tab_visible[ti] != 0 { focused = 1; }
@@ -662,7 +639,6 @@ export "C" fn fermix_desktop_render_panel(
             }
             tx = tx + tw + 4 * sc;
         }
-        ti = ti + 1;
     }
 
     // 4. System Tray (Bottom-Right): Power | Clock | CPU/RAM | USB
@@ -690,10 +666,10 @@ export "C" fn fermix_desktop_render_panel(
     var sbuf: FmtBuf = @zeroed();
     if snap.p_cores > 0 || snap.lpe_cores > 0 {
         sbuf.inout.put_u64(snap.p_cores as u64);
-        let p_plus: [u8; 2] = [80, 43]; // "P+"
+        let p_plus: [u8; 2] = b"P+";
         fmt_puts(inout sbuf, p_plus);
         sbuf.inout.put_u64(snap.lpe_cores as u64);
-        let lpe_s: [u8; 3] = [76, 80, 69]; // "LPE"
+        let lpe_s: [u8; 3] = b"LPE";
         fmt_puts(inout sbuf, lpe_s);
     } else {
         sbuf.inout.put_u64(snap.online_cpus as u64);
@@ -704,10 +680,10 @@ export "C" fn fermix_desktop_render_panel(
     fmt_puts(inout sbuf, sep);
     if snap.ram_total_mb > 0 {
         sbuf.inout.put_u64(snap.ram_total_mb as u64);
-        let mb_s: [u8; 2] = [77, 66]; // "MB"
+        let mb_s: [u8; 2] = b"MB";
         fmt_puts(inout sbuf, mb_s);
     } else {
-        let ram_s: [u8; 3] = [82, 65, 77]; // "RAM"
+        let ram_s: [u8; 3] = b"RAM";
         fmt_puts(inout sbuf, ram_s);
     }
     rx = rx - 16 * sc;
@@ -717,7 +693,7 @@ export "C" fn fermix_desktop_render_panel(
 
     // USB indicator
     var ubuf: FmtBuf = @zeroed();
-    let usb_pfx: [u8; 4] = [85, 83, 66, 32]; // "USB "
+    let usb_pfx: [u8; 4] = b"USB ";
     fmt_puts(inout ubuf, usb_pfx);
     if snap.usb_mouse_bound != 0 && snap.usb_kbd_bound != 0 {
         let ok_s: [u8; 6] = [0xE5, 0xB0, 0xB1, 0xE7, 0xBB, 0xAA]; // "就绪"
@@ -772,9 +748,7 @@ export "C" fn fermix_desktop_render_start_menu(inout ctx: DesktopCtx, inout fb: 
     fill_rect(inout ctx, inout fb, mx + sc, my + sc, rail_w - sc, mh - 2 * sc, 0x232323);
     fill_rect(inout ctx, inout fb, mx + rail_w, my + sc, sc, mh - 2 * sc, MINT_PANEL_BORDER);
 
-    var fi: i64 = 0;
-    loop(max = 4) {
-        if fi >= 4 { break; }
+    for fi in 0..4 {
         var fy = my + mh - 50 * sc;
         if fi < 3 { fy = my + 14 * sc + fi * 48 * sc; }
         let fx = mx + 8 * sc;
@@ -792,7 +766,6 @@ export "C" fn fermix_desktop_render_start_menu(inout ctx: DesktopCtx, inout fb: 
         } else {
             draw_icon_power(inout ctx, inout fb, fx + 9 * sc, fy + 9 * sc, 22 * sc, MINT_ERR_CORAL);
         }
-        fi = fi + 1;
     }
 
     let rx = mx + rail_w + 12 * sc;
@@ -811,11 +784,9 @@ export "C" fn fermix_desktop_render_start_menu(inout ctx: DesktopCtx, inout fb: 
     let a3: [u8; 20] = [0xE7, 0xA1, 0xAC, 0xE4, 0xBB, 0xB6, 0xE4, 0xB8, 0x8E, 32, 85, 83, 66, 32, 0xE8, 0xAF, 0x8A, 0xE6, 0x96, 0xAD];
     let a4: [u8; 19] = [0xE9, 0x87, 0x8D, 0xE5, 0x90, 0xAF, 0xE7, 0xB3, 0xBB, 0xE7, 0xBB, 0x9F, 32, 82, 101, 98, 111, 111, 116];
 
-    var ry = my + 48 * sc;
     let row_h = 44 * sc;
-    var ai: i64 = 0;
-    loop(max = 5) {
-        if ai >= 5 { break; }
+    for ai in 0..5 {
+        let ry = my + 48 * sc + ai * row_h;
         var hov: i64 = 0;
         if ctx.start_menu_hover == ai { hov = 1; }
         if hov != 0 {
@@ -844,8 +815,6 @@ export "C" fn fermix_desktop_render_start_menu(inout ctx: DesktopCtx, inout fb: 
             draw_icon_power(inout ctx, inout fb, rx + 4 * sc, iy, 18 * sc, MINT_ERR_CORAL);
             let _xa = draw_utf8(inout ctx, inout fb, aa_blob, rx + 30 * sc, ry + 11 * sc, a4, 19, fg, sc);
         }
-        ry = ry + row_h;
-        ai = ai + 1;
     }
 }
 
@@ -867,28 +836,21 @@ export "C" fn fermix_desktop_hit_test_start_menu(inout ctx: DesktopCtx, px: i64,
     let rail_w = 56 * sc;
     let mh = mr.y1 - mr.y0;
     if px < mr.x0 + rail_w {
-        var i: i64 = 0;
-        loop(max = 4) {
-            if i >= 4 { break; }
+        for i in 0..4 {
             var fy = mr.y0 + mh - 50 * sc;
             if i < 3 { fy = mr.y0 + 14 * sc + i * 48 * sc; }
             if py >= fy && py < fy + 40 * sc {
                 return 10 + i;
             }
-            i = i + 1;
         }
         return -1;
     }
-    var ry = mr.y0 + 48 * sc;
     let row_h = 44 * sc;
-    var j: i64 = 0;
-    loop(max = 5) {
-        if j >= 5 { break; }
+    for j in 0..5 {
+        let ry = mr.y0 + 48 * sc + j * row_h;
         if py >= ry && py < ry + row_h - 4 * sc {
             return j;
         }
-        ry = ry + row_h;
-        j = j + 1;
     }
     return -1;
 }
@@ -909,16 +871,13 @@ export "C" fn fermix_desktop_hit_test_taskbar(
     let tw = taskbar_item_w(ctx);
     let sc = ctx.scale;
     let used: [i64; 3] = [u0, u1, u2];
-    var i: i64 = 0;
-    loop(max = 3) {
-        if i >= 3 { break; }
+    for i in 0..3 {
         if used[i] != 0 {
             if px >= tx && px < tx + tw {
                 return i;
             }
             tx = tx + tw + 4 * sc;
         }
-        i = i + 1;
     }
     return -1;
 }
@@ -945,9 +904,9 @@ export "C" fn fermix_desktop_hit_test_files_client(
 
     if px >= cx0 && px < cx0 + side_w && py >= body_y {
         var srow: i64 = 0;
-        var c: i64 = 0;
-        loop(max = 8) {
-            if c >= 8 || c >= (cap_in_use.len as i64) { break; }
+        var cap_lim = 8;
+        if (cap_in_use.len as i64) < cap_lim { cap_lim = cap_in_use.len as i64; }
+        for c in 0..cap_lim {
             if cap_in_use[c] != 0 {
                 let sy = body_y + 30 * sc + srow * 28 * sc;
                 if py >= sy && py < sy + 24 * sc {
@@ -956,19 +915,18 @@ export "C" fn fermix_desktop_hit_test_files_client(
                 }
                 srow = srow + 1;
             }
-            c = c + 1;
         }
     } else if px >= cx0 + side_w + 10 * sc && py >= body_y + 8 * sc {
         let ry = body_y + 8 * sc;
-        var i: i64 = 0;
-        loop(max = 6) {
-            if i >= visible_count || i >= 6 { break; }
+        var vis_lim = visible_count;
+        if vis_lim < 0 { vis_lim = 0; }
+        if vis_lim > 6 { vis_lim = 6; }
+        for i in 0..vis_lim {
             let iy = ry + i * 28 * sc;
             if py >= iy && py < iy + 25 * sc {
                 out_kind = 2;
                 return i;
             }
-            i = i + 1;
         }
     }
     return -1;
@@ -1020,7 +978,9 @@ export "C" fn fermix_desktop_ps2_decode(inout ctx: DesktopCtx, sc: u8) -> u8 {
 // ============================================================================
 
 @no_recursion
-export "C" fn fermix_desktop_self_test() -> i64 {
+export "C" fn fermix_desktop_self_test() -> i64
+where static requires(FB_FMT_RGBX == 0), requires(FB_FMT_BGRX == 1)
+{
     var ctx: DesktopCtx = @zeroed();
     ctx.inout.init(32, 24, 32, FB_FMT_BGRX, 1);
 

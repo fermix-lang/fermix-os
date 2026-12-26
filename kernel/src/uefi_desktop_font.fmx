@@ -214,7 +214,9 @@ struct FmtBuf {
 }
 
 @no_recursion
-fn fmt_putc(inout b: FmtBuf, ch: u8) {
+fn fmt_putc(inout b: FmtBuf, ch: u8)
+where requires(b.len >= 0), requires(b.len <= 128)
+{
     if b.len >= 0 && b.len < 127 {
         b.bytes[b.len] = ch;
         b.len = b.len + 1;
@@ -222,14 +224,18 @@ fn fmt_putc(inout b: FmtBuf, ch: u8) {
 }
 
 @no_recursion
-fn fmt_puts(inout b: FmtBuf, s: [u8]) {
-    let n = s.len as i64;
+fn fmt_puts(inout b: FmtBuf, s: [u8])
+where requires(b.len >= 0), requires(b.len <= 128)
+{
+    var n = s.len as i64;
     if n <= 0 {
         return;
     }
-    var i: i64 = 0;
-    loop(max = 128) {
-        if i >= n || b.len >= 127 {
+    if n > 128 {
+        n = 128;
+    }
+    for i in 0..n {
+        if b.len >= 127 {
             break;
         }
         let ch = s[i];
@@ -238,12 +244,13 @@ fn fmt_puts(inout b: FmtBuf, s: [u8]) {
         }
         b.bytes[b.len] = ch;
         b.len = b.len + 1;
-        i = i + 1;
     }
 }
 
 @no_recursion
-fn fmt_put_u64(inout b: FmtBuf, val: u64) {
+fn fmt_put_u64(inout b: FmtBuf, val: u64)
+where requires(b.len >= 0), requires(b.len <= 128)
+{
     if val == 0 {
         b.inout.putc(48);
         return;
@@ -269,7 +276,9 @@ fn fmt_put_u64(inout b: FmtBuf, val: u64) {
 }
 
 @no_recursion
-fn fmt_put_u2(inout b: FmtBuf, val: u64) {
+fn fmt_put_u2(inout b: FmtBuf, val: u64)
+where requires(b.len >= 0), requires(b.len <= 128)
+{
     b.inout.putc((48 + ((val / 10) % 10)) as u8);
     b.inout.putc((48 + (val % 10)) as u8);
 }
@@ -434,16 +443,11 @@ fn fill_rect(inout ctx: DesktopCtx, inout fb: [u32], x_in: i64, y_in: i64, w_in:
         return;
     }
     let px = pack_rgb(ctx.fb_fmt, rgb);
-    var row: i64 = 0;
-    loop(max = 4096) {
-        if row >= h {
-            break;
-        }
+    for row in 0..h {
         let row_off = (y + row) * ctx.fb_stride + x;
         if row_off >= 0 && row_off + w <= fblen {
             @fill_slice(inout fb, row_off, w, px);
         }
-        row = row + 1;
     }
     ctx.inout.dirty(x, y, w, h);
 }
@@ -480,18 +484,14 @@ fn fill_rect_alpha(
     let fg_g = (rgb >> 8) & 0xFF;
     let fg_b = rgb & 0xFF;
     let fmt = ctx.fb_fmt;
-    var py = y;
-    loop(max = 4096) {
-        if py >= y1 {
-            break;
-        }
+    for row in 0..h {
+        let py = y + row;
         let base = py * ctx.fb_stride + x;
         if base >= 0 && w >= 0 && base + w <= (fb.len as i64) {
             for i in 0..w {
                 fb[base + i] = blend_pixel(fb[base + i], fg_r, fg_g, fg_b, alpha255, fmt);
             }
         }
-        py = py + 1;
     }
     ctx.inout.dirty(x, y, w, h);
 }
@@ -523,11 +523,9 @@ fn fill_circle(inout ctx: DesktopCtx, inout fb: [u32], cx: i64, cy: i64, r: i64,
     var dist_span = r_out2 - r_in2;
     if dist_span < 1 { dist_span = 1; }
 
-    var py = y0;
-    loop(max = 512) {
-        if py >= y1 {
-            break;
-        }
+    let h = y1 - y0;
+    for row in 0..h {
+        let py = y0 + row;
         let dy = py - cy;
         let dy2 = dy * dy;
         let base = py * ctx.fb_stride + x0;
@@ -543,7 +541,6 @@ fn fill_circle(inout ctx: DesktopCtx, inout fb: [u32], cx: i64, cy: i64, r: i64,
                 }
             }
         }
-        py = py + 1;
     }
     ctx.inout.dirty(x0, y0, span, y1 - y0);
 }
@@ -574,10 +571,9 @@ fn fill_rounded_rect(inout ctx: DesktopCtx, inout fb: [u32], x: i64, y: i64, w: 
 // ============================================================================
 
 @no_recursion
-fn read_le32_u8(buf: [u8], pos: i64) -> u32 {
-    if pos < 0 || pos + 4 > (buf.len as i64) {
-        return 0;
-    }
+fn read_le32_u8(buf: [u8], pos: i64) -> u32
+where requires(pos >= 0), requires(pos + 4 <= (buf.len as i64))
+{
     let b0 = buf[pos] as u32;
     let b1 = (buf[pos + 1] as u32) << 8;
     let b2 = (buf[pos + 2] as u32) << 16;
@@ -780,19 +776,18 @@ fn draw_emergency_ascii(inout ctx: DesktopCtx, inout fb: [u32], x: i64, y: i64, 
     var ch: u8 = 63;
     if cp >= 32 && cp <= 126 { ch = cp as u8; }
     let packed = emergency_glyph_packed_8x8(ch);
-    var r: i64 = 0;
-    loop(max = 8) {
-        if r >= 8 { break; }
-        let bits = ((packed >> ((r * 8) as u64)) & 0xFF) as u8;
-        var c: i64 = 0;
-        loop(max = 8) {
-            if c >= 8 { break; }
+    // Extract the 8 row bitmaps at compile time, then blit at runtime.
+    var rows: [u8; 8] = @zeroed();
+    comptime for r in 0..8 {
+        rows[r] = ((packed >> ((r * 8) as u64)) & 0xFF) as u8;
+    }
+    for r in 0..8 {
+        let bits = rows[r];
+        for c in 0..8 {
             if (bits & (0x80 >> (c as u8))) != 0 {
                 fill_rect(inout ctx, inout fb, x + c * sc, y + (r * 2 + 1) * sc, sc, 2 * sc, fg_rgb);
             }
-            c = c + 1;
         }
-        r = r + 1;
     }
 }
 
@@ -821,15 +816,15 @@ fn draw_aa_glyph(inout ctx: DesktopCtx, inout fb: [u32], aa_blob: [u8], x: i64, 
     let gy0 = y + yoff * sc;
 
     if sc == 1 {
-        var row: i64 = 0;
-        loop(max = 64) {
-            if row >= gh { break; }
+        var gh_lim = gh;
+        if gh_lim > 64 { gh_lim = 64; }
+        var gw_lim = gw;
+        if gw_lim > 64 { gw_lim = 64; }
+        for row in 0..gh_lim {
             let py = gy0 + row;
             if py >= ctx.clip_y0 && py < ctx.clip_y1 {
                 let row_base = py * ctx.fb_stride;
-                var col: i64 = 0;
-                loop(max = 64) {
-                    if col >= gw { break; }
+                for col in 0..gw_lim {
                     let px = gx0 + col;
                     if px >= ctx.clip_x0 && px < ctx.clip_x1 {
                         let a4 = aa_sample4(ctx, aa_blob, data_off, gw, gh, col, row);
@@ -840,10 +835,8 @@ fn draw_aa_glyph(inout ctx: DesktopCtx, inout fb: [u32], aa_blob: [u8], x: i64, 
                             }
                         }
                     }
-                    col = col + 1;
                 }
             }
-            row = row + 1;
         }
         return;
     }
@@ -853,9 +846,11 @@ fn draw_aa_glyph(inout ctx: DesktopCtx, inout fb: [u32], aa_blob: [u8], x: i64, 
     let out_h = gh * sc;
     let denom = sc * 2;
     let area = (denom * denom) as u32;
-    var oy: i64 = 0;
-    loop(max = 128) {
-        if oy >= out_h { break; }
+    var oy_lim = out_h;
+    if oy_lim > 128 { oy_lim = 128; }
+    var ox_lim = out_w;
+    if ox_lim > 128 { ox_lim = 128; }
+    for oy in 0..oy_lim {
         let py = gy0 + oy;
         if py >= ctx.clip_y0 && py < ctx.clip_y1 {
             let fy = oy * 2 + 1 - sc;
@@ -872,9 +867,7 @@ fn draw_aa_glyph(inout ctx: DesktopCtx, inout fb: [u32], aa_blob: [u8], x: i64, 
             let wy0 = denom - wy1;
             let row_base = py * ctx.fb_stride;
 
-            var ox: i64 = 0;
-            loop(max = 128) {
-                if ox >= out_w { break; }
+            for ox in 0..ox_lim {
                 let px = gx0 + ox;
                 if px >= ctx.clip_x0 && px < ctx.clip_x1 {
                     let fx = ox * 2 + 1 - sc;
@@ -905,15 +898,15 @@ fn draw_aa_glyph(inout ctx: DesktopCtx, inout fb: [u32], aa_blob: [u8], x: i64, 
                         }
                     }
                 }
-                ox = ox + 1;
             }
         }
-        oy = oy + 1;
     }
 }
 
 @no_recursion
-fn utf8_next_cp(s: [u8], inout pos: i64, limit: i64) -> u32 {
+fn utf8_next_cp(s: [u8], inout pos: i64, limit: i64) -> u32
+where requires(pos >= 0), requires(limit > pos)
+{
     if pos < 0 || pos >= limit || pos >= (s.len as i64) {
         return 0;
     }
@@ -946,7 +939,9 @@ fn utf8_next_cp(s: [u8], inout pos: i64, limit: i64) -> u32 {
 }
 
 @no_recursion
-fn measure_utf8(ctx: DesktopCtx, aa_blob: [u8], s: [u8], slen: i64, sc: i64) -> i64 {
+fn measure_utf8(ctx: DesktopCtx, aa_blob: [u8], s: [u8], slen: i64, sc: i64) -> i64
+where requires(slen >= 0)
+{
     var lim = s.len as i64;
     if slen < lim { lim = slen; }
     var pos: i64 = 0;
@@ -976,7 +971,9 @@ fn draw_utf8(
     slen: i64,
     fg_rgb: u32,
     sc: i64,
-) -> i64 {
+) -> i64
+where requires(slen >= 0)
+{
     var lim = s.len as i64;
     if slen < lim { lim = slen; }
     var pos: i64 = 0;
@@ -1007,7 +1004,9 @@ fn draw_utf8(
 }
 
 @no_recursion
-fn measure_fmt(ctx: DesktopCtx, aa_blob: [u8], b: FmtBuf, sc: i64) -> i64 {
+fn measure_fmt(ctx: DesktopCtx, aa_blob: [u8], b: FmtBuf, sc: i64) -> i64
+where requires(b.len >= 0), requires(b.len <= 128)
+{
     var tmp: [u8; 128] = @zeroed();
     var n = b.len;
     if n < 0 { n = 0; }
@@ -1028,7 +1027,9 @@ fn draw_fmt(
     b: FmtBuf,
     fg_rgb: u32,
     sc: i64,
-) -> i64 {
+) -> i64
+where requires(b.len >= 0), requires(b.len <= 128)
+{
     var tmp: [u8; 128] = @zeroed();
     var n = b.len;
     if n < 0 { n = 0; }

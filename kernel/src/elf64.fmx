@@ -82,46 +82,60 @@ pub resilient struct Elf64MultiPlan {
 }
 
 @no_recursion
-fn read_u16_le(inout img: Elf64Image, off: i64) -> u64 {
+fn read_u16_le(inout img: Elf64Image, off: i64) -> u64
+    where requires(off >= 0), requires(off + 2 <= 1024)
+{
     let b0 = img.bytes[off] as u64;
     let b1 = img.bytes[off + 1] as u64;
     return b0 | (b1 << 8);
 }
 
 @no_recursion
-fn read_u32_le(inout img: Elf64Image, off: i64) -> u64 {
+fn read_u32_le(inout img: Elf64Image, off: i64) -> u64
+    where requires(off >= 0), requires(off + 4 <= 1024)
+{
     let lo = read_u16_le(inout img, off);
     let hi = read_u16_le(inout img, off + 2);
     return lo | (hi << 16);
 }
 
 @no_recursion
-fn read_u64_le(inout img: Elf64Image, off: i64) -> u64 {
+fn read_u64_le(inout img: Elf64Image, off: i64) -> u64
+    where requires(off >= 0), requires(off + 8 <= 1024)
+{
     let lo = read_u32_le(inout img, off);
     let hi = read_u32_le(inout img, off + 4);
     return lo | (hi << 32);
 }
 
 @no_recursion
-fn write_u16_le(inout img: Elf64Image, off: i64, val: u64) {
+fn write_u16_le(inout img: Elf64Image, off: i64, val: u64)
+    where requires(off >= 0), requires(off + 2 <= 1024)
+{
     img.bytes[off] = (val & 255) as u8;
     img.bytes[off + 1] = ((val >> 8) & 255) as u8;
 }
 
 @no_recursion
-fn write_u32_le(inout img: Elf64Image, off: i64, val: u64) {
+fn write_u32_le(inout img: Elf64Image, off: i64, val: u64)
+    where requires(off >= 0), requires(off + 4 <= 1024)
+{
     write_u16_le(inout img, off, val & 65535);
     write_u16_le(inout img, off + 2, (val >> 16) & 65535);
 }
 
 @no_recursion
-fn write_u64_le(inout img: Elf64Image, off: i64, val: u64) {
+fn write_u64_le(inout img: Elf64Image, off: i64, val: u64)
+    where requires(off >= 0), requires(off + 8 <= 1024)
+{
     write_u32_le(inout img, off, val & 4294967295);
     write_u32_le(inout img, off + 4, (val >> 32) & 4294967295);
 }
 
 @no_recursion
-fn classify_wx_perm(p_flags: u32) -> i64 {
+fn classify_wx_perm(p_flags: u32) -> i64
+    where static requires(PF_R == 4), requires(PF_W == 2), requires(PF_X == 1)
+{
     if (p_flags & PF_W) != 0 && (p_flags & PF_X) != 0 {
         return ELF_ERR_WX_VIOLATION;
     }
@@ -138,7 +152,9 @@ fn classify_wx_perm(p_flags: u32) -> i64 {
 }
 
 @no_recursion
-fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> i64 {
+fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> i64
+    where requires(a_len <= ELF_MAX_SEG_MEMSZ), requires(b_len <= ELF_MAX_SEG_MEMSZ)
+{
     let a_end = a_start + a_len;
     let b_end = b_start + b_len;
     if a_start < b_end && b_start < a_end {
@@ -148,24 +164,21 @@ fn ranges_overlap(a_start: u64, a_len: u64, b_start: u64, b_len: u64) -> i64 {
 }
 
 @no_recursion
-fn clear_multi_plan(inout multi: Elf64MultiPlan) {
+fn clear_multi_plan(inout multi: Elf64MultiPlan)
+    where static requires(ELF_MAX_PHDRS == 4)
+{
     multi.valid = 0;
     multi.is_pie = 0;
     multi.entry_va = 0;
     multi.seg_count = 0;
     multi.min_vaddr = 0;
     multi.max_vaddr = 0;
-    var i: i64 = 0;
-    loop(max = 4) {
-        if i >= 4 {
-            break;
-        }
+    for i in 0..4 {
         multi.seg_vaddr[i] = 0;
         multi.seg_offset[i] = 0;
         multi.seg_filesz[i] = 0;
         multi.seg_memsz[i] = 0;
         multi.seg_vmm_perm[i] = 0;
-        i = i + 1;
     }
 }
 
@@ -173,7 +186,9 @@ fn clear_multi_plan(inout multi: Elf64MultiPlan) {
 export "C" fn fermix_elf64_plan_static(
     inout img: Elf64Image,
     inout multi: Elf64MultiPlan
-) -> i64 {
+) -> i64
+    where static requires(ELF_HDR_SIZE == 64), requires(ELF_PHDR_SIZE == 56), requires(ELF_MAX_PHDRS == 4), requires(ELF_MAX_SEG_MEMSZ == 65536)
+{
     multi.inout.multi_plan();
 
     let img_len = img.len;
@@ -219,11 +234,7 @@ export "C" fn fermix_elf64_plan_static(
     var min_va = USER_VA_MAX;
     var max_va: u64 = 0;
 
-    var i: i64 = 0;
-    loop(max = 4) {
-        if i >= phnum_i {
-            break;
-        }
+    for i in 0..phnum_i {
         let base = phoff_i + i * ELF_PHDR_SIZE;
         let p_type = read_u32_le(inout img, base) as u32;
         if p_type == PT_LOAD {
@@ -263,7 +274,7 @@ export "C" fn fermix_elf64_plan_static(
                 if ranges_overlap(p_vaddr, p_memsz, multi.seg_vaddr[prev], multi.seg_memsz[prev]) != 0 {
                     return ELF_ERR_SEG_OVERLAP;
                 }
-                prev = prev + 1;
+                prev += 1;
             }
 
             if e_entry >= p_vaddr && e_entry < p_vaddr + p_memsz {
@@ -285,9 +296,8 @@ export "C" fn fermix_elf64_plan_static(
             multi.seg_filesz[seg_count] = p_filesz;
             multi.seg_memsz[seg_count] = p_memsz;
             multi.seg_vmm_perm[seg_count] = perm;
-            seg_count = seg_count + 1;
+            seg_count += 1;
         }
-        i = i + 1;
     }
 
     if seg_count == 0 {
@@ -314,7 +324,9 @@ export "C" fn fermix_elf64_plan_static(
 export "C" fn fermix_elf64_parse(
     inout img: Elf64Image,
     inout plan: Elf64LoadPlan
-) -> i64 {
+) -> i64
+    where static requires(ELF_MAX_PHDRS == 4)
+{
     plan.valid = 0;
     plan.entry_va = 0;
     plan.seg_vaddr = 0;
@@ -331,18 +343,20 @@ export "C" fn fermix_elf64_parse(
 
     // Select the executable segment containing e_entry for the primary K8/K10 load plan.
     var chosen: i64 = 0;
-    var i: i64 = 0;
-    loop(max = 4) {
-        if i >= multi.seg_count {
-            break;
-        }
+    var seg_lim = multi.seg_count;
+    if seg_lim < 0 {
+        seg_lim = 0;
+    }
+    if seg_lim > ELF_MAX_PHDRS {
+        seg_lim = ELF_MAX_PHDRS;
+    }
+    for i in 0..seg_lim {
         let va = multi.seg_vaddr[i];
         let msz = multi.seg_memsz[i];
         if multi.entry_va >= va && multi.entry_va < va + msz {
             chosen = i;
             break;
         }
-        i = i + 1;
     }
 
     plan.valid = 1;
@@ -363,14 +377,11 @@ fn init_test_elf_header(
     e_phoff: u64,
     e_phnum: u64,
     total_len: i64
-) {
-    var k: i64 = 0;
-    loop(max = 1024) {
-        if k >= ELF_MAX_BYTES {
-            break;
-        }
+)
+    where requires(total_len >= 0), requires(total_len <= ELF_MAX_BYTES)
+{
+    for k in 0..ELF_MAX_BYTES {
         img.bytes[k] = 0;
-        k = k + 1;
     }
     img.len = total_len;
     img.bytes[0] = 127; // 0x7F
@@ -400,7 +411,9 @@ fn write_test_phdr(
     p_vaddr: u64,
     p_filesz: u64,
     p_memsz: u64
-) {
+)
+    where requires(ph_off >= 0), requires(ph_off + ELF_PHDR_SIZE <= ELF_MAX_BYTES)
+{
     write_u32_le(inout img, ph_off, p_type as u64);
     write_u32_le(inout img, ph_off + 4, p_flags as u64);
     write_u64_le(inout img, ph_off + 8, p_offset);
@@ -412,7 +425,9 @@ fn write_test_phdr(
 }
 
 // Deterministic bare-metal self-test for Issue #23 L1 static ELF64 validator & planner.
-export "C" fn fermix_elf64_self_test() -> i64 {
+export "C" fn fermix_elf64_self_test() -> i64
+    where static requires(ET_EXEC == 2), requires(ET_DYN == 3), requires(PERM_USER_RX == 5), requires(PERM_USER_RW_NX == 7)
+{
     var img: Elf64Image = @zeroed();
     var multi: Elf64MultiPlan = @zeroed();
     var plan: Elf64LoadPlan = @zeroed();

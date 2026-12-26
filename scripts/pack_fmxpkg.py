@@ -516,7 +516,13 @@ def validate_static_elf64_wx(data: bytes) -> dict[str, int]:
     e_type, e_machine = struct.unpack_from("<HH", data, 16)
     if e_type not in (2, 3) or e_machine != 62:
         raise ValueError(f"Expected ET_EXEC/ET_DYN x86_64, got type={e_type} machine={e_machine}")
+    e_version = struct.unpack_from("<I", data, 20)[0]
+    if e_version != 1:
+        raise ValueError(f"Expected ELF64 e_version=1, got {e_version}")
     e_entry, e_phoff = struct.unpack_from("<QQ", data, 24)
+    e_ehsize = struct.unpack_from("<H", data, 52)[0]
+    if e_ehsize != 64:
+        raise ValueError(f"Expected ELF64 e_ehsize=64, got {e_ehsize}")
     e_phentsize, e_phnum = struct.unpack_from("<HH", data, 54)
     if e_phentsize != 56 or e_phnum == 0 or e_phnum > 4:
         raise ValueError(f"Invalid PHDR metadata: entsize={e_phentsize} phnum={e_phnum}")
@@ -525,9 +531,10 @@ def validate_static_elf64_wx(data: bytes) -> dict[str, int]:
 
     load_count = 0
     entry_in_exec = False
+    seen_ranges: list[tuple[int, int]] = []
     for i in range(e_phnum):
         off = e_phoff + i * 56
-        p_type, p_flags, p_offset, p_vaddr, _, p_filesz, p_memsz, _ = struct.unpack_from(
+        p_type, p_flags, p_offset, p_vaddr, _, p_filesz, p_memsz, p_align = struct.unpack_from(
             "<IIQQQQQQ", data, off
         )
         if p_type != 1:  # PT_LOAD
@@ -540,6 +547,23 @@ def validate_static_elf64_wx(data: bytes) -> dict[str, int]:
             raise ValueError(f"PT_LOAD[{i}] file slice out of bounds")
         if (p_vaddr & 0xFFF) != 0 or p_vaddr < 0x1000 or p_vaddr + p_memsz > 0x00007FFFFFFFE000:
             raise ValueError(f"PT_LOAD[{i}] invalid canonical user VA {p_vaddr:#x}")
+        if p_align not in (0, 1):
+            if p_align <= 0 or (p_align & (p_align - 1)) != 0:
+                raise ValueError(f"PT_LOAD[{i}] p_align={p_align:#x} is not a power of 2")
+            if (p_vaddr % p_align) != (p_offset % p_align):
+                raise ValueError(
+                    f"PT_LOAD[{i}] misaligned for p_align={p_align:#x}: "
+                    f"vaddr={p_vaddr:#x} offset={p_offset:#x}"
+                )
+        page_start = p_vaddr & ~0xFFF
+        page_end = (p_vaddr + p_memsz + 0xFFF) & ~0xFFF
+        for prev_start, prev_end in seen_ranges:
+            if page_start < prev_end and prev_start < page_end:
+                raise ValueError(
+                    f"PT_LOAD[{i}] W^X overlap: page range [{page_start:#x}, {page_end:#x}) "
+                    f"overlaps [{prev_start:#x}, {prev_end:#x})"
+                )
+        seen_ranges.append((page_start, page_end))
         if p_vaddr <= e_entry < p_vaddr + p_memsz and (p_flags & 1):
             entry_in_exec = True
         load_count += 1

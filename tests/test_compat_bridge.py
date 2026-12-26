@@ -138,5 +138,91 @@ class CompatBridgeTests(unittest.TestCase):
                 fmxpkg.validate_static_elf64_wx(bytes(mutated))
 
 
+    @staticmethod
+    def _build_synthetic_elf64(
+        segments: list[tuple[int, int, int, int, int, int]],
+        *,
+        e_version: int = 1,
+        e_ehsize: int = 64,
+        e_entry: int = 0x400000,
+    ) -> bytes:
+        """Build a minimal static x86_64 ELF64 binary for validator unit tests.
+
+        Each segment tuple is (p_flags, p_offset, p_vaddr, p_filesz, p_memsz, p_align) for PT_LOAD.
+        """
+        e_phoff = 64
+        e_phnum = len(segments)
+        min_len = e_phoff + e_phnum * 56
+        for _, p_offset, _, p_filesz, _, _ in segments:
+            if p_offset + p_filesz > min_len:
+                min_len = p_offset + p_filesz
+        buf = bytearray(min_len)
+        buf[:7] = b"\x7fELF\x02\x01\x01"
+        struct.pack_into("<HHI", buf, 16, 2, 62, e_version)  # ET_EXEC, EM_X86_64, e_version
+        struct.pack_into("<QQ", buf, 24, e_entry, e_phoff)
+        struct.pack_into("<HHH", buf, 52, e_ehsize, 56, e_phnum)
+        for i, (p_flags, p_offset, p_vaddr, p_filesz, p_memsz, p_align) in enumerate(segments):
+            struct.pack_into(
+                "<IIQQQQQQ",
+                buf,
+                e_phoff + i * 56,
+                1,  # PT_LOAD
+                p_flags,
+                p_offset,
+                p_vaddr,
+                p_vaddr,
+                p_filesz,
+                p_memsz,
+                p_align,
+            )
+        return bytes(buf)
+
+    def test_validate_static_elf64_wx_rejects_overlapping_pt_load_segments(self) -> None:
+        elf = self._build_synthetic_elf64(
+            [
+                (5, 0x100, 0x400000, 0x80, 0x80, 0x100),  # PF_R | PF_X
+                (6, 0x200, 0x400000, 0x80, 0x80, 0x100),  # PF_R | PF_W on same 4 KiB page
+            ],
+            e_entry=0x400000,
+        )
+        with self.assertRaisesRegex(ValueError, r"PT_LOAD.*W\^X overlap"):
+            fmxpkg.validate_static_elf64_wx(elf)
+
+    def test_validate_static_elf64_wx_rejects_invalid_e_version_and_e_ehsize(self) -> None:
+        bad_version = self._build_synthetic_elf64(
+            [(5, 0x100, 0x400000, 0x80, 0x80, 0x100)],
+            e_version=99,
+        )
+        with self.assertRaisesRegex(ValueError, r"e_version"):
+            fmxpkg.validate_static_elf64_wx(bad_version)
+
+        bad_ehsize = self._build_synthetic_elf64(
+            [(5, 0x100, 0x400000, 0x80, 0x80, 0x100)],
+            e_ehsize=99,
+        )
+        with self.assertRaisesRegex(ValueError, r"e_ehsize"):
+            fmxpkg.validate_static_elf64_wx(bad_ehsize)
+
+    def test_validate_static_elf64_wx_p_align_validation(self) -> None:
+        non_pow2 = self._build_synthetic_elf64(
+            [(5, 0x100, 0x400000, 0x80, 0x80, 3)],
+        )
+        with self.assertRaisesRegex(ValueError, r"power of 2"):
+            fmxpkg.validate_static_elf64_wx(non_pow2)
+
+        misaligned = self._build_synthetic_elf64(
+            [(5, 0x108, 0x400000, 0x80, 0x80, 0x1000)],
+        )
+        with self.assertRaisesRegex(ValueError, r"misaligned"):
+            fmxpkg.validate_static_elf64_wx(misaligned)
+
+        for valid_align in (0, 1):
+            elf = self._build_synthetic_elf64(
+                [(5, 0x100, 0x400000, 0x80, 0x80, valid_align)],
+            )
+            meta = fmxpkg.validate_static_elf64_wx(elf)
+            self.assertEqual(meta["load_count"], 1)
+
+
 if __name__ == "__main__":
     unittest.main()

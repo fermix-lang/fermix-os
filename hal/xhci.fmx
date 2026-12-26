@@ -41,6 +41,67 @@ const XHCI_MAX_KBD_EPS: u32     = 2;
 const XHCI_MAX_CONTROLLERS: u32 = 4;
 const TRB_SIZE: usize           = 16;
 
+enum TrbCtrlBit {
+    Cycle = 0,
+    Ent = 1,
+    Isp = 2,
+    Ns = 3,
+    Ch = 4,
+    Ioc = 5,
+    Idt = 6,
+    Be = 9,
+}
+
+enum ErdpBit {
+    Ehb = 3,
+}
+
+enum PortScBit {
+    Ccs = 0,
+    Ped = 1,
+    Pr = 4,
+    Pp = 9,
+    Csc = 17,
+    Pec = 18,
+    Wrc = 19,
+    Occ = 20,
+    Prc = 21,
+    Plc = 22,
+}
+
+enum UsbCmdBit {
+    Rs = 0,
+    Hcrst = 1,
+    Inte = 2,
+}
+
+enum UsbStsBit {
+    Hch = 0,
+    Hse = 2,
+    Eint = 3,
+    Pcd = 4,
+    Cnr = 11,
+}
+
+enum HccParamBit {
+    Csz = 2,
+}
+
+enum PciCmdBit {
+    Io = 0,
+    Mem = 1,
+    BusMaster = 2,
+}
+
+enum LegsupBit {
+    BiosSem = 16,
+    OsSem = 24,
+}
+
+enum HidMainBit {
+    Constant = 0,
+}
+
 // ============================================================================
 // Public ABI structs (must match `boot/uefi_x86_64/xhci.h` layout 1:1)
 // ============================================================================
@@ -350,11 +411,15 @@ fn pci_w32(bus: u8, dev: u8, func: u8, off: u8, val: u32) using (Asm) {
 // xHCI Ring, Doorbell & Event Machinery
 // ============================================================================
 
-fn trb_addr(base: usize, idx: u32) -> usize {
+fn trb_addr(base: usize, idx: u32) -> usize where static requires(16 == 0x10) {
     return base + (idx as usize) * TRB_SIZE;
 }
 
-fn ring_init(inout r: XhciRing, cap: u32) using (Mem, FFI) {
+fn trb_ctrl(trb_type: u32, flags: BitSet[TrbCtrlBit, u32]) -> u32 where static requires(16 > 0) {
+    return (trb_type << 10) | flags.raw();
+}
+
+fn ring_init(inout r: XhciRing, cap: u32) using (Mem, FFI) where static requires(64 == 0x40) {
     let base = dma_alloc((cap as usize) * TRB_SIZE, 64);
     r.trbs = base;
     r.enq = 0;
@@ -363,7 +428,9 @@ fn ring_init(inout r: XhciRing, cap: u32) using (Mem, FFI) {
     let link = trb_addr(base, cap - 1);
     mem_w64(link + 0, base as u64);
     mem_w32(link + 8, 0);
-    mem_w32(link + 12, (TRB_LINK << 10) | (1 << 1));
+    var link_flags: BitSet[TrbCtrlBit, u32] = BitSet.[TrbCtrlBit, u32].empty();
+    link_flags.inout.insert(TrbCtrlBit.Ent);
+    mem_w32(link + 12, trb_ctrl(TRB_LINK, link_flags));
 }
 
 fn ring_push(inout r: XhciRing, param: u64, status: u32, control: u32) -> u64 using (Mem, Asm) {
@@ -372,19 +439,29 @@ fn ring_push(inout r: XhciRing, param: u64, status: u32, control: u32) -> u64 us
     mem_w64(t + 0, param);
     mem_w32(t + 8, status);
     hal_mb();
-    mem_w32(t + 12, (control & 0xFFFFFFFE) | (r.pcs & 1));
+    var ctrl_bits: BitSet[TrbCtrlBit, u32] = BitSet.[TrbCtrlBit, u32].from_raw(control);
+    ctrl_bits.inout.remove(TrbCtrlBit.Cycle);
+    if (r.pcs & 1) != 0 {
+        ctrl_bits.inout.insert(TrbCtrlBit.Cycle);
+    }
+    mem_w32(t + 12, ctrl_bits.raw());
     hal_mb();
 
-    r.enq = r.enq + 1;
+    r.enq += 1;
     if r.enq >= r.cap - 1 {
         let link = trb_addr(r.trbs, r.cap - 1);
         mem_w64(link + 0, r.trbs as u64);
         mem_w32(link + 8, 0);
         hal_mb();
-        mem_w32(link + 12, (TRB_LINK << 10) | (1 << 1) | (r.pcs & 1));
+        var link_flags: BitSet[TrbCtrlBit, u32] = BitSet.[TrbCtrlBit, u32].empty();
+        link_flags.inout.insert(TrbCtrlBit.Ent);
+        if (r.pcs & 1) != 0 {
+            link_flags.inout.insert(TrbCtrlBit.Cycle);
+        }
+        mem_w32(link + 12, trb_ctrl(TRB_LINK, link_flags));
         hal_mb();
         r.enq = 0;
-        r.pcs = r.pcs ^ 1;
+        r.pcs ^= 1;
     }
     return t as u64;
 }
@@ -399,15 +476,17 @@ fn evt_advance() using (Mem) {
     var erdp: u64 = 0;
     var rt_base: usize = 0;
     raw(Mem) {
-        g_evt_deq = g_evt_deq + 1;
+        g_evt_deq += 1;
         if g_evt_deq >= EVT_RING_TRBS {
             g_evt_deq = 0;
-            g_evt_ccs = g_evt_ccs ^ 1;
+            g_evt_ccs ^= 1;
         }
         erdp = trb_addr(g_evt_ring, g_evt_deq) as u64;
         rt_base = g_rt_base;
     }
-    mmio_w64(rt_base + 0x38, erdp | (1 << 3));
+    var erdp_bits: BitSet[ErdpBit, u64] = BitSet.[ErdpBit, u64].from_raw(erdp);
+    erdp_bits.inout.insert(ErdpBit.Ehb);
+    mmio_w64(rt_base + 0x38, erdp_bits.raw());
 }
 
 // Returns (rc, cc, slot, rem); rc == 0 on match, -1 on timeout.
@@ -439,7 +518,7 @@ fn wait_event(
             let slot = ((ctrl >> 24) & 0xFF) as u8;
             let dci = ((ctrl >> 16) & 0x1F) as u8;
             raw(Mem) {
-                g_info.events_processed = g_info.events_processed + 1;
+                g_info.events_processed += 1;
             }
             evt_advance();
 
@@ -457,11 +536,11 @@ fn wait_event(
             {
                 return WaitEvtRes.{ rc: 0, cc: cc, slot: slot, rem: rem };
             }
-            elapsed = elapsed + 100;
+            elapsed += 100;
             continue;
         }
         delay_us(100);
-        elapsed = elapsed + 100;
+        elapsed += 100;
     }
     return WaitEvtRes.{ rc: -1, cc: 0, slot: 0, rem: 0 };
 }
@@ -506,7 +585,9 @@ fn ep0_control_xfer_len(
             trt = 2;
         }
     }
-    let _ = ep0.inout.push(setup, 8, (TRB_SETUP_STAGE << 10) | (1 << 6) | (trt << 16));
+    var setup_flags: BitSet[TrbCtrlBit, u32] = BitSet.[TrbCtrlBit, u32].empty();
+    setup_flags.inout.insert(TrbCtrlBit.Idt);
+    let _ = ep0.inout.push(setup, 8, trb_ctrl(TRB_SETUP_STAGE, setup_flags) | (trt << 16));
 
     var data_ptr: u64 = 0;
     if w_length > 0 && data_buf != 0 {
@@ -514,10 +595,12 @@ fn ep0_control_xfer_len(
         if (bm_req_type & 0x80) != 0 {
             dir_in = 1 << 16;
         }
+        var data_flags: BitSet[TrbCtrlBit, u32] = BitSet.[TrbCtrlBit, u32].empty();
+        data_flags.inout.insert(TrbCtrlBit.Isp);
         data_ptr = ep0.inout.push(
             data_buf as u64,
             w_length as u32,
-            (TRB_DATA_STAGE << 10) | dir_in | (1 << 2),
+            trb_ctrl(TRB_DATA_STAGE, data_flags) | dir_in,
         );
     }
 
@@ -525,7 +608,9 @@ fn ep0_control_xfer_len(
     if w_length > 0 && (bm_req_type & 0x80) != 0 {
         status_dir = 0;
     }
-    let status_ptr = ep0.inout.push(0, 0, (TRB_STATUS_STAGE << 10) | status_dir | (1 << 5));
+    var status_flags: BitSet[TrbCtrlBit, u32] = BitSet.[TrbCtrlBit, u32].empty();
+    status_flags.inout.insert(TrbCtrlBit.Ioc);
+    let status_ptr = ep0.inout.push(0, 0, trb_ctrl(TRB_STATUS_STAGE, status_flags) | status_dir);
 
     ring_doorbell(slot_id, 1); // DCI 1 = EP0
 
@@ -590,8 +675,11 @@ fn calc_xhci_interval(speed: u32, b_interval: u8) -> u32 {
     }
     let uf = frames * 8;
     var exp: u32 = 3;
-    while exp < 10 && ((1 as u32) << (exp + 1)) <= uf {
-        exp = exp + 1;
+    for _ in 0..8 {
+        if exp >= 10 || ((1 as u32) << (exp + 1)) > uf {
+            break;
+        }
+        exp += 1;
     }
     return exp;
 }
@@ -604,7 +692,10 @@ fn queue_hid_trb(inout ep: XhciHidEndpoint) using (Mem, Asm) {
     if len == 0 || len > 64 {
         len = 8;
     }
-    let _ = ep.ring.inout.push(ep.buf as u64, len, (TRB_NORMAL << 10) | (1 << 5) | (1 << 2));
+    var trb_flags: BitSet[TrbCtrlBit, u32] = BitSet.[TrbCtrlBit, u32].empty();
+    trb_flags.inout.insert(TrbCtrlBit.Ioc);
+    trb_flags.inout.insert(TrbCtrlBit.Isp);
+    let _ = ep.ring.inout.push(ep.buf as u64, len, trb_ctrl(TRB_NORMAL, trb_flags));
     ring_doorbell(ep.slot_id, ep.dci as u32);
 }
 
@@ -612,7 +703,7 @@ fn queue_hid_trb(inout ep: XhciHidEndpoint) using (Mem, Asm) {
 // HID Report Descriptor Parser & Report-Protocol Mouse Normalizer
 // ============================================================================
 
-fn parse_hid_report_desc(desc: usize, len: u32) -> HidReportMeta using (Mem) {
+fn parse_hid_report_desc(desc: usize, len: u32) -> HidReportMeta using (Mem) where static requires(16 == 0x10) {
     var out = HidReportMeta.{
         is_mouse: 0,
         is_kbd: 0,
@@ -642,13 +733,13 @@ fn parse_hid_report_desc(desc: usize, len: u32) -> HidReportMeta using (Mem) {
     var pos: u32 = 0;
     while pos < len {
         let prefix = mem_r8(desc + (pos as usize));
-        pos = pos + 1;
+        pos += 1;
         if prefix == 0xFE {
             if pos + 2 > len {
                 break;
             }
             let dsz = mem_r8(desc + (pos as usize));
-            pos = pos + 2 + (dsz as u32);
+            pos += 2 + (dsz as u32);
             continue;
         }
         var bsize = (prefix & 3) as u32;
@@ -665,10 +756,10 @@ fn parse_hid_report_desc(desc: usize, len: u32) -> HidReportMeta using (Mem) {
         var bi: u32 = 0;
         while bi < bsize {
             let b = mem_r8(desc + ((pos + bi) as usize)) as u32;
-            val = val | (b << (bi * 8));
-            bi = bi + 1;
+            val |= b << (bi * 8);
+            bi += 1;
         }
-        pos = pos + bsize;
+        pos += bsize;
 
         if btype == 1 {
             // Global item
@@ -686,13 +777,13 @@ fn parse_hid_report_desc(desc: usize, len: u32) -> HidReportMeta using (Mem) {
             // Local item
             if btag == 0 && usage_cnt < 16 {
                 usages[usage_cnt] = val;
-                usage_cnt = usage_cnt + 1;
+                usage_cnt += 1;
             }
         } else if btype == 0 {
             // Main item
             if btag == 10 {
                 // Collection
-                col_depth = col_depth + 1;
+                col_depth += 1;
                 if val == 1 && usage_page == 0x01 && usage_cnt > 0 {
                     if usages[0] == 0x02 {
                         out.is_mouse = 1;
@@ -709,12 +800,13 @@ fn parse_hid_report_desc(desc: usize, len: u32) -> HidReportMeta using (Mem) {
                     in_mouse_app = 0;
                 }
                 if col_depth > 0 {
-                    col_depth = col_depth - 1;
+                    col_depth -= 1;
                 }
             } else if btag == 8 && in_mouse_app != 0 {
                 // Input item inside Mouse Application Collection
                 let total_bits = report_size * report_count;
-                if (val & 1) == 0 {
+                let input_bits: BitSet[HidMainBit, u32] = BitSet.[HidMainBit, u32].from_raw(val);
+                if !input_bits.contains(HidMainBit.Constant) {
                     // Data (not Constant padding)
                     if cur_report_id != 0 && out.has_report_id == 0 {
                         out.has_report_id = 1;
@@ -739,11 +831,11 @@ fn parse_hid_report_desc(desc: usize, len: u32) -> HidReportMeta using (Mem) {
                                 out.has_wheel = 1;
                                 out.wheel_byte_off = ((bit_off / 8) & 0xFF) as u8;
                             }
-                            u = u + 1;
+                            u += 1;
                         }
                     }
                 }
-                bit_off = bit_off + total_bits;
+                bit_off += total_bits;
             }
             usage_cnt = 0;
         }
@@ -820,10 +912,10 @@ fn normalize_mouse_report(
         var sx = (b0 | ((b1 & 0x0F) << 8)) as i32;
         var sy = ((b1 >> 4) | (b2 << 4)) as i32;
         if (sx & 0x800) != 0 {
-            sx = sx | -4096;
+            sx |= -4096;
         }
         if (sy & 0x800) != 0 {
-            sy = sy | -4096;
+            sy |= -4096;
         }
         dx = sx;
         dy = sy;
@@ -881,7 +973,7 @@ fn enumerate_usb_hub(
     let ctx_sz_u32: u32 = raw(Mem) { g_ctx_sz };
     let ctx_sz = ctx_sz_u32 as usize;
     raw(Mem) {
-        g_info.hubs_found = g_info.hubs_found + 1;
+        g_info.hubs_found += 1;
     }
 
     // Update Hub Slot Context with Hub=1 (bit 26), Number of Ports, and TTT
@@ -911,7 +1003,7 @@ fn enumerate_usb_hub(
     var p: u8 = 1;
     while p <= num_ports {
         let _ = ep0_control_xfer(hub_slot, inout ep0_ring, 0x23, 3, 8, p as u16, 0, 0); // PORT_POWER
-        p = p + 1;
+        p += 1;
     }
     delay_us(25000);
 
@@ -920,18 +1012,18 @@ fn enumerate_usb_hub(
     while p <= num_ports {
         memzero(hbuf, 8);
         if ep0_control_xfer(hub_slot, inout ep0_ring, 0xA3, 0, 0, p as u16, 4, hbuf) != 0 {
-            p = p + 1;
+            p += 1;
             continue;
         }
         var pst = (mem_r8(hbuf + 0) as u16) | ((mem_r8(hbuf + 1) as u16) << 8);
         if (pst & 1) == 0 {
-            p = p + 1;
+            p += 1;
             continue; // PORT_CONNECTION == 0
         }
 
         // Issue PORT_RESET (feature 4)
         if ep0_control_xfer(hub_slot, inout ep0_ring, 0x23, 3, 4, p as u16, 0, 0) != 0 {
-            p = p + 1;
+            p += 1;
             continue;
         }
         for _ in 0..150 {
@@ -950,12 +1042,12 @@ fn enumerate_usb_hub(
         delay_us(12000);
 
         if ep0_control_xfer(hub_slot, inout ep0_ring, 0xA3, 0, 0, p as u16, 4, hbuf) != 0 {
-            p = p + 1;
+            p += 1;
             continue;
         }
         pst = (mem_r8(hbuf + 0) as u16) | ((mem_r8(hbuf + 1) as u16) << 8);
         if (pst & 3) != 3 {
-            p = p + 1;
+            p += 1;
             continue; // Need Connected + Enabled
         }
 
@@ -975,7 +1067,7 @@ fn enumerate_usb_hub(
             tt_port = p;
         }
         enumerate_device(root_port, (p & 0x0F) as u32, child_speed, tt_hub, tt_port, 1);
-        p = p + 1;
+        p += 1;
     }
 }
 
@@ -1077,7 +1169,7 @@ fn enumerate_device(
 
     var log_idx: u32 = 0;
     raw(Mem) {
-        g_info.devices_enumerated = g_info.devices_enumerated + 1;
+        g_info.devices_enumerated += 1;
         log_idx = g_info.dev_log_count;
         if log_idx < XHCI_MAX_DEV_LOG {
             g_info.dev_log[log_idx].port = root_port as u8;
@@ -1203,11 +1295,11 @@ fn enumerate_device(
                 }
                 cur.ep_interval = ep_int;
                 cands[cand_cnt] = cur;
-                cand_cnt = cand_cnt + 1;
+                cand_cnt += 1;
                 in_hid_if = 0;
             }
         }
-        pos = pos + dlen;
+        pos += dlen;
     }
 
     if cand_cnt == 0 {
@@ -1253,7 +1345,7 @@ fn enumerate_device(
                 cands[ci_idx].kind = 0;
             }
         }
-        ci_idx = ci_idx + 1;
+        ci_idx += 1;
     }
 
     // Configure selected Interrupt IN endpoints on this device
@@ -1263,6 +1355,10 @@ fn enumerate_device(
 
     var bound_m_idx: [u32; 8] = [0; 8];
     var bound_k_idx: [u32; 8] = [0; 8];
+    comptime for i in 0..8 {
+        bound_m_idx[i] = 0;
+        bound_k_idx[i] = 0;
+    }
     var new_m_cnt: u32 = 0;
     var new_k_cnt: u32 = 0;
 
@@ -1273,13 +1369,13 @@ fn enumerate_device(
         if cands[ci_idx].kind == 2 && cur_m_cnt < XHCI_MAX_MOUSE_EPS {
             let dci = (((cands[ci_idx].ep_addr & 0x0F) * 2) + 1) as u8;
             if (add_flags & ((1 as u32) << (dci as u32))) != 0 {
-                ci_idx = ci_idx + 1;
+                ci_idx += 1;
                 continue;
             }
             if (dci as u32) > max_dci {
                 max_dci = dci as u32;
             }
-            add_flags = add_flags | ((1 as u32) << (dci as u32));
+            add_flags |= (1 as u32) << (dci as u32);
 
             var ep = XhciHidEndpoint.{
                 active: 1,
@@ -1307,17 +1403,17 @@ fn enumerate_device(
                 g_mouse_ep_count = cur_m_cnt + 1;
             }
             bound_m_idx[new_m_cnt] = ci_idx;
-            new_m_cnt = new_m_cnt + 1;
+            new_m_cnt += 1;
         } else if cands[ci_idx].kind == 1 && cur_k_cnt < XHCI_MAX_KBD_EPS {
             let dci = (((cands[ci_idx].ep_addr & 0x0F) * 2) + 1) as u8;
             if (add_flags & ((1 as u32) << (dci as u32))) != 0 {
-                ci_idx = ci_idx + 1;
+                ci_idx += 1;
                 continue;
             }
             if (dci as u32) > max_dci {
                 max_dci = dci as u32;
             }
-            add_flags = add_flags | ((1 as u32) << (dci as u32));
+            add_flags |= (1 as u32) << (dci as u32);
 
             var ep = XhciHidEndpoint.{
                 active: 1,
@@ -1345,9 +1441,9 @@ fn enumerate_device(
                 g_kbd_ep_count = cur_k_cnt + 1;
             }
             bound_k_idx[new_k_cnt] = ci_idx;
-            new_k_cnt = new_k_cnt + 1;
+            new_k_cnt += 1;
         }
-        ci_idx = ci_idx + 1;
+        ci_idx += 1;
     }
 
     if new_m_cnt == 0 && new_k_cnt == 0 {
@@ -1366,17 +1462,17 @@ fn enumerate_device(
     );
     if ce.rc != 0 || ce.cc != 1 {
         raw(Mem) {
-            g_mouse_ep_count = g_mouse_ep_count - new_m_cnt;
-            g_kbd_ep_count = g_kbd_ep_count - new_k_cnt;
+            g_mouse_ep_count -= new_m_cnt;
+            g_kbd_ep_count -= new_k_cnt;
             var rm: u32 = g_mouse_ep_count;
             while rm < XHCI_MAX_MOUSE_EPS {
                 g_mouse_eps[rm].active = 0;
-                rm = rm + 1;
+                rm += 1;
             }
             var rk: u32 = g_kbd_ep_count;
             while rk < XHCI_MAX_KBD_EPS {
                 g_kbd_eps[rk].active = 0;
-                rk = rk + 1;
+                rk += 1;
             }
         }
         return;
@@ -1421,7 +1517,7 @@ fn enumerate_device(
             }
             g_info.mouse_ep_count = g_mouse_ep_count;
         }
-        mi = mi + 1;
+        mi += 1;
     }
 
     let total_k: u32 = raw(Mem) { g_kbd_ep_count };
@@ -1449,7 +1545,7 @@ fn enumerate_device(
             }
             g_info.kbd_ep_count = g_kbd_ep_count;
         }
-        ki = ki + 1;
+        ki += 1;
     }
 
     raw(Mem) {
@@ -1472,18 +1568,17 @@ fn enumerate_device(
 fn scan_root_hub_ports() using (Mem, Asm, FFI) {
     let max_ports: u32 = raw(Mem) { g_info.max_ports };
     let op_base: usize = raw(Mem) { g_op_base };
+    let pp_only: BitSet[PortScBit, u32] = BitSet.[PortScBit, u32].singleton(PortScBit.Pp);
 
     // Ensure port power (PP bit 9) is asserted on all root hub ports
     var powered_any = false;
-    var p: u32 = 1;
-    while p <= max_ports {
+    for p in 1..=max_ports {
         let portsc_addr = op_base + 0x400 + ((p - 1) as usize) * 0x10;
-        let sc = mmio_r32(portsc_addr);
-        if (sc & (1 << 9)) == 0 {
-            mmio_w32(portsc_addr, 1 << 9);
+        let sc_bits: BitSet[PortScBit, u32] = BitSet.[PortScBit, u32].from_raw(mmio_r32(portsc_addr));
+        if !sc_bits.contains(PortScBit.Pp) {
+            mmio_w32(portsc_addr, pp_only.raw());
             powered_any = true;
         }
-        p = p + 1;
     }
     // USB 2.0 T_ATTDB requires >= 100ms debounce after HCRST/PP; USB 3.x link training can take 150-250ms.
     // Wait at least 120ms, then poll up to 260ms until at least one root port asserts CCS (bit 0).
@@ -1496,16 +1591,15 @@ fn scan_root_hub_ports() using (Mem, Asm, FFI) {
     var any_ccs = false;
     while waited_ms < max_wait_ms {
         delay_us(10000);
-        waited_ms = waited_ms + 10;
+        waited_ms += 10;
         if waited_ms >= min_wait_ms {
-            var chk_p: u32 = 1;
-            while chk_p <= max_ports {
+            for chk_p in 1..=max_ports {
                 let c_addr = op_base + 0x400 + ((chk_p - 1) as usize) * 0x10;
-                if (mmio_r32(c_addr) & 1) != 0 {
+                let c_bits: BitSet[PortScBit, u32] = BitSet.[PortScBit, u32].from_raw(mmio_r32(c_addr));
+                if c_bits.contains(PortScBit.Ccs) {
                     any_ccs = true;
                     break;
                 }
-                chk_p = chk_p + 1;
             }
             if any_ccs {
                 // Allow sibling ports / SuperSpeed links a brief settle window
@@ -1515,48 +1609,64 @@ fn scan_root_hub_ports() using (Mem, Asm, FFI) {
         }
     }
 
-    p = 1;
-    while p <= max_ports {
+    for p in 1..=max_ports {
         let cb: usize = raw(Mem) { g_progress_cb };
         if cb != 0 {
             invoke_cb2(cb, p as u64, max_ports as u64);
         }
         let portsc_addr = op_base + 0x400 + ((p - 1) as usize) * 0x10;
         var sc = mmio_r32(portsc_addr);
-        if (sc & 1) == 0 {
-            p = p + 1;
+        let sc_bits: BitSet[PortScBit, u32] = BitSet.[PortScBit, u32].from_raw(sc);
+        if !sc_bits.contains(PortScBit.Ccs) {
             continue; // CCS == 0
         }
 
         raw(Mem) {
-            g_info.active_ports = g_info.active_ports + 1;
+            g_info.active_ports += 1;
         }
         var speed = (sc >> 10) & 0x0F;
 
         // Reset USB2 ports or any port not yet enabled (PED == 0)
-        if (sc & (1 << 1)) == 0 {
+        if !sc_bits.contains(PortScBit.Ped) {
             // Preserve PP (bit 9), clear RW1C by writing 0, assert PR (bit 4)
-            mmio_w32(portsc_addr, (sc & (1 << 9)) | (1 << 4));
+            var reset_bits: BitSet[PortScBit, u32] = BitSet.[PortScBit, u32].empty();
+            if sc_bits.contains(PortScBit.Pp) {
+                reset_bits.inout.insert(PortScBit.Pp);
+            }
+            reset_bits.inout.insert(PortScBit.Pr);
+            mmio_w32(portsc_addr, reset_bits.raw());
             for _ in 0..250 {
                 delay_us(1000);
                 sc = mmio_r32(portsc_addr);
+                let wait_bits: BitSet[PortScBit, u32] = BitSet.[PortScBit, u32].from_raw(sc);
                 // CRITICAL FIX: Wait until PR (bit 4) actually clears!
-                if (sc & (1 << 4)) == 0 && ((sc & (1 << 21)) != 0 || (sc & (1 << 1)) != 0) {
+                if !wait_bits.contains(PortScBit.Pr) && (wait_bits.contains(PortScBit.Prc) || wait_bits.contains(PortScBit.Ped)) {
                     break;
                 }
             }
             // Clear RW1C change bits (CSC=17, PEC=18, WRC=19, OCC=20, PRC=21, PLC=22)
             sc = mmio_r32(portsc_addr);
-            mmio_w32(portsc_addr, (sc & (1 << 9)) | (0x3F << 17));
+            let clr_src: BitSet[PortScBit, u32] = BitSet.[PortScBit, u32].from_raw(sc);
+            var clear_bits: BitSet[PortScBit, u32] = BitSet.[PortScBit, u32].empty();
+            if clr_src.contains(PortScBit.Pp) {
+                clear_bits.inout.insert(PortScBit.Pp);
+            }
+            clear_bits.inout.insert(PortScBit.Csc);
+            clear_bits.inout.insert(PortScBit.Pec);
+            clear_bits.inout.insert(PortScBit.Wrc);
+            clear_bits.inout.insert(PortScBit.Occ);
+            clear_bits.inout.insert(PortScBit.Prc);
+            clear_bits.inout.insert(PortScBit.Plc);
+            mmio_w32(portsc_addr, clear_bits.raw());
             // USB 2.0 spec TRSTRCY >= 10ms (12ms for fast boot + 2.4G dongle stability)
             delay_us(12000);
             sc = mmio_r32(portsc_addr);
             speed = (sc >> 10) & 0x0F;
         }
-        if (sc & (1 << 1)) != 0 && speed > 0 {
-            enumerate_device(p, 0, speed, 0, 0, 0);
+        let final_bits: BitSet[PortScBit, u32] = BitSet.[PortScBit, u32].from_raw(sc);
+        if final_bits.contains(PortScBit.Ped) && speed > 0 {
+            enumerate_device(p as u32, 0, speed, 0, 0, 0);
         }
-        p = p + 1;
     }
 }
 
@@ -1582,8 +1692,10 @@ fn init_single_controller(loc: XhciPciLoc, total_controllers: u32) -> i32 using 
     }
 
     // Enable Memory Space (bit 1) + Bus Master (bit 2)
-    let cmd = pci_r32(loc.bus, loc.dev, loc.func, 0x04) | 0x06;
-    pci_w32(loc.bus, loc.dev, loc.func, 0x04, cmd);
+    var cmd_bits: BitSet[PciCmdBit, u32] = BitSet.[PciCmdBit, u32].from_raw(pci_r32(loc.bus, loc.dev, loc.func, 0x04));
+    cmd_bits.inout.insert(PciCmdBit.Mem);
+    cmd_bits.inout.insert(PciCmdBit.BusMaster);
+    pci_w32(loc.bus, loc.dev, loc.func, 0x04, cmd_bits.raw());
 
     let cap_base = loc.bar0 as usize;
     let cap_len = (mmio_r32(cap_base) & 0xFF) as usize;
@@ -1597,7 +1709,8 @@ fn init_single_controller(loc: XhciPciLoc, total_controllers: u32) -> i32 using 
     let db_base = cap_base + dboff;
     let rt_base = cap_base + rtsoff;
     var ctx_sz: u32 = 32;
-    if (hccp1 & (1 << 2)) != 0 {
+    let hcc_bits: BitSet[HccParamBit, u32] = BitSet.[HccParamBit, u32].from_raw(hccp1);
+    if hcc_bits.contains(HccParamBit.Csz) {
         ctx_sz = 64;
     }
     var max_slots = hcsp1 & 0xFF;
@@ -1627,10 +1740,14 @@ fn init_single_controller(loc: XhciPciLoc, total_controllers: u32) -> i32 using 
         let reg = mmio_r32(cap_base + (xecp as usize));
         let cap_id = reg & 0xFF;
         if cap_id == 1 {
-            mmio_w32(cap_base + (xecp as usize), reg | (1 << 24));
+            var legsup_bits: BitSet[LegsupBit, u32] = BitSet.[LegsupBit, u32].from_raw(reg);
+            legsup_bits.inout.insert(LegsupBit.OsSem);
+            mmio_w32(cap_base + (xecp as usize), legsup_bits.raw());
             raw(Mem) { g_info.bios_handoff_ok = 0; }
             for _ in 0..250 {
-                if (mmio_r32(cap_base + (xecp as usize)) & (1 << 16)) == 0 {
+                let bios_reg = mmio_r32(cap_base + (xecp as usize));
+                let bios_bits: BitSet[LegsupBit, u32] = BitSet.[LegsupBit, u32].from_raw(bios_reg);
+                if !bios_bits.contains(LegsupBit.BiosSem) {
                     raw(Mem) { g_info.bios_handoff_ok = 1; }
                     break;
                 }
@@ -1644,23 +1761,30 @@ fn init_single_controller(loc: XhciPciLoc, total_controllers: u32) -> i32 using 
         if next == 0 {
             break;
         }
-        xecp = xecp + next;
+        xecp += next;
     }
 
     // Halt & Reset xHCI Controller
     let usbcmd = mmio_r32(op_base + 0x00);
-    mmio_w32(op_base + 0x00, usbcmd & 0xFFFFFFFE);
+    var halt_bits: BitSet[UsbCmdBit, u32] = BitSet.[UsbCmdBit, u32].from_raw(usbcmd);
+    halt_bits.inout.remove(UsbCmdBit.Rs);
+    mmio_w32(op_base + 0x00, halt_bits.raw());
     for _ in 0..200 {
-        if (mmio_r32(op_base + 0x04) & 1) != 0 {
+        let halt_sts = mmio_r32(op_base + 0x04);
+        let halt_sts_bits: BitSet[UsbStsBit, u32] = BitSet.[UsbStsBit, u32].from_raw(halt_sts);
+        if halt_sts_bits.contains(UsbStsBit.Hch) {
             break;
         }
         delay_us(1000);
     }
-    mmio_w32(op_base + 0x00, 1 << 1); // HCRST
+    let hcrst_bits: BitSet[UsbCmdBit, u32] = BitSet.[UsbCmdBit, u32].singleton(UsbCmdBit.Hcrst);
+    mmio_w32(op_base + 0x00, hcrst_bits.raw()); // HCRST
     for _ in 0..500 {
         let c = mmio_r32(op_base + 0x00);
         let s = mmio_r32(op_base + 0x04);
-        if (c & (1 << 1)) == 0 && (s & (1 << 11)) == 0 {
+        let c_bits: BitSet[UsbCmdBit, u32] = BitSet.[UsbCmdBit, u32].from_raw(c);
+        let s_bits: BitSet[UsbStsBit, u32] = BitSet.[UsbStsBit, u32].from_raw(s);
+        if !c_bits.contains(UsbCmdBit.Hcrst) && !s_bits.contains(UsbStsBit.Cnr) {
             break;
         }
         delay_us(1000);
@@ -1677,11 +1801,9 @@ fn init_single_controller(loc: XhciPciLoc, total_controllers: u32) -> i32 using 
             max_sp = 64;
         }
         let sp_arr = dma_alloc((max_sp as usize) * 8, 64);
-        var spi: u32 = 0;
-        while spi < max_sp {
+        for spi in 0..max_sp {
             let page = dma_alloc(4096, 4096);
             mem_w64(sp_arr + (spi as usize) * 8, page as u64);
-            spi = spi + 1;
         }
         mem_w64(dcbaa + 0, sp_arr as u64);
     }
@@ -1710,10 +1832,19 @@ fn init_single_controller(loc: XhciPciLoc, total_controllers: u32) -> i32 using 
     mmio_w32(rt_base + 0x20, 0x03); // Clear IP + IE=1
 
     // Clear any pending USBSTS events and Start xHCI Controller (RS=1, INTE=1)
-    mmio_w32(op_base + 0x04, 0x1C);
-    mmio_w32(op_base + 0x00, 0x05);
+    var clear_sts: BitSet[UsbStsBit, u32] = BitSet.[UsbStsBit, u32].empty();
+    clear_sts.inout.insert(UsbStsBit.Hse);
+    clear_sts.inout.insert(UsbStsBit.Eint);
+    clear_sts.inout.insert(UsbStsBit.Pcd);
+    mmio_w32(op_base + 0x04, clear_sts.raw());
+    var start_cmd: BitSet[UsbCmdBit, u32] = BitSet.[UsbCmdBit, u32].empty();
+    start_cmd.inout.insert(UsbCmdBit.Rs);
+    start_cmd.inout.insert(UsbCmdBit.Inte);
+    mmio_w32(op_base + 0x00, start_cmd.raw());
     for _ in 0..200 {
-        if (mmio_r32(op_base + 0x04) & 1) == 0 {
+        let run_sts = mmio_r32(op_base + 0x04);
+        let run_sts_bits: BitSet[UsbStsBit, u32] = BitSet.[UsbStsBit, u32].from_raw(run_sts);
+        if !run_sts_bits.contains(UsbStsBit.Hch) {
             break;
         }
         delay_us(1000);
@@ -1768,7 +1899,7 @@ export "C" fn xhci_init(info_out: usize) -> i32 using (Mem, Asm, FFI) {
             }
             let id0 = pci_r32(bus as u8, dev as u8, 0, 0x00);
             if (id0 & 0xFFFF) == 0xFFFF {
-                dev = dev + 1;
+                dev += 1;
                 continue;
             }
             let hdr = pci_r32(bus as u8, dev as u8, 0, 0x0C);
@@ -1784,7 +1915,7 @@ export "C" fn xhci_init(info_out: usize) -> i32 using (Mem, Asm, FFI) {
                 }
                 let id = pci_r32(bus as u8, dev as u8, func as u8, 0x00);
                 if (id & 0xFFFF) == 0xFFFF {
-                    func = func + 1;
+                    func += 1;
                     continue;
                 }
                 let cls = pci_r32(bus as u8, dev as u8, func as u8, 0x08);
@@ -1796,7 +1927,7 @@ export "C" fn xhci_init(info_out: usize) -> i32 using (Mem, Asm, FFI) {
                     var bar0 = (bar0_lo & 0xFFFFFFF0) as u64;
                     if ((bar0_lo >> 1) & 3) == 2 {
                         let bar0_hi = pci_r32(bus as u8, dev as u8, func as u8, 0x14);
-                        bar0 = bar0 | ((bar0_hi as u64) << 32);
+                        bar0 |= (bar0_hi as u64) << 32;
                     }
                     if bar0 != 0 {
                         raw(Mem) {
@@ -1813,11 +1944,11 @@ export "C" fn xhci_init(info_out: usize) -> i32 using (Mem, Asm, FFI) {
                         }
                     }
                 }
-                func = func + 1;
+                func += 1;
             }
-            dev = dev + 1;
+            dev += 1;
         }
-        bus = bus + 1;
+        bus += 1;
     }
 
     let ctrl_count: u32 = raw(Mem) { g_ctrl_count };
@@ -1850,7 +1981,7 @@ export "C" fn xhci_init(info_out: usize) -> i32 using (Mem, Asm, FFI) {
             best_ports = active_ports;
             best_idx = idx;
         }
-        step = step + 1;
+        step += 1;
     }
 
     // Re-select best controller if no mouse was found on the last probed one
@@ -1876,8 +2007,16 @@ export "C" fn xhci_rescan(info_out: usize) -> i32 using (Mem, Asm, FFI) {
     // First try a non-destructive port scan if the controller is already running (avoids HCRST dropping ports)
     let is_init: i32 = raw(Mem) { g_info.initialized };
     let op_base: usize = raw(Mem) { g_op_base };
+    var controller_running = false;
+    if is_init != 0 && op_base != 0 {
+        let usbsts = mmio_r32(op_base + 0x04);
+        let usbsts_bits: BitSet[UsbStsBit, u32] = BitSet.[UsbStsBit, u32].from_raw(usbsts);
+        if !usbsts_bits.contains(UsbStsBit.Hch) {
+            controller_running = true;
+        }
+    }
     var did_soft = false;
-    if is_init != 0 && op_base != 0 && (mmio_r32(op_base + 0x04) & 1) == 0 {
+    if controller_running {
         let meps_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_mouse_eps)) };
         let keps_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_kbd_eps)) };
         memzero(meps_addr, @sizeof.[XhciHidEndpoint]() * (XHCI_MAX_MOUSE_EPS as usize));
@@ -1908,7 +2047,7 @@ export "C" fn xhci_rescan(info_out: usize) -> i32 using (Mem, Asm, FFI) {
         var i: u32 = 0;
         while i < ctrl_count {
             if i == active_idx {
-                i = i + 1;
+                i += 1;
                 continue;
             }
             let loc: XhciPciLoc = raw(Mem) { g_controllers[i] };
@@ -1918,7 +2057,7 @@ export "C" fn xhci_rescan(info_out: usize) -> i32 using (Mem, Asm, FFI) {
                 raw(Mem) { g_active_ctrl_idx = i; }
                 break;
             }
-            i = i + 1;
+            i += 1;
         }
     }
     if info_out != 0 {
@@ -1928,7 +2067,7 @@ export "C" fn xhci_rescan(info_out: usize) -> i32 using (Mem, Asm, FFI) {
     return 0;
 }
 
-export "C" fn xhci_poll_hid(mouse_cb: usize, kbd_cb: usize) using (Mem, Asm, FFI) {
+export "C" fn xhci_poll_hid(mouse_cb: usize, kbd_cb: usize) using (Mem, Asm, FFI) where static requires(32 > 0) {
     let initialized: i32 = raw(Mem) { g_info.initialized };
     if initialized == 0 {
         return;
@@ -1945,7 +2084,9 @@ export "C" fn xhci_poll_hid(mouse_cb: usize, kbd_cb: usize) using (Mem, Asm, FFI
         }
         let e = trb_addr(evt_base, deq);
         let ctrl = mem_r32(e + 12);
-        if (ctrl & 1) != ccs {
+        let ctrl_bits: BitSet[TrbCtrlBit, u32] = BitSet.[TrbCtrlBit, u32].from_raw(ctrl);
+        let cycle_set = ctrl_bits.contains(TrbCtrlBit.Cycle);
+        if (ccs == 0 && cycle_set) || (ccs != 0 && !cycle_set) {
             break;
         }
 
@@ -1957,7 +2098,7 @@ export "C" fn xhci_poll_hid(mouse_cb: usize, kbd_cb: usize) using (Mem, Asm, FFI
         let dci = ((ctrl >> 16) & 0x1F) as u8;
 
         raw(Mem) {
-            g_info.events_processed = g_info.events_processed + 1;
+            g_info.events_processed += 1;
         }
         evt_advance();
 
@@ -1986,7 +2127,7 @@ export "C" fn xhci_poll_hid(mouse_cb: usize, kbd_cb: usize) using (Mem, Asm, FFI
                     handled = true;
                     break;
                 }
-                mi = mi + 1;
+                mi += 1;
             }
             if !handled {
                 var ki: u32 = 0;
@@ -2004,12 +2145,12 @@ export "C" fn xhci_poll_hid(mouse_cb: usize, kbd_cb: usize) using (Mem, Asm, FFI
                         raw(Mem) { g_kbd_eps[ki] = ep; }
                         break;
                     }
-                    ki = ki + 1;
+                    ki += 1;
                 }
             }
         } else if ev_type == TRB_TRANSFER_EVT && cc != 1 && cc != 13 {
             raw(Mem) {
-                g_info.xfer_err_cnt = g_info.xfer_err_cnt + 1;
+                g_info.xfer_err_cnt += 1;
                 g_info.last_err_cc = cc;
             }
             var mi: u32 = 0;
@@ -2037,7 +2178,7 @@ export "C" fn xhci_poll_hid(mouse_cb: usize, kbd_cb: usize) using (Mem, Asm, FFI
                     raw(Mem) { g_mouse_eps[mi] = ep; }
                     break;
                 }
-                mi = mi + 1;
+                mi += 1;
             }
         }
     }

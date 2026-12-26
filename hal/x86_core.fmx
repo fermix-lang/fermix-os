@@ -12,6 +12,23 @@ const IA32_KERNEL_GS_BASE: u32 = 0xC0000102;
 const K12_APIC_TIMER_VEC: u8 = 0x30;
 const K12_APIC_SPURIOUS_VEC: u8 = 0xFF;
 
+enum Cr0Bit {
+    Pe = 0,
+    Wp = 16,
+}
+
+enum IdtAttrBit {
+    Present = 7,
+}
+
+enum LsrBit {
+    Thre = 5,
+}
+
+enum PciBarBit {
+    Io = 0,
+}
+
 @packed
 struct DescriptorTablePtr {
     limit: u16,
@@ -107,12 +124,10 @@ export "C" fn memset(dst: usize, c: i32, n: usize) -> usize using (Mem) {
         return dst;
     }
     let b = (c & 0xFF) as u8;
-    var i: usize = 0;
-    while i < n {
+    for i in 0..n {
         raw(Mem) {
             @mmio_write.[u8](dst + i, b);
         }
-        i = i + 1;
     }
     return dst;
 }
@@ -121,13 +136,11 @@ export "C" fn memcpy(dst: usize, src: usize, n: usize) -> usize using (Mem) {
     if dst == 0 || src == 0 || n == 0 || dst == src {
         return dst;
     }
-    var i: usize = 0;
-    while i < n {
+    for i in 0..n {
         let b: u8 = raw(Mem) { @mmio_read.[u8](src + i) };
         raw(Mem) {
             @mmio_write.[u8](dst + i, b);
         }
-        i = i + 1;
     }
     return dst;
 }
@@ -253,13 +266,14 @@ export "C" fn hal_pci_write16(bus: u8, dev: u8, func: u8, off: u8, val: u16) usi
 export "C" fn hal_pci_read_bar_phys(bus: u8, dev: u8, func: u8, bar_idx: u8) -> u64 using (Asm) {
     let reg = 0x10 + bar_idx * 4;
     let lo = hal_pci_read32(bus, dev, func, reg);
-    if (lo & 1) != 0 {
+    let lo_bits: BitSet[PciBarBit, u32] = BitSet.[PciBarBit, u32].from_raw(lo);
+    if lo_bits.contains(PciBarBit.Io) {
         return 0;
     }
     var phys = (lo & (~(0xF as u32))) as u64;
     if ((lo >> 1) & 3) == 2 {
         let hi = hal_pci_read32(bus, dev, func, reg + 4);
-        phys = phys | ((hi as u64) << 32);
+        phys |= (hi as u64) << 32;
     }
     return phys;
 }
@@ -287,7 +301,9 @@ export "C" fn hal_enable_cr0_wp() using (Asm) {
     raw(Asm) {
         @asm("movq %%cr0, %0", out("=r", cr0));
     }
-    cr0 = cr0 | ((1 as u64) << 16);
+    var cr0_bits: BitSet[Cr0Bit, u64] = BitSet.[Cr0Bit, u64].from_raw(cr0);
+    cr0_bits.inout.insert(Cr0Bit.Wp);
+    cr0 = cr0_bits.raw();
     raw(Asm) {
         @asm("movq %0, %%cr0", in("r", cr0), clobber("memory"));
     }
@@ -501,7 +517,11 @@ export "C" fn hal_serial_init() using (Asm) {
 
 export "C" fn hal_serial_putc(ch: u8) using (Asm) {
     let com1: u16 = 0x3F8;
-    while (hal_inb(com1 + 5) & 0x20) == 0 {
+    while true {
+        let lsr: BitSet[LsrBit, u8] = BitSet.[LsrBit, u8].from_raw(hal_inb(com1 + 5));
+        if lsr.contains(LsrBit.Thre) {
+            break;
+        }
         hal_pause();
     }
     hal_outb(com1, ch);
@@ -513,8 +533,7 @@ export "C" fn fermix_os_serial_write(s_addr: usize) using (Mem, Asm) {
     }
     let lock_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_serial_lock)) };
     hal_spin_lock(lock_addr);
-    var off: usize = 0;
-    while off < 4096 {
+    for off in 0..4096 {
         let ch = hal_mmio_r8(s_addr + off);
         if ch == 0 {
             break;
@@ -523,7 +542,6 @@ export "C" fn fermix_os_serial_write(s_addr: usize) using (Mem, Asm) {
             hal_serial_putc(13);
         }
         hal_serial_putc(ch);
-        off = off + 1;
     }
     hal_spin_unlock(lock_addr);
 }
@@ -533,12 +551,12 @@ export "C" fn hal_serial_puts(s: str) using (Mem, Asm) {
     fermix_os_serial_write(addr);
 }
 
-export "C" fn hal_serial_write_hex64(val: u64) using (Mem, Asm) {
+export "C" fn hal_serial_write_hex64(val: u64) using (Mem, Asm) where static requires(16 * 4 == 64) {
     hal_serial_puts("0x");
     var started: i32 = 0;
-    var shift: i32 = 60;
-    while shift >= 0 {
-        let nibble = ((val >> (shift as u64)) & 0xF) as u8;
+    for step in 0..16 {
+        let shift: u64 = (60 - step * 4) as u64;
+        let nibble = ((val >> shift) & 0xF) as u8;
         if nibble != 0 || started != 0 || shift == 0 {
             if nibble < 10 {
                 hal_serial_putc(48 + nibble);
@@ -547,7 +565,6 @@ export "C" fn hal_serial_write_hex64(val: u64) using (Mem, Asm) {
             }
             started = 1;
         }
-        shift = shift - 4;
     }
 }
 
@@ -582,11 +599,14 @@ export "C" fn hal_serial_write_i64(val: i64) using (Asm) {
     }
     while mag > 0 && idx < 24 {
         buf[idx] = (48 + (mag % 10)) as u8;
-        mag = mag / 10;
-        idx = idx + 1;
+        mag /= 10;
+        idx += 1;
     }
-    while idx > 0 {
-        idx = idx - 1;
+    for _ in 0..24 {
+        if idx == 0 {
+            break;
+        }
+        idx -= 1;
         hal_serial_putc(buf[idx]);
     }
 }
@@ -595,11 +615,9 @@ export "C" fn hal_serial_write_bytes(buf: usize, len: usize) using (Mem, Asm) {
     if buf == 0 || len == 0 {
         return;
     }
-    var i: usize = 0;
-    while i < len {
+    for i in 0..len {
         let ch = hal_mmio_r8(buf + i);
         hal_serial_putc(ch);
-        i = i + 1;
     }
 }
 
@@ -644,7 +662,7 @@ fn write_tss_descriptor(gdt_base: usize, tss_base: u64, tss_limit: u64) using (M
     hal_mmio_w64(gdt_base + 6 * 8, hi);
 }
 
-export "C" fn hal_gdt_tss_init() using (Mem, Asm, FFI) {
+export "C" fn hal_gdt_tss_init() using (Mem, Asm, FFI) where static requires(7 * 8 == 56) {
     let tss_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_tss)) };
     let tss_sz: usize = 104;
     hal_memzero(tss_addr, tss_sz);
@@ -655,11 +673,16 @@ export "C" fn hal_gdt_tss_init() using (Mem, Asm, FFI) {
         g_tss.rsp[0] = kstack_addr as u64;
         g_tss.ist[0] = ist1_addr as u64;
         g_tss.iomap_base = 104;
-        g_gdt[0] = 0x0000000000000000; // 0x00: Null
-        g_gdt[1] = 0x00AF9A000000FFFF; // 0x08: Kernel CS (64-bit RX)
-        g_gdt[2] = 0x00AF92000000FFFF; // 0x10: Kernel DS (64-bit RW)
-        g_gdt[3] = 0x00AFF2000000FFFF; // 0x18: User DS
-        g_gdt[4] = 0x00AFFA000000FFFF; // 0x20: User CS
+        let gdt_entries: [u64; 5] = [
+            0x0000000000000000, // 0x00: Null
+            0x00AF9A000000FFFF, // 0x08: Kernel CS (64-bit RX)
+            0x00AF92000000FFFF, // 0x10: Kernel DS (64-bit RW)
+            0x00AFF2000000FFFF, // 0x18: User DS
+            0x00AFFA000000FFFF, // 0x20: User CS
+        ];
+        comptime for i in 0..5 {
+            g_gdt[i] = gdt_entries[i];
+        }
     }
     let gdt_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_gdt[0])) };
     write_tss_descriptor(gdt_addr, tss_addr as u64, (tss_sz - 1) as u64);
@@ -684,14 +707,17 @@ fn idt_set_gate(vec: u8, handler: u64, ist: u8) using (Mem) {
         g_idt[idx].offset_low = (handler & 0xFFFF) as u16;
         g_idt[idx].selector = 0x08;
         g_idt[idx].ist = ist & 0x7;
-        g_idt[idx].type_attr = 0x8E; // Present | DPL=0 | 64-bit Interrupt Gate
+        var attr_bits: BitSet[IdtAttrBit, u8] = BitSet.[IdtAttrBit, u8].from_raw(0x0E);
+        attr_bits.inout.insert(IdtAttrBit.Present);
+        g_idt[idx].type_attr = attr_bits.raw();
+        // Present | DPL=0 | 64-bit Interrupt Gate
         g_idt[idx].offset_mid = ((handler >> 16) & 0xFFFF) as u16;
         g_idt[idx].offset_high = ((handler >> 32) & 0xFFFFFFFF) as u32;
         g_idt[idx].zero = 0;
     }
 }
 
-export "C" fn hal_idt_init() using (Mem, Asm) {
+export "C" fn hal_idt_init() using (Mem, Asm) where static requires(256 * 16 == 4096) {
     var def_handler: u64 = 0;
     var irq0_addr: u64 = 0;
     var apic_timer_addr: u64 = 0;
@@ -703,21 +729,17 @@ export "C" fn hal_idt_init() using (Mem, Asm) {
         @asm("leaq apic_spurious_stub(%%rip), %0", out("=r", apic_spurious_addr));
     }
 
-    var i: u32 = 0;
-    while i < 256 {
+    for i in 0..256 {
         idt_set_gate(i as u8, def_handler, 0);
-        i = i + 1;
     }
     let tbl_addr: usize = raw(Mem) { @ptr_to_int(@ptr_of(isr_stub_table[0])) };
-    i = 0;
-    while i < 32 {
+    for i in 0..32 {
         var ist: u8 = 0;
         if i == 8 {
             ist = 1; // Use IST1 for #DF (vector 8)
         }
         let stub = hal_mmio_r64(tbl_addr + (i as usize) * 8);
         idt_set_gate(i as u8, stub, ist);
-        i = i + 1;
     }
     idt_set_gate(32, irq0_addr, 0);
     idt_set_gate(K12_APIC_TIMER_VEC, apic_timer_addr, 0);
@@ -738,7 +760,7 @@ export "C" fn hal_ap_gdt_tss_and_idt_init(
     ap_stack_top: u64,
     ap_ist1_top: u64,
     ap_syscall_stack_top: u64
-) using (Mem, Asm, FFI) {
+) using (Mem, Asm, FFI) where static requires(7 * 8 == 56) {
     let tss_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_tss)) };
     let tss_sz: usize = 104;
     hal_memzero(tss_addr, tss_sz);
@@ -746,11 +768,16 @@ export "C" fn hal_ap_gdt_tss_and_idt_init(
         g_ap_tss.rsp[0] = ap_stack_top;
         g_ap_tss.ist[0] = ap_ist1_top;
         g_ap_tss.iomap_base = 104;
-        g_ap_gdt[0] = 0x0000000000000000;
-        g_ap_gdt[1] = 0x00AF9A000000FFFF;
-        g_ap_gdt[2] = 0x00AF92000000FFFF;
-        g_ap_gdt[3] = 0x00AFF2000000FFFF;
-        g_ap_gdt[4] = 0x00AFFA000000FFFF;
+        let gdt_entries: [u64; 5] = [
+            0x0000000000000000,
+            0x00AF9A000000FFFF,
+            0x00AF92000000FFFF,
+            0x00AFF2000000FFFF,
+            0x00AFFA000000FFFF,
+        ];
+        comptime for i in 0..5 {
+            g_ap_gdt[i] = gdt_entries[i];
+        }
     }
     let gdt_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_gdt[0])) };
     write_tss_descriptor(gdt_addr, tss_addr as u64, (tss_sz - 1) as u64);

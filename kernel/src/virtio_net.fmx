@@ -25,6 +25,28 @@ pub frozen struct VirtioNetDescFlags {
     @bits(2, 1) pub indirect: u16,
 }
 
+enum VirtioNetStatusBit {
+    Acknowledge = 0,
+    Driver = 1,
+    DriverOk = 2,
+    FeaturesOk = 3,
+    Failed = 7,
+}
+
+enum VirtioNetDescFlag {
+    Next = 0,
+    Write = 1,
+    Indirect = 2,
+}
+
+enum VirtioNetFeatBit {
+    Mac = 5,
+}
+
+enum VirtioNetFeatHiBit {
+    Version1 = 0,
+}
+
 // VirtIO 1.0 PCI Common Configuration register offsets (Spec §4.1.4.3).
 const REG_DEV_FEAT_SEL: usize = 0;
 const REG_DEV_FEAT: usize = 4;
@@ -138,7 +160,9 @@ fn write_u64_pair(addr: usize, val: u64) using (Mem) {
 }
 
 @no_recursion
-fn write_virtq_desc(desc_base: usize, idx: usize, buf_pa: u64, len: u32, flags: u16, next: u16) using (Mem) {
+fn write_virtq_desc(desc_base: usize, idx: usize, buf_pa: u64, len: u32, flags: u16, next: u16) using (Mem)
+    where requires(idx < 16)
+{
     let entry = desc_base + idx * 16;
     write_u64_pair(entry, buf_pa);
     mmio_w32(entry + 8, len);
@@ -147,7 +171,9 @@ fn write_virtq_desc(desc_base: usize, idx: usize, buf_pa: u64, len: u32, flags: 
 }
 
 @no_recursion
-fn frame_put_be16(inout f: NetFrameBuf, off: usize, val: u16) {
+fn frame_put_be16(inout f: NetFrameBuf, off: usize, val: u16)
+    where requires(off + 2 <= NET_FRAME_CAP)
+{
     if off + 2 <= NET_FRAME_CAP {
         f.data[off] = ((val >> 8) & 0xFF) as u8;
         f.data[off + 1] = (val & 0xFF) as u8;
@@ -155,7 +181,9 @@ fn frame_put_be16(inout f: NetFrameBuf, off: usize, val: u16) {
 }
 
 @no_recursion
-fn frame_put_be32(inout f: NetFrameBuf, off: usize, val: u32) {
+fn frame_put_be32(inout f: NetFrameBuf, off: usize, val: u32)
+    where requires(off + 4 <= NET_FRAME_CAP)
+{
     if off + 4 <= NET_FRAME_CAP {
         f.data[off] = ((val >> 24) & 0xFF) as u8;
         f.data[off + 1] = ((val >> 16) & 0xFF) as u8;
@@ -165,7 +193,9 @@ fn frame_put_be32(inout f: NetFrameBuf, off: usize, val: u32) {
 }
 
 @no_recursion
-fn frame_be16(inout f: NetFrameBuf, off: usize) -> u16 {
+fn frame_be16(inout f: NetFrameBuf, off: usize) -> u16
+    where requires(off + 2 <= NET_FRAME_CAP)
+{
     if off + 2 > (f.len as usize) || off + 2 > NET_FRAME_CAP {
         return 0;
     }
@@ -175,7 +205,9 @@ fn frame_be16(inout f: NetFrameBuf, off: usize) -> u16 {
 }
 
 @no_recursion
-fn frame_be32(inout f: NetFrameBuf, off: usize) -> u32 {
+fn frame_be32(inout f: NetFrameBuf, off: usize) -> u32
+    where requires(off + 4 <= NET_FRAME_CAP)
+{
     if off + 4 > (f.len as usize) || off + 4 > NET_FRAME_CAP {
         return 0;
     }
@@ -210,11 +242,11 @@ fn ipv4_header_checksum(inout f: NetFrameBuf, off: usize, len: usize) -> u16 {
             break;
         }
         let w = ((f.data[off + i] as u32) << 8) | (f.data[off + i + 1] as u32);
-        sum = sum + w;
-        i = i + 2;
+        sum += w;
+        i += 2;
     }
     if i < len && off + i < NET_FRAME_CAP {
-        sum = sum + ((f.data[off + i] as u32) << 8);
+        sum += ((f.data[off + i] as u32) << 8);
     }
     return ones_comp_fold(sum);
 }
@@ -222,12 +254,12 @@ fn ipv4_header_checksum(inout f: NetFrameBuf, off: usize, len: usize) -> u16 {
 @no_recursion
 fn udp_packet_checksum(src_ip: u32, dst_ip: u32, inout f: NetFrameBuf, udp_off: usize, udp_len: usize) -> u16 {
     var sum: u32 = 0;
-    sum = sum + ((src_ip >> 16) & 0xFFFF);
-    sum = sum + (src_ip & 0xFFFF);
-    sum = sum + ((dst_ip >> 16) & 0xFFFF);
-    sum = sum + (dst_ip & 0xFFFF);
-    sum = sum + (IP_PROTO_UDP as u32);
-    sum = sum + (udp_len as u32);
+    sum += ((src_ip >> 16) & 0xFFFF);
+    sum += (src_ip & 0xFFFF);
+    sum += ((dst_ip >> 16) & 0xFFFF);
+    sum += (dst_ip & 0xFFFF);
+    sum += (IP_PROTO_UDP as u32);
+    sum += (udp_len as u32);
 
     var i: usize = 0;
     loop(max = 512) {
@@ -238,11 +270,11 @@ fn udp_packet_checksum(src_ip: u32, dst_ip: u32, inout f: NetFrameBuf, udp_off: 
             break;
         }
         let w = ((f.data[udp_off + i] as u32) << 8) | (f.data[udp_off + i + 1] as u32);
-        sum = sum + w;
-        i = i + 2;
+        sum += w;
+        i += 2;
     }
     if i < udp_len && udp_off + i < NET_FRAME_CAP {
-        sum = sum + ((f.data[udp_off + i] as u32) << 8);
+        sum += ((f.data[udp_off + i] as u32) << 8);
     }
     let res = ones_comp_fold(sum);
     if res == 0 {
@@ -254,12 +286,12 @@ fn udp_packet_checksum(src_ip: u32, dst_ip: u32, inout f: NetFrameBuf, udp_off: 
 @no_recursion
 fn udp_verify_checksum(src_ip: u32, dst_ip: u32, inout f: NetFrameBuf, udp_off: usize, udp_len: usize) -> u16 {
     var sum: u32 = 0;
-    sum = sum + ((src_ip >> 16) & 0xFFFF);
-    sum = sum + (src_ip & 0xFFFF);
-    sum = sum + ((dst_ip >> 16) & 0xFFFF);
-    sum = sum + (dst_ip & 0xFFFF);
-    sum = sum + (IP_PROTO_UDP as u32);
-    sum = sum + (udp_len as u32);
+    sum += ((src_ip >> 16) & 0xFFFF);
+    sum += (src_ip & 0xFFFF);
+    sum += ((dst_ip >> 16) & 0xFFFF);
+    sum += (dst_ip & 0xFFFF);
+    sum += (IP_PROTO_UDP as u32);
+    sum += (udp_len as u32);
 
     var i: usize = 0;
     loop(max = 512) {
@@ -270,11 +302,11 @@ fn udp_verify_checksum(src_ip: u32, dst_ip: u32, inout f: NetFrameBuf, udp_off: 
             break;
         }
         let w = ((f.data[udp_off + i] as u32) << 8) | (f.data[udp_off + i + 1] as u32);
-        sum = sum + w;
-        i = i + 2;
+        sum += w;
+        i += 2;
     }
     if i < udp_len && udp_off + i < NET_FRAME_CAP {
-        sum = sum + ((f.data[udp_off + i] as u32) << 8);
+        sum += ((f.data[udp_off + i] as u32) << 8);
     }
     return ones_comp_fold(sum);
 }
@@ -296,7 +328,9 @@ export "C" fn fermix_virtio_net_init(
     tx_dma_base: usize,
     local_ip: u32,
     gw_ip: u32,
-) -> i64 using (Mem) {
+) -> i64 using (Mem)
+    where static requires(VQ_SIZE == 16)
+{
     if common_va == 0 || notify_va == 0 || device_va == 0 {
         return -1;
     }
@@ -305,7 +339,8 @@ export "C" fn fermix_virtio_net_init(
     }
 
     // 1. Reset device (status = 0) and poll until reset completes.
-    mmio_w8(common_va + REG_DEVICE_STATUS, 0);
+    let reset_bits: BitSet[VirtioNetStatusBit, u8] = BitSet.[VirtioNetStatusBit, u8].empty();
+    mmio_w8(common_va + REG_DEVICE_STATUS, reset_bits.raw());
     var reset_ok: i64 = 0;
     loop(max = 1024) {
         if mmio_r8(common_va + REG_DEVICE_STATUS) == 0 {
@@ -317,12 +352,12 @@ export "C" fn fermix_virtio_net_init(
         return -3;
     }
 
-    // 2. Set ACKNOWLEDGE | DRIVER via @bf_set.
-    var dstat: u8 = 0;
-    dstat = @bf_set.[u8](dstat, 0, 1, 1); // ACKNOWLEDGE
-    mmio_w8(common_va + REG_DEVICE_STATUS, dstat);
-    dstat = @bf_set.[u8](dstat, 1, 1, 1); // DRIVER
-    mmio_w8(common_va + REG_DEVICE_STATUS, dstat);
+    // 2. Set ACKNOWLEDGE | DRIVER via zero-cost BitSet.
+    var st_bits: BitSet[VirtioNetStatusBit, u8] = BitSet.[VirtioNetStatusBit, u8].empty();
+    st_bits.inout.insert(VirtioNetStatusBit.Acknowledge);
+    mmio_w8(common_va + REG_DEVICE_STATUS, st_bits.raw());
+    st_bits.inout.insert(VirtioNetStatusBit.Driver);
+    mmio_w8(common_va + REG_DEVICE_STATUS, st_bits.raw());
 
     // 3. Negotiate VIRTIO_F_VERSION_1 (bit 32) and VIRTIO_NET_F_MAC (bit 5).
     //    Deliberately leave CSUM/MRG_RXBUF disabled so virtio_net_hdr_v1 == 12 bytes.
@@ -330,23 +365,27 @@ export "C" fn fermix_virtio_net_init(
     let dev_feat_lo = mmio_r32(common_va + REG_DEV_FEAT);
     mmio_w32(common_va + REG_DEV_FEAT_SEL, 1);
     let dev_feat_hi = mmio_r32(common_va + REG_DEV_FEAT);
-    if @bf_get.[u32](dev_feat_hi, 0, 1) != 1 {
+    let feat_hi_bits: BitSet[VirtioNetFeatHiBit, u32] = BitSet.[VirtioNetFeatHiBit, u32].from_raw(dev_feat_hi);
+    if !feat_hi_bits.contains(VirtioNetFeatHiBit.Version1) {
         return -4;
     }
-    var drv_feat_lo: u32 = 0;
-    if @bf_get.[u32](dev_feat_lo, 5, 1) == 1 {
-        drv_feat_lo = @bf_set.[u32](drv_feat_lo, 5, 1, 1);
+    var drv_feat_bits: BitSet[VirtioNetFeatBit, u32] = BitSet.[VirtioNetFeatBit, u32].empty();
+    let dev_feat_bits: BitSet[VirtioNetFeatBit, u32] = BitSet.[VirtioNetFeatBit, u32].from_raw(dev_feat_lo);
+    if dev_feat_bits.contains(VirtioNetFeatBit.Mac) {
+        drv_feat_bits.inout.insert(VirtioNetFeatBit.Mac);
     }
     mmio_w32(common_va + REG_DRV_FEAT_SEL, 0);
-    mmio_w32(common_va + REG_DRV_FEAT, drv_feat_lo);
+    mmio_w32(common_va + REG_DRV_FEAT, drv_feat_bits.raw());
     mmio_w32(common_va + REG_DRV_FEAT_SEL, 1);
-    mmio_w32(common_va + REG_DRV_FEAT, 1);
+    let v1_bits: BitSet[VirtioNetFeatHiBit, u32] = BitSet.[VirtioNetFeatHiBit, u32].singleton(VirtioNetFeatHiBit.Version1);
+    mmio_w32(common_va + REG_DRV_FEAT, v1_bits.raw());
 
     // 4. Set FEATURES_OK and verify acceptance.
-    dstat = @bf_set.[u8](dstat, 3, 1, 1);
-    mmio_w8(common_va + REG_DEVICE_STATUS, dstat);
+    st_bits.inout.insert(VirtioNetStatusBit.FeaturesOk);
+    mmio_w8(common_va + REG_DEVICE_STATUS, st_bits.raw());
     let st_check = mmio_r8(common_va + REG_DEVICE_STATUS);
-    if @bf_get.[u8](st_check, 3, 1) != 1 {
+    let check_bits: BitSet[VirtioNetStatusBit, u8] = BitSet.[VirtioNetStatusBit, u8].from_raw(st_check);
+    if !check_bits.contains(VirtioNetStatusBit.FeaturesOk) {
         return -5;
     }
 
@@ -358,7 +397,7 @@ export "C" fn fermix_virtio_net_init(
         }
         st.mac[mi] = mmio_r8(device_va + mi);
         st.gw_mac[mi] = 0;
-        mi = mi + 1;
+        mi += 1;
     }
 
     // 6. Configure Queue 0 (RX receiveq1).
@@ -402,11 +441,13 @@ export "C" fn fermix_virtio_net_init(
     mmio_w16(common_va + REG_QUEUE_ENABLE, 1);
 
     // 8. Transition device to DRIVER_OK.
-    dstat = @bf_set.[u8](st_check, 2, 1, 1);
-    mmio_w8(common_va + REG_DEVICE_STATUS, dstat);
+    var final_bits: BitSet[VirtioNetStatusBit, u8] = BitSet.[VirtioNetStatusBit, u8].from_raw(st_check);
+    final_bits.inout.insert(VirtioNetStatusBit.DriverOk);
+    mmio_w8(common_va + REG_DEVICE_STATUS, final_bits.raw());
 
     // 9. Pre-post 4 RX descriptors (device-writable) into Queue 0 and ring doorbell.
-    let fl_write: u16 = @bf_set.[u16](0, 1, 1, 1);
+    let write_bits: BitSet[VirtioNetDescFlag, u16] = BitSet.[VirtioNetDescFlag, u16].singleton(VirtioNetDescFlag.Write);
+    let fl_write = write_bits.raw();
     var ri: usize = 0;
     loop(max = 4) {
         if ri >= RX_SLOT_COUNT {
@@ -415,7 +456,7 @@ export "C" fn fermix_virtio_net_init(
         let buf_pa = (rx_dma_base + ri * RX_SLOT_STRIDE) as u64;
         write_virtq_desc(rx_desc, ri, buf_pa, RX_SLOT_STRIDE as u32, fl_write, 0);
         mmio_w16(rx_avail + 4 + ri * 2, ri as u16);
-        ri = ri + 1;
+        ri += 1;
     }
     mmio_w16(rx_avail + 2, RX_SLOT_COUNT as u16);
     let rx_doorbell = notify_va + (rx_notify_off as usize) * (notify_off_mul as usize);
@@ -455,7 +496,7 @@ export "C" fn fermix_virtio_net_tx(inout st: VirtioNetState, inout frame: NetFra
             break;
         }
         mmio_w8(st.tx_dma_base + hi, 0);
-        hi = hi + 1;
+        hi += 1;
     }
     // Copy Ethernet frame immediately after the 12-byte VirtIO header.
     var bi: usize = 0;
@@ -464,7 +505,7 @@ export "C" fn fermix_virtio_net_tx(inout st: VirtioNetState, inout frame: NetFra
             break;
         }
         mmio_w8(st.tx_dma_base + VIRTIO_NET_HDR_LEN + bi, frame.data[bi]);
-        bi = bi + 1;
+        bi += 1;
     }
 
     let desc_idx = (st.tx_avail_idx as usize) & 15;
@@ -495,7 +536,7 @@ export "C" fn fermix_virtio_net_tx(inout st: VirtioNetState, inout frame: NetFra
         return -2;
     }
     st.tx_avail_idx = next_idx;
-    st.tx_packets = st.tx_packets + 1;
+    st.tx_packets += 1;
     return 0;
 }
 
@@ -523,7 +564,7 @@ export "C" fn fermix_virtio_net_rx_poll(inout st: VirtioNetState, inout out_fram
     let elem_addr = rx_used + 4 + used_slot * 8;
     let desc_id = mmio_r32(elem_addr);
     let total_len = mmio_r32(elem_addr + 4);
-    st.rx_used_idx = st.rx_used_idx + 1;
+    st.rx_used_idx += 1;
 
     var eth_len: usize = 0;
     if (total_len as usize) > VIRTIO_NET_HDR_LEN {
@@ -541,19 +582,19 @@ export "C" fn fermix_virtio_net_rx_poll(inout st: VirtioNetState, inout out_fram
                 break;
             }
             out_frame.data[bi] = mmio_r8(src_base + bi);
-            bi = bi + 1;
+            bi += 1;
         }
         // Re-post consumed descriptor to RX avail ring.
         let avail_slot = (st.rx_avail_idx as usize) & 15;
         mmio_w16(rx_avail + 4 + avail_slot * 2, desc_id as u16);
-        st.rx_avail_idx = st.rx_avail_idx + 1;
+        st.rx_avail_idx += 1;
         mmio_w16(rx_avail + 2, st.rx_avail_idx);
         let rx_doorbell = st.notify_va + (st.rx_notify_off as usize) * (st.notify_off_mul as usize);
         mmio_w16(rx_doorbell, 0);
     }
 
     out_frame.len = eth_len as u32;
-    st.rx_packets = st.rx_packets + 1;
+    st.rx_packets += 1;
     return eth_len as i64;
 }
 
@@ -571,7 +612,7 @@ export "C" fn fermix_net_build_arp_request(inout st: VirtioNetState, inout frame
         }
         frame.data[i] = 0xFF;
         frame.data[6 + i] = st.mac[i];
-        i = i + 1;
+        i += 1;
     }
     frame.inout.put_be16(12, ETH_TYPE_ARP);
 
@@ -589,7 +630,7 @@ export "C" fn fermix_net_build_arp_request(inout st: VirtioNetState, inout frame
         }
         frame.data[22 + j] = st.mac[j];
         frame.data[32 + j] = 0;
-        j = j + 1;
+        j += 1;
     }
     frame.inout.put_be32(28, st.local_ip);
     frame.inout.put_be32(38, target_ip);
@@ -601,7 +642,7 @@ export "C" fn fermix_net_build_arp_request(inout st: VirtioNetState, inout frame
             break;
         }
         frame.data[k] = 0;
-        k = k + 1;
+        k += 1;
     }
     frame.len = 60;
     return 60;
@@ -631,7 +672,7 @@ export "C" fn fermix_net_handle_arp_reply(inout st: VirtioNetState, inout frame:
             break;
         }
         st.gw_mac[i] = frame.data[22 + i];
-        i = i + 1;
+        i += 1;
     }
     st.arp_resolved = 1;
     return 0;
@@ -659,7 +700,7 @@ export "C" fn fermix_net_build_udp_dns_query(
         }
         frame.data[i] = st.gw_mac[i];
         frame.data[6 + i] = st.mac[i];
-        i = i + 1;
+        i += 1;
     }
     frame.inout.put_be16(12, ETH_TYPE_IPV4);
 
@@ -693,18 +734,11 @@ export "C" fn fermix_net_build_udp_dns_query(
     frame.inout.put_be16(dns_off + 6, 0);      // ANCOUNT=0
     frame.inout.put_be16(dns_off + 8, 0);      // NSCOUNT=0
     frame.inout.put_be16(dns_off + 10, 0);     // ARCOUNT=0
-    // QNAME: \x06fermix\x02os\x00
-    frame.data[dns_off + 12] = 6;
-    frame.data[dns_off + 13] = 102; // 'f'
-    frame.data[dns_off + 14] = 101; // 'e'
-    frame.data[dns_off + 15] = 114; // 'r'
-    frame.data[dns_off + 16] = 109; // 'm'
-    frame.data[dns_off + 17] = 105; // 'i'
-    frame.data[dns_off + 18] = 120; // 'x'
-    frame.data[dns_off + 19] = 2;
-    frame.data[dns_off + 20] = 111; // 'o'
-    frame.data[dns_off + 21] = 115; // 's'
-    frame.data[dns_off + 22] = 0;
+    // QNAME: \x06fermix\x02os\x00 via Fermix 1.0 byte string literal.
+    let qname: [u8; 11] = b"\x06fermix\x02os\x00";
+    for qi in 0..11 {
+        frame.data[dns_off + 12 + (qi as usize)] = qname[qi];
+    }
     frame.inout.put_be16(dns_off + 23, 1); // QTYPE = A
     frame.inout.put_be16(dns_off + 25, 1); // QCLASS = IN
 
@@ -793,13 +827,13 @@ export "C" fn fermix_virtio_net_self_test() -> i64 {
     st.local_ip = 0x0A00020F; // 10.0.2.15
     st.gw_ip = 0x0A000202;    // 10.0.2.2
 
-    // 1. Verify VirtIO status bitfield operations.
-    var dstat: u8 = 0;
-    dstat = @bf_set.[u8](dstat, 0, 1, 1);
-    dstat = @bf_set.[u8](dstat, 1, 1, 1);
-    dstat = @bf_set.[u8](dstat, 3, 1, 1);
-    dstat = @bf_set.[u8](dstat, 2, 1, 1);
-    if dstat != 15 {
+    // 1. Verify VirtIO status BitSet operations (zero-cost BitSet over wire bits).
+    var st_bits: BitSet[VirtioNetStatusBit, u8] = BitSet.[VirtioNetStatusBit, u8].empty();
+    st_bits.inout.insert(VirtioNetStatusBit.Acknowledge);
+    st_bits.inout.insert(VirtioNetStatusBit.Driver);
+    st_bits.inout.insert(VirtioNetStatusBit.FeaturesOk);
+    st_bits.inout.insert(VirtioNetStatusBit.DriverOk);
+    if st_bits.raw() != 15 {
         return -1;
     }
 

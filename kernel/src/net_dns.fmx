@@ -78,7 +78,9 @@ where requires(pos + 4 <= pkt.len)
 }
 
 @no_recursion
-export "C" fn dns_parse_header(pkt: [u8]) -> DnsHeader {
+export "C" fn dns_parse_header(pkt: [u8]) -> DnsHeader
+where static requires(12 == 0x0C)
+{
     var h: DnsHeader = @zeroed();
     if pkt.len < 12 {
         h.err = DnsError.TruncatedHeader;
@@ -100,7 +102,9 @@ export "C" fn dns_parse_header(pkt: [u8]) -> DnsHeader {
 }
 
 @no_recursion
-export "C" fn dns_skip_name(pkt: [u8], start_offset: u32) -> DnsNameResult {
+export "C" fn dns_skip_name(pkt: [u8], start_offset: u32) -> DnsNameResult
+where static requires(128 > 0)
+{
     var res: DnsNameResult = @zeroed();
     let total_len = pkt.len as u32;
     if start_offset >= total_len {
@@ -162,7 +166,7 @@ export "C" fn dns_skip_name(pkt: [u8], start_offset: u32) -> DnsNameResult {
                 jumped = 1;
             }
 
-            jumps = jumps + 1;
+            jumps += 1;
             if jumps > 16 {
                 res.err = DnsError.CompressionLoop;
                 return res;
@@ -202,7 +206,7 @@ export "C" fn dns_skip_name(pkt: [u8], start_offset: u32) -> DnsNameResult {
             }
 
             wire_len = new_wire;
-            label_count = label_count + 1;
+            label_count += 1;
             pos = label_end;
         }
     }
@@ -212,7 +216,9 @@ export "C" fn dns_skip_name(pkt: [u8], start_offset: u32) -> DnsNameResult {
 }
 
 @no_recursion
-export "C" fn dns_parse_question(pkt: [u8], offset: u32) -> DnsQuestion {
+export "C" fn dns_parse_question(pkt: [u8], offset: u32) -> DnsQuestion
+where static requires(4 == 0x04)
+{
     var q: DnsQuestion = @zeroed();
     let name = dns_skip_name(pkt, offset);
     match name.err {
@@ -245,7 +251,9 @@ export "C" fn dns_parse_question(pkt: [u8], offset: u32) -> DnsQuestion {
 }
 
 @no_recursion
-export "C" fn dns_parse_rr(pkt: [u8], offset: u32) -> DnsRrView {
+export "C" fn dns_parse_rr(pkt: [u8], offset: u32) -> DnsRrView
+where static requires(10 == 0x0A)
+{
     var rr: DnsRrView = @zeroed();
     let name = dns_skip_name(pkt, offset);
     match name.err {
@@ -297,7 +305,9 @@ export "C" fn dns_parse_rr(pkt: [u8], offset: u32) -> DnsRrView {
 }
 
 @no_recursion
-export "C" fn fermix_dns_resolve_a_record(pkt: [u8], expected_id: u16, inout out_ip: u32) -> i64 {
+export "C" fn fermix_dns_resolve_a_record(pkt: [u8], expected_id: u16, inout out_ip: u32) -> i64
+where static requires(4 == 0x04)
+{
     let hdr = dns_parse_header(pkt);
     match hdr.err {
         DnsError.Ok => {},

@@ -567,5 +567,36 @@ class TraeAdaptiveCircuitBreakerTests(unittest.TestCase):
                 )
             self.assertEqual(res, {})
 
+    def test_blocked_pr_does_not_stall_wip_backpressure_and_wait_cap_is_short(self) -> None:
+        import tempfile
+
+        self.assertLessEqual(guard.DEFAULT_HOOK_WIP_WAIT_TIMEOUT, 15.0)
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "relay.json"
+            env = {
+                "FERMIX_NIGHT_RELAY": "1",
+                "FERMIX_HOOK_STATE_FILE": str(state_file),
+                "FERMIX_HOOK_MAX_INFLIGHT_PRS": "2",
+                "FERMIX_HOOK_LANE": "lane:agent-1",
+            }
+            blocked_pr = self._make_open_pr(170, head_ref="feat/blocked-170")
+            blocked_pr["mergeStateStatus"] = "BLOCKED"
+            with mock.patch.dict(os.environ, env, clear=False):
+                res = guard.handle_night_relay(
+                    ROOT,
+                    current_pr_fetcher=lambda _r: None,
+                    open_prs_fetcher=lambda _r: [
+                        blocked_pr,
+                        self._make_open_pr(188, head_ref="feat/pr-188"),
+                    ],
+                    ready_issues_fetcher=lambda _r: [
+                        {"number": 404, "title": "must not stall", "body": "", "labels": []}
+                    ],
+                    git_clean_checker=lambda _r: True,
+                    git_head_getter=lambda _r: "sha-wip-blocked",
+                )
+            self.assertEqual((res.get("relay") or {}).get("slot_action"), "next-ready")
+            self.assertEqual((res.get("relay") or {}).get("next_issue"), 404)
+
 if __name__ == "__main__":
     unittest.main()

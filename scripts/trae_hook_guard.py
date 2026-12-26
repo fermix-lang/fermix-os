@@ -1227,10 +1227,13 @@ HOOK_MAX_PR_RETRIES_ENV_VAR = "FERMIX_HOOK_MAX_PR_RETRIES"
 HOOK_LANE_ENV_VAR = "FERMIX_HOOK_LANE"
 HOOK_MAX_INFLIGHT_PRS_ENV_VAR = "FERMIX_HOOK_MAX_INFLIGHT_PRS"
 HOOK_MAX_CONSECUTIVE_FAILURES_ENV_VAR = "FERMIX_HOOK_MAX_CONSECUTIVE_FAILURES"
+HOOK_WIP_WAIT_TIMEOUT_ENV_VAR = "FERMIX_HOOK_WIP_WAIT_TIMEOUT"
 
 DEFAULT_HOOK_MAX_CHAIN = 3
 DEFAULT_HOOK_WAIT_TIMEOUT = 600.0
 DEFAULT_HOOK_POLL_INTERVAL = 25.0
+DEFAULT_HOOK_WIP_WAIT_TIMEOUT = 15.0
+DEFAULT_HOOK_WIP_POLL_INTERVAL = 5.0
 DEFAULT_HOOK_MAX_RETRIES = 2
 DEFAULT_HOOK_MAX_PR_RETRIES = 2
 DEFAULT_HOOK_MAX_INFLIGHT_PRS = 3
@@ -1837,6 +1840,9 @@ def _get_inflight_lane_prs(
             continue
         if _human_review_gate_labels(pr):
             continue
+        merge_state = str(pr.get("mergeStateStatus") or "").upper()
+        if merge_state in {"BLOCKED", "DIRTY", "CONFLICTING"}:
+            continue
         if active_lanes:
             pr_lanes = _extract_lane_labels(pr.get("labels"))
             if pr_lanes and not (pr_lanes & active_lanes):
@@ -2035,11 +2041,15 @@ def handle_night_relay(
         if len(inflight_prs) >= max_inflight_prs:
             oldest_pr = inflight_prs[0]
             oldest_pr_num = int(oldest_pr["number"])
+            wip_wait_timeout = _get_env_float(
+                HOOK_WIP_WAIT_TIMEOUT_ENV_VAR, DEFAULT_HOOK_WIP_WAIT_TIMEOUT, minimum=0.0
+            )
+            wip_poll_interval = min(poll_interval, DEFAULT_HOOK_WIP_POLL_INTERVAL)
             outcome, updated_pr, failed_after_wait = _wait_for_inflight_pr_resolution(
                 repo_root,
                 oldest_pr_num,
-                timeout_seconds=wait_timeout,
-                poll_interval_seconds=poll_interval,
+                timeout_seconds=wip_wait_timeout,
+                poll_interval_seconds=wip_poll_interval,
                 pr_fetcher=pr_by_number_fetcher,
                 git_fetch_verifier=git_fetch_verifier,
                 sleep_fn=sleep_fn,

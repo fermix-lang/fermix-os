@@ -24,6 +24,24 @@ pub frozen struct VirtqDescFlags {
     @bits(2, 1) pub indirect: u16,
 }
 
+enum VirtioStatusBit {
+    Acknowledge = 0,
+    Driver = 1,
+    DriverOk = 2,
+    FeaturesOk = 3,
+    Failed = 7,
+}
+
+enum VirtqDescFlag {
+    Next = 0,
+    Write = 1,
+    Indirect = 2,
+}
+
+enum VirtioFeatHiBit {
+    Version1 = 0,
+}
+
 // VirtIO 1.0 PCI Common Configuration register offsets (Spec §4.1.4.3).
 const REG_DEV_FEAT_SEL: usize = 0;
 const REG_DEV_FEAT: usize = 4;
@@ -110,7 +128,9 @@ fn write_u64_pair(addr: usize, val: u64) using (Mem) {
 }
 
 @no_recursion
-fn write_virtq_desc(desc_base: usize, idx: usize, buf_pa: u64, len: u32, flags: u16, next: u16) using (Mem) {
+fn write_virtq_desc(desc_base: usize, idx: usize, buf_pa: u64, len: u32, flags: u16, next: u16) using (Mem)
+    where requires(idx < 16)
+{
     let entry = desc_base + idx * 16;
     write_u64_pair(entry, buf_pa);
     mmio_w32(entry + 8, len);
@@ -127,7 +147,9 @@ fn virtio_blk_transfer_sector(
     dma_base: usize,
     sector: u64,
     req_type: u32,
-) -> i64 using (Mem) {
+) -> i64 using (Mem)
+    where static requires(VQ_SIZE == 16)
+{
     if common_va == 0 || notify_va == 0 || vq_base == 0 || dma_base == 0 {
         return -1;
     }
@@ -149,9 +171,14 @@ fn virtio_blk_transfer_sector(
     write_u64_pair(req_addr + 8, sector);
     mmio_w8(status_addr, 255); // sentinel 0xFF until device writes 0 (VIRTIO_BLK_S_OK)
 
-    let fl_next: u16 = @bf_set.[u16](0, 0, 1, 1);
-    let fl_write: u16 = @bf_set.[u16](0, 1, 1, 1);
-    let fl_write_next: u16 = @bf_set.[u16](fl_next, 1, 1, 1);
+    let next_bits: BitSet[VirtqDescFlag, u16] = BitSet.[VirtqDescFlag, u16].singleton(VirtqDescFlag.Next);
+    let fl_next = next_bits.raw();
+    let write_bits: BitSet[VirtqDescFlag, u16] = BitSet.[VirtqDescFlag, u16].singleton(VirtqDescFlag.Write);
+    let fl_write = write_bits.raw();
+    var write_next_bits: BitSet[VirtqDescFlag, u16] = BitSet.[VirtqDescFlag, u16].empty();
+    write_next_bits.inout.insert(VirtqDescFlag.Next);
+    write_next_bits.inout.insert(VirtqDescFlag.Write);
+    let fl_write_next = write_next_bits.raw();
 
     // For VIRTIO_BLK_T_IN (read), device writes into data buffer (VIRTQ_DESC_F_WRITE).
     // For VIRTIO_BLK_T_OUT (write), device reads from data buffer (no VIRTQ_DESC_F_WRITE).
@@ -276,13 +303,16 @@ export "C" fn fermix_virtio_blk_probe_and_read_sector0(
     device_va: usize,
     vq_base: usize,
     dma_base: usize,
-) -> i64 using (Mem) {
+) -> i64 using (Mem)
+    where static requires(VQ_SIZE == 16)
+{
     if common_va == 0 || notify_va == 0 || device_va == 0 || vq_base == 0 || dma_base == 0 {
         return -1;
     }
 
     // 1. Reset device (status = 0) and poll until reset completes.
-    mmio_w8(common_va + REG_DEVICE_STATUS, 0);
+    let reset_bits: BitSet[VirtioStatusBit, u8] = BitSet.[VirtioStatusBit, u8].empty();
+    mmio_w8(common_va + REG_DEVICE_STATUS, reset_bits.raw());
     var reset_ok: i64 = 0;
     loop(max = 1024) {
         if mmio_r8(common_va + REG_DEVICE_STATUS) == 0 {
@@ -294,29 +324,32 @@ export "C" fn fermix_virtio_blk_probe_and_read_sector0(
         return -2;
     }
 
-    // 2. Set ACKNOWLEDGE | DRIVER status bits via @bf_set.
-    var st: u8 = 0;
-    st = @bf_set.[u8](st, 0, 1, 1); // ACKNOWLEDGE
-    mmio_w8(common_va + REG_DEVICE_STATUS, st);
-    st = @bf_set.[u8](st, 1, 1, 1); // DRIVER
-    mmio_w8(common_va + REG_DEVICE_STATUS, st);
+    // 2. Set ACKNOWLEDGE | DRIVER status bits via zero-cost BitSet.
+    var st_bits: BitSet[VirtioStatusBit, u8] = BitSet.[VirtioStatusBit, u8].empty();
+    st_bits.inout.insert(VirtioStatusBit.Acknowledge);
+    mmio_w8(common_va + REG_DEVICE_STATUS, st_bits.raw());
+    st_bits.inout.insert(VirtioStatusBit.Driver);
+    mmio_w8(common_va + REG_DEVICE_STATUS, st_bits.raw());
 
     // 3. Negotiate VirtIO 1.0 modern feature bit (VIRTIO_F_VERSION_1 = bit 32 = word 1 bit 0).
     mmio_w32(common_va + REG_DEV_FEAT_SEL, 1);
     let dev_feat_hi = mmio_r32(common_va + REG_DEV_FEAT);
-    if @bf_get.[u32](dev_feat_hi, 0, 1) != 1 {
+    let feat_bits: BitSet[VirtioFeatHiBit, u32] = BitSet.[VirtioFeatHiBit, u32].from_raw(dev_feat_hi);
+    if !feat_bits.contains(VirtioFeatHiBit.Version1) {
         return -3;
     }
     mmio_w32(common_va + REG_DRV_FEAT_SEL, 0);
     mmio_w32(common_va + REG_DRV_FEAT, 0);
     mmio_w32(common_va + REG_DRV_FEAT_SEL, 1);
-    mmio_w32(common_va + REG_DRV_FEAT, 1);
+    let v1_bits: BitSet[VirtioFeatHiBit, u32] = BitSet.[VirtioFeatHiBit, u32].singleton(VirtioFeatHiBit.Version1);
+    mmio_w32(common_va + REG_DRV_FEAT, v1_bits.raw());
 
     // 4. Set FEATURES_OK and verify the device accepted feature negotiation.
-    st = @bf_set.[u8](st, 3, 1, 1); // FEATURES_OK
-    mmio_w8(common_va + REG_DEVICE_STATUS, st);
+    st_bits.inout.insert(VirtioStatusBit.FeaturesOk);
+    mmio_w8(common_va + REG_DEVICE_STATUS, st_bits.raw());
     let st_check = mmio_r8(common_va + REG_DEVICE_STATUS);
-    if @bf_get.[u8](st_check, 3, 1) != 1 {
+    let check_bits: BitSet[VirtioStatusBit, u8] = BitSet.[VirtioStatusBit, u8].from_raw(st_check);
+    if !check_bits.contains(VirtioStatusBit.FeaturesOk) {
         return -4;
     }
 
@@ -351,8 +384,9 @@ export "C" fn fermix_virtio_blk_probe_and_read_sector0(
     mmio_w16(common_va + REG_QUEUE_ENABLE, 1);
 
     // 7. Set DRIVER_OK to transition VirtIO device live.
-    st = @bf_set.[u8](st_check, 2, 1, 1); // DRIVER_OK
-    mmio_w8(common_va + REG_DEVICE_STATUS, st);
+    var final_bits: BitSet[VirtioStatusBit, u8] = BitSet.[VirtioStatusBit, u8].from_raw(st_check);
+    final_bits.inout.insert(VirtioStatusBit.DriverOk);
+    mmio_w8(common_va + REG_DEVICE_STATUS, final_bits.raw());
 
     // 8. Read sector 0 using VIRTIO_BLK_T_IN and verify K6 magic words.
     let rd_rc = virtio_blk_transfer_sector(

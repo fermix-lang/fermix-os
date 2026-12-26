@@ -10,6 +10,12 @@ module fermix_os_hid;
 
 const HID_MAX_BUTTONS: i64 = 8;
 
+enum HidMouseBit {
+    Left = 0,
+    Right = 1,
+    Middle = 2,
+}
+
 pub resilient struct HidState {
     screen_w: i64,
     screen_h: i64,
@@ -44,7 +50,15 @@ fn sign_extend_i8(v: u8) -> i64 {
 }
 
 @no_recursion
-export "C" fn fermix_hid_init(inout h: HidState, screen_w: i64, screen_h: i64) -> i64 {
+fn left_button_down(buttons: u32) -> bool {
+    let bits: BitSet[HidMouseBit, u32] = BitSet.[HidMouseBit, u32].from_raw(buttons);
+    return bits.contains(HidMouseBit.Left);
+}
+
+@no_recursion
+export "C" fn fermix_hid_init(inout h: HidState, screen_w: i64, screen_h: i64) -> i64
+    where static requires(HID_MAX_BUTTONS == 8)
+{
     if screen_w <= 0 || screen_h <= 0 {
         return -1;
     }
@@ -65,25 +79,14 @@ export "C" fn fermix_hid_init(inout h: HidState, screen_w: i64, screen_h: i64) -
     h.hovered_btn = -1;
     h.clicked_btn = -1;
 
-    var k: i64 = 0;
-    loop(max = 6) {
-        if k >= 6 {
-            break;
-        }
+    for k in 0..6 {
         h.prev_kbd_keys[k] = 0;
-        k = k + 1;
     }
-
-    var b: i64 = 0;
-    loop(max = 8) {
-        if b >= HID_MAX_BUTTONS {
-            break;
-        }
+    for b in 0..HID_MAX_BUTTONS {
         h.btn_x[b] = 0;
         h.btn_y[b] = 0;
         h.btn_w[b] = 0;
         h.btn_h[b] = 0;
-        b = b + 1;
     }
     return 0;
 }
@@ -96,7 +99,9 @@ export "C" fn fermix_hid_register_button(
     y: i64,
     w: i64,
     h_px: i64,
-) -> i64 {
+) -> i64
+    where static requires(HID_MAX_BUTTONS == 8)
+{
     if idx < 0 || idx >= HID_MAX_BUTTONS || w <= 0 || h_px <= 0 {
         return -1;
     }
@@ -111,10 +116,11 @@ export "C" fn fermix_hid_register_button(
 }
 
 @no_recursion
-export "C" fn fermix_hid_hit_test(inout h: HidState, x: i64, y: i64) -> i64 {
-    var i: i64 = 0;
-    loop(max = 8) {
-        if i >= h.btn_count || i >= HID_MAX_BUTTONS {
+export "C" fn fermix_hid_hit_test(inout h: HidState, x: i64, y: i64) -> i64
+    where static requires(HID_MAX_BUTTONS == 8)
+{
+    for i in 0..HID_MAX_BUTTONS {
+        if i >= h.btn_count {
             break;
         }
         let bx = h.btn_x[i];
@@ -124,7 +130,6 @@ export "C" fn fermix_hid_hit_test(inout h: HidState, x: i64, y: i64) -> i64 {
         if bw > 0 && bh > 0 && x >= bx && x < bx + bw && y >= by && y < by + bh {
             return i;
         }
-        i = i + 1;
     }
     return -1;
 }
@@ -168,17 +173,17 @@ export "C" fn fermix_hid_decode_mouse(
     h.last_dx = dx;
     h.last_dy = dy;
     if report_len >= 4 {
-        h.wheel_accum = h.wheel_accum + sign_extend_i8(b3);
+        h.wheel_accum += sign_extend_i8(b3);
     }
-    h.mouse_packets = h.mouse_packets + 1;
+    h.mouse_packets += 1;
 
     let hit = h.inout.hit_test(nx, ny);
     h.hovered_btn = hit;
     h.clicked_btn = -1;
 
-    let left_now = h.buttons & 1;
-    let left_prev = h.prev_buttons & 1;
-    if left_now != 0 && left_prev == 0 && hit >= 0 {
+    let left_now = left_button_down(h.buttons);
+    let left_prev = left_button_down(h.prev_buttons);
+    if left_now && !left_prev && hit >= 0 {
         h.clicked_btn = hit;
         return hit;
     }
@@ -250,7 +255,7 @@ fn key_was_held(inout h: HidState, usage: u8) -> i64 {
         if h.prev_kbd_keys[i] == usage {
             return 1;
         }
-        i = i + 1;
+        i += 1;
     }
     return 0;
 }
@@ -277,11 +282,7 @@ export "C" fn fermix_hid_decode_kbd(
     keys[5] = k5;
 
     var emitted: u8 = 0;
-    var i: i64 = 0;
-    loop(max = 6) {
-        if i >= 6 {
-            break;
-        }
+    for i in 0..6 {
         let u = keys[i];
         if u == 57 && h.inout.was_held(u) == 0 {
             // USB HID Caps Lock (0x39 = 57) toggles caps_lock state
@@ -289,18 +290,12 @@ export "C" fn fermix_hid_decode_kbd(
         } else if u >= 4 && h.inout.was_held(u) == 0 && emitted == 0 {
             emitted = hid_usage_to_ascii(u, shift, h.caps_lock);
         }
-        i = i + 1;
     }
 
-    var j: i64 = 0;
-    loop(max = 6) {
-        if j >= 6 {
-            break;
-        }
+    for j in 0..6 {
         h.prev_kbd_keys[j] = keys[j];
-        j = j + 1;
     }
-    h.kbd_packets = h.kbd_packets + 1;
+    h.kbd_packets += 1;
     if emitted != 0 {
         h.last_key_ascii = emitted;
     }

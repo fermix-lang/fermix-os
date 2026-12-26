@@ -33,7 +33,18 @@ pub resilient struct KernelHeap {
     coalesce_count: i64,
 }
 
-export "C" fn fermix_heap_init(inout h: KernelHeap, arena_base: i64) -> i64 {
+fn bit_mask(slot: u64) -> u64 where requires(slot < 64) {
+    let one: u64 = 1;
+    return one << slot;
+}
+
+fn block_idx_for_offset(rel: i64) -> i64
+    where requires(rel >= 0), requires(rel < BLOCK_COUNT * BLOCK_GRANULE)
+{
+    return rel >> 6;
+}
+
+export "C" fn fermix_heap_init(inout h: KernelHeap, arena_base: i64) -> i64 where static requires(128 * 64 == 8192) {
     if arena_base <= 0 || (arena_base & 63) != 0 {
         return -1;
     }
@@ -47,7 +58,7 @@ export "C" fn fermix_heap_init(inout h: KernelHeap, arena_base: i64) -> i64 {
         }
         h.block_state[i] = STATE_TAIL;
         h.block_span[i] = 0;
-        i = i + 1;
+        i += 1;
     }
     h.block_state[0] = STATE_FREE;
     h.block_span[0] = BLOCK_COUNT as u16;
@@ -57,45 +68,43 @@ export "C" fn fermix_heap_init(inout h: KernelHeap, arena_base: i64) -> i64 {
     return 0;
 }
 
-fn alloc_slab32(inout h: KernelHeap) -> i64 {
-    let one: u64 = 1;
+fn alloc_slab32(inout h: KernelHeap) -> i64 where static requires(32 * 64 == 2048) {
     var b: u64 = 0;
     loop(max = 64) {
         if b >= 64 {
             break;
         }
-        let mask = one << b;
+        let mask = bit_mask(b);
         if (h.slab32_bitmap & mask) == 0 {
-            h.slab32_bitmap = h.slab32_bitmap | mask;
-            h.alloc_count = h.alloc_count + 1;
-            h.free_bytes = h.free_bytes - SLAB32_SIZE;
+            h.slab32_bitmap |= mask;
+            h.alloc_count += 1;
+            h.free_bytes -= SLAB32_SIZE;
             return h.base_addr + (b as i64) * SLAB32_SIZE;
         }
-        b = b + 1;
+        b += 1;
     }
     return -1;
 }
 
-fn alloc_slab64(inout h: KernelHeap) -> i64 {
-    let one: u64 = 1;
+fn alloc_slab64(inout h: KernelHeap) -> i64 where static requires(64 * 64 == 4096) {
     var b: u64 = 0;
     loop(max = 64) {
         if b >= 64 {
             break;
         }
-        let mask = one << b;
+        let mask = bit_mask(b);
         if (h.slab64_bitmap & mask) == 0 {
-            h.slab64_bitmap = h.slab64_bitmap | mask;
-            h.alloc_count = h.alloc_count + 1;
-            h.free_bytes = h.free_bytes - SLAB64_SIZE;
+            h.slab64_bitmap |= mask;
+            h.alloc_count += 1;
+            h.free_bytes -= SLAB64_SIZE;
             return h.base_addr + SLAB64_OFFSET + (b as i64) * SLAB64_SIZE;
         }
-        b = b + 1;
+        b += 1;
     }
     return -1;
 }
 
-fn alloc_blocks(inout h: KernelHeap, size: i64) -> i64 {
+fn alloc_blocks(inout h: KernelHeap, size: i64) -> i64 where static requires(128 * 64 == 8192) {
     let needed = (size + BLOCK_GRANULE - 1) >> 6;
     if needed <= 0 || needed > BLOCK_COUNT {
         return -1;
@@ -117,11 +126,11 @@ fn alloc_blocks(inout h: KernelHeap, size: i64) -> i64 {
                 h.block_state[rem_idx] = STATE_FREE;
                 h.block_span[rem_idx] = (span - needed) as u16;
             }
-            h.alloc_count = h.alloc_count + 1;
-            h.free_bytes = h.free_bytes - needed * BLOCK_GRANULE;
+            h.alloc_count += 1;
+            h.free_bytes -= needed * BLOCK_GRANULE;
             return h.base_addr + BLOCK_OFFSET + idx * BLOCK_GRANULE;
         }
-        idx = idx + span;
+        idx += span;
     }
     return -1;
 }
@@ -171,37 +180,36 @@ fn coalesce_free_blocks(inout h: KernelHeap) {
                 }
                 h.block_state[next_idx] = STATE_TAIL;
                 h.block_span[next_idx] = 0;
-                merged_span = merged_span + next_span;
-                h.coalesce_count = h.coalesce_count + 1;
+                merged_span += next_span;
+                h.coalesce_count += 1;
                 next_idx = idx + merged_span;
             }
             h.block_span[idx] = merged_span as u16;
-            idx = idx + merged_span;
+            idx += merged_span;
         } else {
-            idx = idx + span;
+            idx += span;
         }
     }
 }
 
-export "C" fn fermix_heap_free(inout h: KernelHeap, addr: i64) -> i64 {
+export "C" fn fermix_heap_free(inout h: KernelHeap, addr: i64) -> i64 where static requires(14336 == 0x3800) {
     if addr < h.base_addr || addr >= h.base_addr + HEAP_TOTAL_BYTES {
         return -1; // Out-of-bounds rejected
     }
     let rel = addr - h.base_addr;
-    let one: u64 = 1;
 
     if rel < SLAB64_OFFSET {
         if (rel & 31) != 0 {
             return -1; // Misaligned / interior pointer rejected
         }
         let slot = (rel >> 5) as u64;
-        let mask = one << slot;
+        let mask = bit_mask(slot);
         if (h.slab32_bitmap & mask) == 0 {
             return -2; // Double-free rejected
         }
-        h.slab32_bitmap = h.slab32_bitmap ^ mask;
-        h.alloc_count = h.alloc_count - 1;
-        h.free_bytes = h.free_bytes + SLAB32_SIZE;
+        h.slab32_bitmap ^= mask;
+        h.alloc_count -= 1;
+        h.free_bytes += SLAB32_SIZE;
         return 0;
     }
 
@@ -211,13 +219,13 @@ export "C" fn fermix_heap_free(inout h: KernelHeap, addr: i64) -> i64 {
             return -1; // Misaligned / interior pointer rejected
         }
         let slot = (s64_rel >> 6) as u64;
-        let mask = one << slot;
+        let mask = bit_mask(slot);
         if (h.slab64_bitmap & mask) == 0 {
             return -2; // Double-free rejected
         }
-        h.slab64_bitmap = h.slab64_bitmap ^ mask;
-        h.alloc_count = h.alloc_count - 1;
-        h.free_bytes = h.free_bytes + SLAB64_SIZE;
+        h.slab64_bitmap ^= mask;
+        h.alloc_count -= 1;
+        h.free_bytes += SLAB64_SIZE;
         return 0;
     }
 
@@ -225,7 +233,7 @@ export "C" fn fermix_heap_free(inout h: KernelHeap, addr: i64) -> i64 {
     if (blk_rel & 63) != 0 {
         return -1; // Misaligned / interior pointer rejected
     }
-    let idx = blk_rel >> 6;
+    let idx = block_idx_for_offset(blk_rel);
     if idx < 0 || idx >= BLOCK_COUNT {
         return -1;
     }
@@ -238,8 +246,8 @@ export "C" fn fermix_heap_free(inout h: KernelHeap, addr: i64) -> i64 {
         return -1; // Interior granule of an allocation rejected
     }
     h.block_state[idx] = STATE_FREE;
-    h.alloc_count = h.alloc_count - 1;
-    h.free_bytes = h.free_bytes + span * BLOCK_GRANULE;
+    h.alloc_count -= 1;
+    h.free_bytes += span * BLOCK_GRANULE;
     h.inout.free_blocks();
     return 0;
 }

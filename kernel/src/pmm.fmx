@@ -38,7 +38,24 @@ fn align_down_frame(addr: i64) -> i64 {
     return addr >> FRAME_SHIFT;
 }
 
-export "C" fn fermix_pmm_init(inout pmm: PhysFrameAllocator) {
+fn word_for_frame(frame: i64) -> i64
+    where requires(frame >= 0), requires(frame < MAX_FRAMES)
+{
+    return frame >> 6;
+}
+
+fn mask_for_bit(bit: u64) -> u64 where requires(bit < 64) {
+    let one: u64 = 1;
+    return one << bit;
+}
+
+fn mask_for_frame(frame: i64) -> u64
+    where requires(frame >= 0), requires(frame < MAX_FRAMES)
+{
+    return mask_for_bit((frame & 63) as u64);
+}
+
+export "C" fn fermix_pmm_init(inout pmm: PhysFrameAllocator) where static requires(1024 * 64 == 65536) {
     let full = all_ones_u64();
     var i: i64 = 0;
     loop(max = 1024) {
@@ -46,7 +63,7 @@ export "C" fn fermix_pmm_init(inout pmm: PhysFrameAllocator) {
             break;
         }
         pmm.words[i] = full;
-        i = i + 1;
+        i += 1;
     }
     pmm.total_usable = 0;
     pmm.free_count = 0;
@@ -54,7 +71,7 @@ export "C" fn fermix_pmm_init(inout pmm: PhysFrameAllocator) {
     pmm.highest_frame = 0;
 }
 
-export "C" fn fermix_pmm_add_usable_region(inout pmm: PhysFrameAllocator, base: i64, len: i64) -> i64 {
+export "C" fn fermix_pmm_add_usable_region(inout pmm: PhysFrameAllocator, base: i64, len: i64) -> i64 where static requires(4096 == 0x1000) {
     if len <= 0 || base < 0 {
         return 0;
     }
@@ -74,32 +91,30 @@ export "C" fn fermix_pmm_add_usable_region(inout pmm: PhysFrameAllocator, base: 
         return 0;
     }
 
-    let one: u64 = 1;
     var added: i64 = 0;
     var f = start_f;
     loop(max = 65536) {
         if f >= end_f {
             break;
         }
-        let w = f >> 6;
-        let b = (f & 63) as u64;
-        let mask = one << b;
+        let w = word_for_frame(f);
+        let mask = mask_for_frame(f);
         let word = pmm.words[w];
         if (word & mask) != 0 {
             pmm.words[w] = word ^ mask;
-            pmm.total_usable = pmm.total_usable + 1;
-            pmm.free_count = pmm.free_count + 1;
-            added = added + 1;
+            pmm.total_usable += 1;
+            pmm.free_count += 1;
+            added += 1;
             if f > pmm.highest_frame {
                 pmm.highest_frame = f;
             }
         }
-        f = f + 1;
+        f += 1;
     }
     return added;
 }
 
-export "C" fn fermix_pmm_reserve_region(inout pmm: PhysFrameAllocator, base: i64, len: i64) -> i64 {
+export "C" fn fermix_pmm_reserve_region(inout pmm: PhysFrameAllocator, base: i64, len: i64) -> i64 where static requires(4096 == 0x1000) {
     if len <= 0 {
         return 0;
     }
@@ -123,34 +138,31 @@ export "C" fn fermix_pmm_reserve_region(inout pmm: PhysFrameAllocator, base: i64
         return 0;
     }
 
-    let one: u64 = 1;
     var reserved: i64 = 0;
     var f = start_f;
     loop(max = 65536) {
         if f >= end_f {
             break;
         }
-        let w = f >> 6;
-        let b = (f & 63) as u64;
-        let mask = one << b;
+        let w = word_for_frame(f);
+        let mask = mask_for_frame(f);
         let word = pmm.words[w];
         if (word & mask) == 0 {
             pmm.words[w] = word | mask;
-            pmm.free_count = pmm.free_count - 1;
-            pmm.reserved_count = pmm.reserved_count + 1;
-            reserved = reserved + 1;
+            pmm.free_count -= 1;
+            pmm.reserved_count += 1;
+            reserved += 1;
         }
-        f = f + 1;
+        f += 1;
     }
     return reserved;
 }
 
-export "C" fn fermix_pmm_alloc(inout pmm: PhysFrameAllocator) -> i64 {
+export "C" fn fermix_pmm_alloc(inout pmm: PhysFrameAllocator) -> i64 where static requires(65536 == MAX_FRAMES) {
     if pmm.free_count <= 0 {
         return -1;
     }
     let full = all_ones_u64();
-    let one: u64 = 1;
     var w: i64 = 0;
     loop(max = 1024) {
         if w >= BITMAP_WORDS {
@@ -163,22 +175,22 @@ export "C" fn fermix_pmm_alloc(inout pmm: PhysFrameAllocator) -> i64 {
                 if b >= 64 {
                     break;
                 }
-                let mask = one << b;
+                let mask = mask_for_bit(b);
                 if (word & mask) == 0 {
                     pmm.words[w] = word | mask;
-                    pmm.free_count = pmm.free_count - 1;
+                    pmm.free_count -= 1;
                     let frame_idx = (w << 6) + (b as i64);
                     return frame_idx << FRAME_SHIFT;
                 }
-                b = b + 1;
+                b += 1;
             }
         }
-        w = w + 1;
+        w += 1;
     }
     return -1;
 }
 
-export "C" fn fermix_pmm_free(inout pmm: PhysFrameAllocator, addr: i64) -> i64 {
+export "C" fn fermix_pmm_free(inout pmm: PhysFrameAllocator, addr: i64) -> i64 where static requires(4096 == 0x1000) {
     if addr < LOW_MEM_LIMIT {
         return -1;
     }
@@ -189,16 +201,14 @@ export "C" fn fermix_pmm_free(inout pmm: PhysFrameAllocator, addr: i64) -> i64 {
     if frame_idx < 0 || frame_idx >= MAX_FRAMES {
         return -1;
     }
-    let w = frame_idx >> 6;
-    let b = (frame_idx & 63) as u64;
-    let one: u64 = 1;
-    let mask = one << b;
+    let w = word_for_frame(frame_idx);
+    let mask = mask_for_frame(frame_idx);
     let word = pmm.words[w];
     if (word & mask) == 0 {
         return -2; // Double-free detected
     }
     pmm.words[w] = word ^ mask;
-    pmm.free_count = pmm.free_count + 1;
+    pmm.free_count += 1;
     return 0;
 }
 

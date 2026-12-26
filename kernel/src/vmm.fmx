@@ -26,6 +26,16 @@ const PERM_USER_RW_NX: i64 = 7;
 const PERM_USER_RWX_FORBIDDEN: i64 = 8;
 const PERM_MMIO_UC_NX: i64 = 9;
 
+enum PteBit {
+    Present = 0,
+    Writable = 1,
+    User = 2,
+    Pwt = 3,
+    Pcd = 4,
+    Ps2m = 7,
+    Nx = 63,
+}
+
 pub resilient struct VmmPageTables {
     entries: [u64; 4096],
     pool_phys_base: i64,
@@ -33,32 +43,38 @@ pub resilient struct VmmPageTables {
 }
 
 fn pte_present() -> u64 {
-    return 1;
+    let bit: BitSet[PteBit, u64] = BitSet.[PteBit, u64].singleton(PteBit.Present);
+    return bit.raw();
 }
 
 fn pte_writable() -> u64 {
-    return 2;
+    let bit: BitSet[PteBit, u64] = BitSet.[PteBit, u64].singleton(PteBit.Writable);
+    return bit.raw();
 }
 
 fn pte_user() -> u64 {
-    return 4;
+    let bit: BitSet[PteBit, u64] = BitSet.[PteBit, u64].singleton(PteBit.User);
+    return bit.raw();
 }
 
 fn pte_pwt() -> u64 {
-    return 8;
+    let bit: BitSet[PteBit, u64] = BitSet.[PteBit, u64].singleton(PteBit.Pwt);
+    return bit.raw();
 }
 
 fn pte_pcd() -> u64 {
-    return 16;
+    let bit: BitSet[PteBit, u64] = BitSet.[PteBit, u64].singleton(PteBit.Pcd);
+    return bit.raw();
 }
 
 fn pte_ps_2m() -> u64 {
-    return 128;
+    let bit: BitSet[PteBit, u64] = BitSet.[PteBit, u64].singleton(PteBit.Ps2m);
+    return bit.raw();
 }
 
 fn pte_nx() -> u64 {
-    let one: u64 = 1;
-    return one << 63;
+    let bit: BitSet[PteBit, u64] = BitSet.[PteBit, u64].singleton(PteBit.Nx);
+    return bit.raw();
 }
 
 fn pte_addr_mask() -> u64 {
@@ -68,37 +84,58 @@ fn pte_addr_mask() -> u64 {
     return (forty - one) << 12;
 }
 
-fn pte_flags_for_perm(perm_mode: i64) -> u64 {
+fn pte_flags_for_perm(perm_mode: i64) -> u64 where static requires(4096 == 0x1000) {
+    var flags: BitSet[PteBit, u64] = BitSet.[PteBit, u64].empty();
     if perm_mode == PERM_RX {
-        return pte_present();
+        flags.inout.insert(PteBit.Present);
+        return flags.raw();
     }
     if perm_mode == PERM_RO_NX {
-        return pte_present() | pte_nx();
+        flags.inout.insert(PteBit.Present);
+        flags.inout.insert(PteBit.Nx);
+        return flags.raw();
     }
     if perm_mode == PERM_RW_NX {
-        return pte_present() | pte_writable() | pte_nx();
+        flags.inout.insert(PteBit.Present);
+        flags.inout.insert(PteBit.Writable);
+        flags.inout.insert(PteBit.Nx);
+        return flags.raw();
     }
     if perm_mode == PERM_USER_RX {
-        return pte_present() | pte_user();
+        flags.inout.insert(PteBit.Present);
+        flags.inout.insert(PteBit.User);
+        return flags.raw();
     }
     if perm_mode == PERM_USER_RO_NX {
-        return pte_present() | pte_user() | pte_nx();
+        flags.inout.insert(PteBit.Present);
+        flags.inout.insert(PteBit.User);
+        flags.inout.insert(PteBit.Nx);
+        return flags.raw();
     }
     if perm_mode == PERM_USER_RW_NX {
-        return pte_present() | pte_user() | pte_writable() | pte_nx();
+        flags.inout.insert(PteBit.Present);
+        flags.inout.insert(PteBit.User);
+        flags.inout.insert(PteBit.Writable);
+        flags.inout.insert(PteBit.Nx);
+        return flags.raw();
     }
     if perm_mode == PERM_MMIO_UC_NX {
-        return pte_present() | pte_writable() | pte_pwt() | pte_pcd() | pte_nx();
+        flags.inout.insert(PteBit.Present);
+        flags.inout.insert(PteBit.Writable);
+        flags.inout.insert(PteBit.Pwt);
+        flags.inout.insert(PteBit.Pcd);
+        flags.inout.insert(PteBit.Nx);
+        return flags.raw();
     }
-    return 0;
+    return flags.raw();
 }
 
-fn alloc_table(inout vmm: VmmPageTables) -> i64 {
+fn alloc_table(inout vmm: VmmPageTables) -> i64 where static requires(8 * 512 == 4096) {
     if vmm.used_tables >= MAX_TABLES {
         return -1;
     }
     let idx = vmm.used_tables;
-    vmm.used_tables = idx + 1;
+    vmm.used_tables += 1;
     let base = idx * ENTRIES_PER_TABLE;
     var i: i64 = 0;
     loop(max = 512) {
@@ -106,13 +143,14 @@ fn alloc_table(inout vmm: VmmPageTables) -> i64 {
             break;
         }
         vmm.entries[base + i] = 0;
-        i = i + 1;
+        i += 1;
     }
     return idx;
 }
 
 fn child_table_index(pool_phys_base: i64, pte: u64) -> i64 {
-    if (pte & pte_present()) == 0 {
+    let pte_bits: BitSet[PteBit, u64] = BitSet.[PteBit, u64].from_raw(pte);
+    if !pte_bits.contains(PteBit.Present) {
         return -1;
     }
     let phys = (pte & pte_addr_mask()) as i64;
@@ -143,15 +181,17 @@ fn ensure_child_table(inout vmm: VmmPageTables, parent_table: i64, slot: i64, al
         return -1;
     }
     let child_phys = (vmm.pool_phys_base + child_idx * PAGE_SIZE) as u64;
-    var flags = pte_present() | pte_writable();
+    var flags: BitSet[PteBit, u64] = BitSet.[PteBit, u64].empty();
+    flags.inout.insert(PteBit.Present);
+    flags.inout.insert(PteBit.Writable);
     if allow_user != 0 {
-        flags = flags | pte_user();
+        flags.inout.insert(PteBit.User);
     }
-    vmm.entries[entry_pos] = child_phys | flags;
+    vmm.entries[entry_pos] = child_phys | flags.raw();
     return child_idx;
 }
 
-export "C" fn fermix_vmm_init(inout vmm: VmmPageTables, phys_base: i64) -> i64 {
+export "C" fn fermix_vmm_init(inout vmm: VmmPageTables, phys_base: i64) -> i64 where static requires(4096 == 0x1000) {
     if (phys_base & 4095) != 0 || phys_base <= 0 {
         return -1;
     }
@@ -161,7 +201,7 @@ export "C" fn fermix_vmm_init(inout vmm: VmmPageTables, phys_base: i64) -> i64 {
             break;
         }
         vmm.entries[i] = 0;
-        i = i + 1;
+        i += 1;
     }
     vmm.pool_phys_base = phys_base;
     vmm.used_tables = 1; // Table 0 is PML4
@@ -179,7 +219,7 @@ export "C" fn fermix_vmm_clone_kernel(
     inout dst: VmmPageTables,
     inout kernel_vmm: VmmPageTables,
     dst_phys_base: i64
-) -> i64 {
+) -> i64 where static requires(4096 == 0x1000) {
     if dst_phys_base == kernel_vmm.pool_phys_base {
         return -1;
     }
@@ -202,7 +242,11 @@ export "C" fn fermix_vmm_clone_kernel(
     let dst_pdpt_phys = (dst.pool_phys_base + dst_pdpt_t * PAGE_SIZE) as u64;
     // PML4[0] allows user traversal into PDPT[1..511]; PDPT[0] strips USER so
     // Ring-3 cannot access [0, 1 GiB) kernel space while Ring-0 syscalls can.
-    dst.entries[0] = dst_pdpt_phys | pte_present() | pte_writable() | pte_user();
+    var pml4_flags: BitSet[PteBit, u64] = BitSet.[PteBit, u64].empty();
+    pml4_flags.inout.insert(PteBit.Present);
+    pml4_flags.inout.insert(PteBit.Writable);
+    pml4_flags.inout.insert(PteBit.User);
+    dst.entries[0] = dst_pdpt_phys | pml4_flags.raw();
 
     var shared_kernel_pd = k_pdpt0;
     if (shared_kernel_pd & pte_user()) != 0 {
@@ -212,7 +256,7 @@ export "C" fn fermix_vmm_clone_kernel(
     return 0;
 }
 
-export "C" fn fermix_vmm_map_4k(inout vmm: VmmPageTables, virt: i64, phys: i64, perm_mode: i64) -> i64 {
+export "C" fn fermix_vmm_map_4k(inout vmm: VmmPageTables, virt: i64, phys: i64, perm_mode: i64) -> i64 where static requires(4096 == 0x1000) {
     if perm_mode == PERM_RWX_FORBIDDEN || perm_mode == PERM_USER_RWX_FORBIDDEN {
         return -3; // W^X violation rejected
     }
@@ -254,7 +298,7 @@ export "C" fn fermix_vmm_map_4k(inout vmm: VmmPageTables, virt: i64, phys: i64, 
     return 0;
 }
 
-export "C" fn fermix_vmm_map_2m(inout vmm: VmmPageTables, virt: i64, phys: i64, perm_mode: i64) -> i64 {
+export "C" fn fermix_vmm_map_2m(inout vmm: VmmPageTables, virt: i64, phys: i64, perm_mode: i64) -> i64 where static requires(1 << 21 == 0x200000) {
     if perm_mode == PERM_RWX_FORBIDDEN || perm_mode == PERM_USER_RWX_FORBIDDEN {
         return -3; // W^X violation rejected (supervisor and user, matching map_4k)
     }
@@ -291,7 +335,9 @@ export "C" fn fermix_vmm_map_2m(inout vmm: VmmPageTables, virt: i64, phys: i64, 
     if (existing & pte_present()) != 0 {
         return -8; // Refuse to overwrite an existing 4K page table (or 2M mapping)
     }
-    vmm.entries[pd_pos] = (phys as u64) | leaf_flags | pte_ps_2m();
+    var leaf_bits: BitSet[PteBit, u64] = BitSet.[PteBit, u64].from_raw(leaf_flags);
+    leaf_bits.inout.insert(PteBit.Ps2m);
+    vmm.entries[pd_pos] = (phys as u64) | leaf_bits.raw();
     return 0;
 }
 
@@ -313,7 +359,8 @@ export "C" fn fermix_vmm_unmap_4k(inout vmm: VmmPageTables, virt: i64) -> i64 {
         return -1;
     }
     let pd_entry = vmm.entries[pd_t * ENTRIES_PER_TABLE + pd_i];
-    if (pd_entry & pte_present()) == 0 || (pd_entry & pte_ps_2m()) != 0 {
+    let pd_bits: BitSet[PteBit, u64] = BitSet.[PteBit, u64].from_raw(pd_entry);
+    if !pd_bits.contains(PteBit.Present) || pd_bits.contains(PteBit.Ps2m) {
         return -1;
     }
     let pt_t = child_table_index(vmm.pool_phys_base, pd_entry);
@@ -322,7 +369,8 @@ export "C" fn fermix_vmm_unmap_4k(inout vmm: VmmPageTables, virt: i64) -> i64 {
     }
     let pt_pos = pt_t * ENTRIES_PER_TABLE + pt_i;
     let leaf = vmm.entries[pt_pos];
-    if (leaf & pte_present()) == 0 {
+    let leaf_bits: BitSet[PteBit, u64] = BitSet.[PteBit, u64].from_raw(leaf);
+    if !leaf_bits.contains(PteBit.Present) {
         return -1;
     }
     vmm.entries[pt_pos] = 0;
@@ -347,10 +395,11 @@ export "C" fn fermix_vmm_translate(inout vmm: VmmPageTables, virt: i64) -> i64 {
         return -1;
     }
     let pd_entry = vmm.entries[pd_t * ENTRIES_PER_TABLE + pd_i];
-    if (pd_entry & pte_present()) == 0 {
+    let pd_bits: BitSet[PteBit, u64] = BitSet.[PteBit, u64].from_raw(pd_entry);
+    if !pd_bits.contains(PteBit.Present) {
         return -1;
     }
-    if (pd_entry & pte_ps_2m()) != 0 {
+    if pd_bits.contains(PteBit.Ps2m) {
         let base_2m = (pd_entry & pte_addr_mask()) as i64;
         return base_2m + (virt & (PAGE_2M - 1));
     }
@@ -359,7 +408,8 @@ export "C" fn fermix_vmm_translate(inout vmm: VmmPageTables, virt: i64) -> i64 {
         return -1;
     }
     let leaf = vmm.entries[pt_t * ENTRIES_PER_TABLE + pt_i];
-    if (leaf & pte_present()) == 0 {
+    let leaf_bits: BitSet[PteBit, u64] = BitSet.[PteBit, u64].from_raw(leaf);
+    if !leaf_bits.contains(PteBit.Present) {
         return -1;
     }
     let base_4k = (leaf & pte_addr_mask()) as i64;
@@ -384,10 +434,11 @@ export "C" fn fermix_vmm_get_pte(inout vmm: VmmPageTables, virt: i64) -> u64 {
         return 0;
     }
     let pd_entry = vmm.entries[pd_t * ENTRIES_PER_TABLE + pd_i];
-    if (pd_entry & pte_present()) == 0 {
+    let pd_bits: BitSet[PteBit, u64] = BitSet.[PteBit, u64].from_raw(pd_entry);
+    if !pd_bits.contains(PteBit.Present) {
         return 0;
     }
-    if (pd_entry & pte_ps_2m()) != 0 {
+    if pd_bits.contains(PteBit.Ps2m) {
         return pd_entry;
     }
     let pt_t = child_table_index(vmm.pool_phys_base, pd_entry);
@@ -420,17 +471,17 @@ export "C" fn fermix_vmm_verify_isolated(
     if pa_a == pa_b {
         return -4;
     }
-    let p = pte_present();
-    let w = pte_writable();
-    let u = pte_user();
-    let nx = pte_nx();
     let pte_a = proc_a.inout.get_pte(user_va);
     let pte_b = proc_b.inout.get_pte(user_va);
-    if (pte_a & p) == 0 || (pte_a & u) == 0 || (pte_b & p) == 0 || (pte_b & u) == 0 {
+    let pte_a_bits: BitSet[PteBit, u64] = BitSet.[PteBit, u64].from_raw(pte_a);
+    let pte_b_bits: BitSet[PteBit, u64] = BitSet.[PteBit, u64].from_raw(pte_b);
+    if !pte_a_bits.contains(PteBit.Present) || !pte_a_bits.contains(PteBit.User) ||
+       !pte_b_bits.contains(PteBit.Present) || !pte_b_bits.contains(PteBit.User) {
         return -5;
     }
     // Strict W^X check on both process mappings: forbid Writable && !NX.
-    if ((pte_a & w) != 0 && (pte_a & nx) == 0) || ((pte_b & w) != 0 && (pte_b & nx) == 0) {
+    if (pte_a_bits.contains(PteBit.Writable) && !pte_a_bits.contains(PteBit.Nx)) ||
+       (pte_b_bits.contains(PteBit.Writable) && !pte_b_bits.contains(PteBit.Nx)) {
         return -6;
     }
     // Kernel address space must not map this isolated user VA.
@@ -471,16 +522,19 @@ export "C" fn fermix_vmm_verify_wx_2m(
         return -6;
     }
     let pml4_i = (base_va >> 39) & 511;
-    if (vmm.entries[pml4_i] & pte_present()) == 0 || (vmm.entries[pml4_i] & pte_user()) == 0 {
+    let pml4_pte = vmm.entries[pml4_i];
+    let pml4_bits: BitSet[PteBit, u64] = BitSet.[PteBit, u64].from_raw(pml4_pte);
+    if !pml4_bits.contains(PteBit.Present) || !pml4_bits.contains(PteBit.User) {
         return -7;
     }
-    let pdpt_t = child_table_index(vmm.pool_phys_base, vmm.entries[pml4_i]);
+    let pdpt_t = child_table_index(vmm.pool_phys_base, pml4_pte);
     if pdpt_t < 0 {
         return -8;
     }
     let pdpt_i = (base_va >> 30) & 511;
     let pdpt_entry = vmm.entries[pdpt_t * ENTRIES_PER_TABLE + pdpt_i];
-    if (pdpt_entry & pte_present()) == 0 || (pdpt_entry & pte_user()) == 0 {
+    let pdpt_bits: BitSet[PteBit, u64] = BitSet.[PteBit, u64].from_raw(pdpt_entry);
+    if !pdpt_bits.contains(PteBit.Present) || !pdpt_bits.contains(PteBit.User) {
         return -9;
     }
     if vmm.inout.translate(base_va + 12345) != base_pa + 12345 {
@@ -494,13 +548,16 @@ export "C" fn fermix_vmm_verify_wx_2m(
         return -11;
     }
     let sup_pte = vmm.inout.get_pte(sup_va);
-    if (sup_pte & pte_present()) == 0 || (sup_pte & pte_user()) != 0 ||
-       (sup_pte & pte_writable()) == 0 || (sup_pte & pte_nx()) == 0 ||
-       (sup_pte & pte_ps_2m()) == 0 {
+    let sup_bits: BitSet[PteBit, u64] = BitSet.[PteBit, u64].from_raw(sup_pte);
+    if !sup_bits.contains(PteBit.Present) || sup_bits.contains(PteBit.User) ||
+       !sup_bits.contains(PteBit.Writable) || !sup_bits.contains(PteBit.Nx) ||
+       !sup_bits.contains(PteBit.Ps2m) {
         return -12;
     }
     let sup_pml4_i = (sup_va >> 39) & 511;
-    if (vmm.entries[sup_pml4_i] & pte_present()) == 0 || (vmm.entries[sup_pml4_i] & pte_user()) != 0 {
+    let sup_pml4_pte = vmm.entries[sup_pml4_i];
+    let sup_pml4_bits: BitSet[PteBit, u64] = BitSet.[PteBit, u64].from_raw(sup_pml4_pte);
+    if !sup_pml4_bits.contains(PteBit.Present) || sup_pml4_bits.contains(PteBit.User) {
         return -13;
     }
     return 0;
@@ -518,26 +575,25 @@ export "C" fn fermix_vmm_self_test_2m() -> i64 {
     return 0;
 }
 
-export "C" fn fermix_vmm_verify_wx(inout vmm: VmmPageTables, text_va: i64, rodata_va: i64, data_va: i64, test_va: i64, test_pa: i64) -> i64 {
-    let p = pte_present();
-    let w = pte_writable();
-    let nx = pte_nx();
-
+export "C" fn fermix_vmm_verify_wx(inout vmm: VmmPageTables, text_va: i64, rodata_va: i64, data_va: i64, test_va: i64, test_pa: i64) -> i64 where static requires(4096 == 0x1000) {
     // 1. Verify .text is RX (Present=1, Writable=0, NX=0)
     let text_pte = vmm.inout.get_pte(text_va);
-    if (text_pte & p) == 0 || (text_pte & w) != 0 || (text_pte & nx) != 0 {
+    let text_bits: BitSet[PteBit, u64] = BitSet.[PteBit, u64].from_raw(text_pte);
+    if !text_bits.contains(PteBit.Present) || text_bits.contains(PteBit.Writable) || text_bits.contains(PteBit.Nx) {
         return -10;
     }
 
     // 2. Verify .rodata is RO+NX (Present=1, Writable=0, NX=1)
     let ro_pte = vmm.inout.get_pte(rodata_va);
-    if (ro_pte & p) == 0 || (ro_pte & w) != 0 || (ro_pte & nx) == 0 {
+    let ro_bits: BitSet[PteBit, u64] = BitSet.[PteBit, u64].from_raw(ro_pte);
+    if !ro_bits.contains(PteBit.Present) || ro_bits.contains(PteBit.Writable) || !ro_bits.contains(PteBit.Nx) {
         return -11;
     }
 
     // 3. Verify .data/stack is RW+NX (Present=1, Writable=1, NX=1)
     let data_pte = vmm.inout.get_pte(data_va);
-    if (data_pte & p) == 0 || (data_pte & w) == 0 || (data_pte & nx) == 0 {
+    let data_bits: BitSet[PteBit, u64] = BitSet.[PteBit, u64].from_raw(data_pte);
+    if !data_bits.contains(PteBit.Present) || !data_bits.contains(PteBit.Writable) || !data_bits.contains(PteBit.Nx) {
         return -12;
     }
 
@@ -554,7 +610,8 @@ export "C" fn fermix_vmm_verify_wx(inout vmm: VmmPageTables, text_va: i64, rodat
         return -15;
     }
     let dyn_pte = vmm.inout.get_pte(test_va);
-    if (dyn_pte & p) == 0 || (dyn_pte & w) == 0 || (dyn_pte & nx) == 0 {
+    let dyn_bits: BitSet[PteBit, u64] = BitSet.[PteBit, u64].from_raw(dyn_pte);
+    if !dyn_bits.contains(PteBit.Present) || !dyn_bits.contains(PteBit.Writable) || !dyn_bits.contains(PteBit.Nx) {
         return -16;
     }
     if vmm.inout.unmap_4k(test_va) != test_pa {

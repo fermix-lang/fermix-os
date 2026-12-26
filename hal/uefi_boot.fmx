@@ -1062,29 +1062,24 @@ fn str_addr(s: str) -> usize using (Mem) {
     return a;
 }
 
-fn cstr_len_addr(addr: usize) -> usize using (FFI) {
+fn cstr_len_addr(addr: usize) -> usize using (FFI) where static requires(4096 == 0x1000) {
     if addr == 0 {
         return 0;
     }
-    var n: usize = 0;
-    while n < 4096 {
+    for n in 0..4096 {
         let ch: u8 = raw(FFI) { uefi_mmio_r8(addr + n) };
         if ch == 0 {
-            break;
+            return n;
         }
-        n = n + 1;
     }
-    return n;
+    return 4096;
 }
 
-fn cstr_len_s(s: str) -> usize using (Mem, FFI) {
-    return cstr_len_addr(str_addr(s));
-}
+fn cstr_len_s(s: str) -> usize using (Mem, FFI) => cstr_len_addr(str_addr(s));
 
 fn cstr_eq_addr_str(a: usize, b: str) -> i32 using (Mem, FFI) {
     let ba = str_addr(b);
-    var i: usize = 0;
-    while i < 256 {
+    for i in 0..256 {
         let ca: u8 = raw(FFI) { uefi_mmio_r8(a + i) };
         let cb: u8 = raw(FFI) { uefi_mmio_r8(ba + i) };
         if ca != cb {
@@ -1093,7 +1088,6 @@ fn cstr_eq_addr_str(a: usize, b: str) -> i32 using (Mem, FFI) {
         if ca == 0 {
             return 1;
         }
-        i = i + 1;
     }
     return 0;
 }
@@ -1113,7 +1107,7 @@ fn sb_putc(inout sb: StrBuf, c: u8) using (FFI) {
             uefi_mmio_w8(sb.buf_addr + sb.len, c);
             uefi_mmio_w8(sb.buf_addr + sb.len + 1, 0);
         }
-        sb.len = sb.len + 1;
+        sb.len += 1;
     }
 }
 
@@ -1121,14 +1115,12 @@ fn sb_puts_addr(inout sb: StrBuf, s_addr: usize) using (FFI) {
     if s_addr == 0 {
         return;
     }
-    var i: usize = 0;
-    while i < 256 {
+    for i in 0..256 {
         let ch: u8 = raw(FFI) { uefi_mmio_r8(s_addr + i) };
         if ch == 0 {
             break;
         }
         sb.inout.putc(ch);
-        i = i + 1;
     }
 }
 
@@ -1146,11 +1138,11 @@ fn sb_put_u64(inout sb: StrBuf, v_in: u64) using (FFI) {
     var n: usize = 0;
     while v > 0 && n < 22 {
         tmp[n] = (48 + (v % 10)) as u8;
-        v = v / 10;
-        n = n + 1;
+        v /= 10;
+        n += 1;
     }
     while n > 0 {
-        n = n - 1;
+        n -= 1;
         sb.inout.putc(tmp[n]);
     }
 }
@@ -1242,20 +1234,18 @@ fn detect_cpu_and_hypervisor() using (Mem, FFI) {
     if max_ext >= 0x80000004 {
         var raw_brand: [u8; 49] = [0; 49];
         let rb_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(raw_brand)) };
-        var i: u32 = 0;
-        while i < 3 {
+        for i in 0..3 {
             raw(FFI) { uefi_cpuid(0x80000002 + i, 0, pa, pb, pc, pd); }
             let base = rb_addr + (i as usize) * 16;
             put_le32(base + 0, a);
             put_le32(base + 4, b);
             put_le32(base + 8, c);
             put_le32(base + 12, d);
-            i = i + 1;
         }
         raw_brand[48] = 0;
         var p_idx: usize = 0;
         while p_idx < 48 && raw_brand[p_idx] == 32 {
-            p_idx = p_idx + 1;
+            p_idx += 1;
         }
         var out_idx: usize = 0;
         while p_idx < 48 && out_idx < 48 {
@@ -1264,8 +1254,8 @@ fn detect_cpu_and_hypervisor() using (Mem, FFI) {
                 break;
             }
             raw(Mem) { g_cpu_brand[out_idx] = ch; }
-            out_idx = out_idx + 1;
-            p_idx = p_idx + 1;
+            out_idx += 1;
+            p_idx += 1;
         }
         raw(Mem) { g_cpu_brand[out_idx] = 0; }
     } else {
@@ -1423,7 +1413,7 @@ fn parse_acpi_madt(rsdp: usize, bsp_lapic_id: u32) using (Mem, FFI) {
                     madt = hdr;
                     break;
                 }
-                i = i + 1;
+                i += 1;
             }
         }
     }
@@ -1439,7 +1429,7 @@ fn parse_acpi_madt(rsdp: usize, bsp_lapic_id: u32) using (Mem, FFI) {
                     madt = hdr;
                     break;
                 }
-                i = i + 1;
+                i += 1;
             }
         }
     }
@@ -1483,14 +1473,12 @@ fn parse_acpi_madt(rsdp: usize, bsp_lapic_id: u32) using (Mem, FFI) {
         let cur_cnt: i32 = raw(Mem) { g_madt_cpu_count };
         if usable != 0 && apic_id != bsp_lapic_id && cur_cnt < (MAX_UEFI_CPUS as i32) {
             var dup: i32 = 0;
-            var k: i32 = 0;
-            while k < cur_cnt {
+            for k in 0..cur_cnt {
                 let existing: u32 = raw(Mem) { g_madt_lapic_ids[k as usize] };
                 if existing == apic_id {
                     dup = 1;
                     break;
                 }
-                k = k + 1;
             }
             if dup == 0 {
                 raw(Mem) {
@@ -1499,7 +1487,7 @@ fn parse_acpi_madt(rsdp: usize, bsp_lapic_id: u32) using (Mem, FFI) {
                 }
             }
         }
-        p = p + elen;
+        p += elen;
     }
 }
 
@@ -1544,8 +1532,7 @@ fn bring_up_aps(tramp_phys: u64) using (Mem, Asm, FFI) {
     let stacks_base: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_stacks)) };
     let sched_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_hybrid)) };
 
-    var slot: i32 = 1;
-    while slot < cpu_cnt {
+    for slot in 1..cpu_cnt {
         let su = slot as usize;
         let target_id: u32 = raw(Mem) { g_madt_lapic_ids[su] };
         let on_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_ap_online[su])) };
@@ -1580,7 +1567,6 @@ fn bring_up_aps(tramp_phys: u64) using (Mem, Asm, FFI) {
                 fermix_hybrid_register_cpu(sched_addr, slot as i64, ap_lid, ap_ct)
             };
         }
-        slot = slot + 1;
     }
 }
 
@@ -1689,14 +1675,12 @@ fn uefi_load_fmxpkg_before_ebs(image_handle: usize, bs: usize) using (Mem, FFI) 
     let path_ascii: str = "\\fermix\\assets\\core.fmxpkg";
     let pa = str_addr(path_ascii);
     var path_u16: [u16; 32] = [0; 32];
-    var pi: usize = 0;
-    while pi < 31 {
+    for pi in 0..31 {
         let ch: u8 = raw(FFI) { uefi_mmio_r8(pa + pi) };
         path_u16[pi] = ch as u16;
         if ch == 0 {
             break;
         }
-        pi = pi + 1;
     }
     let pu16_addr: usize = raw(Mem) { @ptr_to_int(@ptr_of(path_u16)) };
 
@@ -1764,8 +1748,8 @@ fn uefi_load_fmxpkg_before_ebs(image_handle: usize, bs: usize) using (Mem, FFI) 
         if r_st != EFI_SUCCESS || chunk == 0 {
             break;
         }
-        total_read = total_read + chunk;
-        iter = iter + 1;
+        total_read += chunk;
+        iter += 1;
     }
     let _c1: u64 = raw(FFI) { uefi_call1(fn_file_close, file) };
     let _c2: u64 = raw(FFI) { uefi_call1(fn_root_close, root) };
@@ -1910,11 +1894,9 @@ fn uefi_serial_put_hex8(val: u8) using (FFI) {
 }
 
 fn uefi_serial_put_assets_sha256() using (Mem, FFI) {
-    var i: usize = 0;
-    while i < 32 {
+    for i in 0..32 {
         let b: u8 = raw(Mem) { g_boot_info.assets_sha256[i] };
         uefi_serial_put_hex8(b);
-        i = i + 1;
     }
 }
 
@@ -1929,16 +1911,14 @@ fn console_log_kind_addr(s_addr: usize, kind: u8) using (Mem, FFI) {
     let _k: i64 = raw(FFI) { fermix_fb_log_set_kind(con_addr, row, kind) };
     var tbuf: TermTextBuf = @zeroed;
     var tlen: i64 = 0;
-    var i: usize = 0;
-    while i < 127 {
+    for i in 0..127 {
         let ch: u8 = raw(FFI) { uefi_mmio_r8(s_addr + i) };
         if ch == 0 || ch == 10 || ch == 13 {
             break;
         }
         let _p: i64 = raw(FFI) { fermix_fb_log_push_char(con_addr, row, ch) };
         tbuf.bytes[tlen as usize] = ch;
-        tlen = tlen + 1;
-        i = i + 1;
+        tlen += 1;
     }
     tbuf.len = tlen;
     let tb_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(tbuf)) };
@@ -2212,11 +2192,9 @@ fn filer_copy_cap_label(cap_slot: i64, out_addr: usize) using (Mem, FFI) {
     var len: i64 = raw(Mem) { g_filer.cap_name_len[su] };
     if len < 0 { len = 0; }
     if len > 16 { len = 16; }
-    var i: i64 = 0;
-    while i < len {
+    for i in 0..len {
         let ch: u8 = raw(Mem) { g_filer.cap_names[su * 16 + (i as usize)] };
         raw(FFI) { uefi_mmio_w8(out_addr + (i as usize), ch); }
-        i = i + 1;
     }
     raw(FFI) { uefi_mmio_w8(out_addr + (len as usize), 0); }
 }
@@ -2287,8 +2265,7 @@ fn init_live_filer(wx: i64, wy: i64, ww: i64, wh: i64, sc: i64) using (Mem, FFI)
         let pkg = aphys as usize;
         var n_ent: u32 = raw(Mem) { g_boot_info.assets_entry_count };
         if n_ent > 12 { n_ent = 12; }
-        var ei: u32 = 0;
-        while ei < n_ent {
+        for ei in 0..n_ent {
             let toc = pkg + 32 + (ei as usize) * 64;
             let dsize = read_le32(toc + 4);
             let ecrc = read_le32(toc + 8);
@@ -2316,7 +2293,6 @@ fn init_live_filer(wx: i64, wy: i64, ww: i64, wh: i64, sc: i64) using (Mem, FFI)
                 }
                 filer_seed_cstr_addr(3, ps_addr, m_addr);
             }
-            ei = ei + 1;
         }
     }
 
@@ -2551,7 +2527,7 @@ fn wm_composite_dirty(present_now: i32) using (Mem, FFI) {
         let dr_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(dr)) };
         let _r11: i64 = raw(FFI) { fermix_wm_dirty_get(wm_addr, i, dr_addr) };
         if _r11 == 0 {
-            i = i + 1;
+            i += 1;
             continue;
         }
         var dx0 = dr.x0 - sh_pad;
@@ -2564,13 +2540,12 @@ fn wm_composite_dirty(present_now: i32) using (Mem, FFI) {
         if dy1 > work_h { dy1 = work_h; }
         dx0 = (dx0 / 2) * 2;
         if (dx1 % 2) != 0 && dx1 < fb_w {
-            dx1 = dx1 + 1;
+            dx1 += 1;
         }
 
         if dy1 > dy0 && dx1 > dx0 {
             raw(FFI) { fermix_desktop_render_wallpaper(desk_addr, rbuf, px, dx0, dy0, dx1, dy1); }
-            var rank: i64 = 0;
-            while rank < 8 {
+            for rank in 0..8 {
                 let slot: i64 = raw(FFI) { fermix_wm_get_z_sorted_slot(wm_addr, rank) };
                 if slot < 0 {
                     break;
@@ -2590,7 +2565,6 @@ fn wm_composite_dirty(present_now: i32) using (Mem, FFI) {
                 if _r12 != 0 {
                     render_window_client_dispatch(slot, wclip);
                 }
-                rank = rank + 1;
             }
         }
         let _r13: i64 = raw(Mem) { g_desk.start_menu_open };
@@ -2600,7 +2574,7 @@ fn wm_composite_dirty(present_now: i32) using (Mem, FFI) {
         if present_now != 0 {
             fb_present_rect(dx0, dy0, dx1, dy1);
         }
-        i = i + 1;
+        i += 1;
     }
     raw(FFI) { fermix_wm_dirty_clear(wm_addr); }
     if restore_cur != 0 {
@@ -2854,7 +2828,7 @@ fn init_ram_only_vfs_and_shell() using (Mem, FFI) {
 fn print_usb_diagnostics() using (Mem, FFI) {
     var buf: [u8; 128] = [0; 128];
     let buf_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(buf)) };
-    var sb = StrBuf.{ buf_addr: 0, cap: 0, len: 0 };
+    var sb = StrBuf.{ buf_addr, cap: 0, len: 0 };
     sb.inout.init(buf_addr, 128);
 
     let _r24: i32 = raw(Mem) { g_xhci_info.found };
@@ -2947,7 +2921,7 @@ fn print_usb_diagnostics() using (Mem, FFI) {
         else if d.kind == 2 { sb.inout.puts(" [MOUSE]"); }
         else if d.kind == 1 { sb.inout.puts(" [KBD]"); }
         console_log_line_addr(buf_addr);
-        di = di + 1;
+        di += 1;
     }
 }
 
@@ -3039,8 +3013,7 @@ fn exec_ls_assets() using (Mem, FFI) {
     let pkg = phys as usize;
     var n_ent: u32 = raw(Mem) { g_boot_info.assets_entry_count };
     if n_ent > 12 { n_ent = 12; }
-    var i: u32 = 0;
-    while i < n_ent {
+    for i in 0..n_ent {
         let toc = pkg + 32 + (i as usize) * 64;
         let dsize = read_le32(toc + 4);
         let plen_lo: usize = raw(FFI) { (uefi_mmio_r8(toc + 14)) as usize };
@@ -3063,7 +3036,6 @@ fn exec_ls_assets() using (Mem, FFI) {
             sb.inout.puts(" B, RO)");
             console_log_line_addr(l_addr);
         }
-        i = i + 1;
     }
 }
 
@@ -3134,10 +3106,8 @@ fn exec_hot_upgrade_demo() using (Mem, FFI) {
     let v1_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_drv_v1)) };
     let v2_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_drv_v2)) };
     raw(FFI) { fermix_drv_v1_init(v1_addr); }
-    var i: u64 = 1;
-    while i <= 4 {
+    for i in 1..=4 {
         let _h: u64 = raw(FFI) { fermix_drv_v1_handle(v1_addr, 0x2000 + i) };
-        i = i + 1;
     }
     var vwt1 = Fmx1Vwt.{
         magic: FMX1_MAGIC,
@@ -3184,8 +3154,7 @@ fn exec_hot_upgrade_demo() using (Mem, FFI) {
         console_log_kind("FMX1 hot-upgrade FAILED", 5);
         return;
     }
-    var j: u64 = 5;
-    while j <= 6 {
+    for j in 5..=6 {
         var msg: DomainMessage = @zeroed;
         msg.domain_kind = 2;
         msg.op = 2;
@@ -3193,7 +3162,6 @@ fn exec_hot_upgrade_demo() using (Mem, FFI) {
         msg.payload = 0x2000 + j;
         let m_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(msg)) };
         let _d: i64 = raw(FFI) { fermix_domain_dispatch(m_addr, v2_addr) };
-        j = j + 1;
     }
     let ver: u32 = raw(Mem) { g_drv_v2.version };
     let pkts: u64 = raw(Mem) { g_drv_v2.rx_packets };
@@ -3245,9 +3213,9 @@ fn exec_shell_command_addr(cmd_addr: usize) using (Mem, FFI) {
         let hyb_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_hybrid)) };
         let csum: u64 = raw(FFI) { fermix_hybrid_sched_stress(hyb_addr) };
         var buf: [u8; 128] = [0; 128];
-        let b_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(buf)) };
-        var sb = StrBuf.{ buf_addr: 0, cap: 0, len: 0 };
-        sb.inout.init(b_addr, 128);
+        let buf_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(buf)) };
+        var sb = StrBuf.{ buf_addr, cap: 0, len: 0 };
+        sb.inout.init(buf_addr, 128);
         sb.inout.puts("4P+4LPE \xe8\xb0\x83\xe5\xba\xa6\xe5\x8e\x8b\xe6\xb5\x8b\xe9\x80\x9a\xe8\xbf\x87 | P=");
         let _r57: u64 = raw(Mem) { g_hybrid.p_tasks_completed };
         sb.inout.put_u64(_r57);
@@ -3256,20 +3224,18 @@ fn exec_shell_command_addr(cmd_addr: usize) using (Mem, FFI) {
         sb.inout.put_u64(_r58);
         sb.inout.puts(" csum=");
         sb.inout.put_u64(csum);
-        console_log_kind_addr(b_addr, 3);
+        console_log_kind_addr(buf_addr, 3);
         return;
     }
 
     let _r55: i64 = raw(Mem) { g_term.input_len };
     if _r55 == 0 {
-        var i: usize = 0;
-        while i < 120 {
+        for i in 0..120 {
             let ch: u8 = raw(FFI) { uefi_mmio_r8(cmd_addr + i) };
             if ch == 0 {
                 break;
             }
             let _ib: i64 = raw(FFI) { fermix_term_input_byte(term_addr, ch) };
-            i = i + 1;
         }
     }
     let term_rc: i64 = raw(FFI) { fermix_term_dispatch_cmd(term_addr) };
@@ -3343,9 +3309,9 @@ fn exec_shell_command_addr(cmd_addr: usize) using (Mem, FFI) {
         let hyb_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_hybrid)) };
         let csum: u64 = raw(FFI) { fermix_hybrid_sched_stress(hyb_addr) };
         var buf: [u8; 128] = [0; 128];
-        let b_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(buf)) };
-        var sb = StrBuf.{ buf_addr: 0, cap: 0, len: 0 };
-        sb.inout.init(b_addr, 128);
+        let buf_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(buf)) };
+        var sb = StrBuf.{ buf_addr, cap: 0, len: 0 };
+        sb.inout.init(buf_addr, 128);
         sb.inout.puts("4P+4LPE \xe8\xb0\x83\xe5\xba\xa6\xe5\x8e\x8b\xe6\xb5\x8b\xe9\x80\x9a\xe8\xbf\x87 | P=");
         let _r57: u64 = raw(Mem) { g_hybrid.p_tasks_completed };
         sb.inout.put_u64(_r57);
@@ -3354,7 +3320,7 @@ fn exec_shell_command_addr(cmd_addr: usize) using (Mem, FFI) {
         sb.inout.put_u64(_r58);
         sb.inout.puts(" csum=0x");
         sb.inout.put_hex32(csum as u32);
-        console_log_kind_addr(b_addr, 3);
+        console_log_kind_addr(buf_addr, 3);
         return;
     }
 
@@ -3527,10 +3493,8 @@ fn handle_ascii_key(ch: u8) using (Mem, FFI) {
             var cmd_buf: [u8; 129] = [0; 129];
             var n = ilen;
             if n > 128 { n = 128; }
-            var i: i64 = 0;
-            while i < n {
+            for i in 0..n {
                 raw(Mem) { cmd_buf[i as usize] = g_term.input_buf[i as usize]; }
-                i = i + 1;
             }
             cmd_buf[n as usize] = 0;
             let cb_addr: usize = raw(Mem) { @ptr_to_int(@ptr_of(cmd_buf)) };
@@ -3803,8 +3767,7 @@ export "efiapi" fn efi_main(image_handle: usize, system_table: usize) -> u64 usi
                 let max_mode: u32 = raw(FFI) { uefi_mmio_r32(mode_p + OFF_GOP_MODE_MAX_MODE) };
                 let fn_qmode: usize = raw(FFI) { (uefi_mmio_r64(gop_p + OFF_GOP_QUERY_MODE)) as usize };
                 let fn_smode: usize = raw(FFI) { (uefi_mmio_r64(gop_p + OFF_GOP_SET_MODE)) as usize };
-                var m: u32 = 0;
-                while m < max_mode {
+                for m in 0..max_mode {
                     var sz: u64 = 0;
                     var mi: u64 = 0;
                     let psz: usize = raw(Mem) { @ptr_to_int(@ptr_mut(sz)) };
@@ -3819,7 +3782,6 @@ export "efiapi" fn efi_main(image_handle: usize, system_table: usize) -> u64 usi
                             break;
                         }
                     }
-                    m = m + 1;
                 }
             }
             let mode2: usize = raw(FFI) { (uefi_mmio_r64(gop_p + OFF_GOP_MODE)) as usize };
@@ -3864,7 +3826,7 @@ export "efiapi" fn efi_main(image_handle: usize, system_table: usize) -> u64 usi
             raw(FFI) { rsdp = (uefi_mmio_r64(entry + OFF_CT_VENDOR_TABLE)) as usize; }
             break;
         }
-        ti = ti + 1;
+        ti += 1;
     }
     if rsdp == 0 {
         ti = 0;
@@ -3874,7 +3836,7 @@ export "efiapi" fn efi_main(image_handle: usize, system_table: usize) -> u64 usi
                 raw(FFI) { rsdp = (uefi_mmio_r64(entry + OFF_CT_VENDOR_TABLE)) as usize; }
                 break;
             }
-            ti = ti + 1;
+            ti += 1;
         }
     }
 
@@ -3946,9 +3908,9 @@ export "efiapi" fn efi_main(image_handle: usize, system_table: usize) -> u64 usi
                     let mtype: u32 = raw(FFI) { uefi_mmio_r32(md + OFF_MEM_DESC_TYPE) };
                     if mtype <= 7 {
                         let np: u64 = raw(FFI) { uefi_mmio_r64(md + OFF_MEM_DESC_NUM_PAGES) };
-                        pages = pages + np;
+                        pages += np;
                     }
-                    off = off + desc_sz;
+                    off += desc_sz;
                 }
                 raw(Mem) { g_ram_total_mb = (pages * 4) / 1024; }
             }
@@ -4204,7 +4166,7 @@ export "efiapi" fn efi_main(image_handle: usize, system_table: usize) -> u64 usi
     // and execute live "FMX1" hot-upgrade of `panel` (v1.0.0 -> v1.1.0).
     let iso_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(g_desktop_iso)) };
     var k_cr3: u64 = raw(FFI) { uefi_read_cr3() };
-    k_cr3 = k_cr3 & (~(4095 as u64));
+    k_cr3 &= (~(4095 as u64));
     if k_cr3 == 0 {
         k_cr3 = 0x100000;
     }
@@ -4346,7 +4308,7 @@ export "efiapi" fn efi_main(image_handle: usize, system_table: usize) -> u64 usi
             }
             let hit: i64 = raw(FFI) { fermix_hid_decode_mouse(hid_addr, 1, 0, 0, 0, 4) };
             if hit == (b as i64) {
-                vclicks = vclicks + 1;
+                vclicks += 1;
                 handle_panel_button_click(hit);
             }
             let _rel: i64 = raw(FFI) { fermix_hid_decode_mouse(hid_addr, 0, 0, 0, 0, 4) };
@@ -4527,7 +4489,7 @@ export "efiapi" fn efi_main(image_handle: usize, system_table: usize) -> u64 usi
     while true {
         raw(FFI) { xhci_poll_hid(mouse_cb_addr, kbd_cb_addr); }
         poll_ps2_fallback();
-        tick = tick + 1;
+        tick += 1;
         if (tick % 500) == 0 {
             let _rt: i64 = raw(FFI) { fermix_hybrid_record_tick(hyb_addr, 0, tick / 500) };
             for s in 1..(MAX_UEFI_CPUS as i64) {

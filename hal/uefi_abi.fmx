@@ -67,14 +67,14 @@ export "C" fn memset(dst: usize, c: i32, n: usize) -> usize using (Mem, Asm) {
             raw(Mem) {
                 @mmio_write.[u64](dst + i, pat);
             }
-            i = i + 8;
+            i += 8;
         }
     }
     while i < n {
         raw(Mem) {
             @mmio_write.[u8](dst + i, b);
         }
-        i = i + 1;
+        i += 1;
     }
     return dst;
 }
@@ -120,7 +120,7 @@ export "C" fn memcpy(dst: usize, src: usize, n: usize) -> usize using (Mem, Asm)
             raw(Mem) {
                 @mmio_write.[u64](dst + i, v);
             }
-            i = i + 8;
+            i += 8;
         }
     }
     while i < n {
@@ -128,7 +128,7 @@ export "C" fn memcpy(dst: usize, src: usize, n: usize) -> usize using (Mem, Asm)
         raw(Mem) {
             @mmio_write.[u8](dst + i, b);
         }
-        i = i + 1;
+        i += 1;
     }
     return dst;
 }
@@ -138,18 +138,16 @@ export "C" fn memmove(dst: usize, src: usize, n: usize) -> usize using (Mem) {
         return dst;
     }
     if dst < src {
-        var i: usize = 0;
-        while i < n {
+        for i in 0..n {
             let b: u8 = raw(Mem) { @mmio_read.[u8](src + i) };
             raw(Mem) {
                 @mmio_write.[u8](dst + i, b);
             }
-            i = i + 1;
         }
     } else if dst > src {
         var i = n;
         while i > 0 {
-            i = i - 1;
+            i -= 1;
             let b: u8 = raw(Mem) { @mmio_read.[u8](src + i) };
             raw(Mem) {
                 @mmio_write.[u8](dst + i, b);
@@ -500,8 +498,7 @@ export "C" fn uefi_serial_puts_addr(addr: usize) using (Mem, Asm) {
     if present == 0 || addr == 0 {
         return;
     }
-    var off: usize = 0;
-    while off < 4096 {
+    for off in 0..4096 {
         let ch = uefi_mmio_r8(addr + off);
         if ch == 0 {
             break;
@@ -510,7 +507,6 @@ export "C" fn uefi_serial_puts_addr(addr: usize) using (Mem, Asm) {
             uefi_serial_putc(13);
         }
         uefi_serial_putc(ch);
-        off = off + 1;
     }
 }
 
@@ -534,7 +530,7 @@ export "C" fn uefi_serial_put_hex(v: u64) using (Mem, Asm) {
             }
             started = 1;
         }
-        shift = shift - 4;
+        shift -= 4;
     }
 }
 
@@ -548,11 +544,11 @@ export "C" fn uefi_serial_put_dec(v_in: u64) using (Mem, Asm) {
     var n: usize = 0;
     while v > 0 && n < 23 {
         buf[n] = (48 + (v % 10)) as u8;
-        v = v / 10;
-        n = n + 1;
+        v /= 10;
+        n += 1;
     }
     while n > 0 {
-        n = n - 1;
+        n -= 1;
         uefi_serial_putc(buf[n]);
     }
 }
@@ -646,7 +642,7 @@ export "C" fn uefi_tsc_calibrate() using (Mem, Asm) {
         if (uefi_inb(0x61) & 0x20) != 0 {
             break;
         }
-        guard = guard + 1;
+        guard += 1;
     }
     let dt = uefi_rdtsc() - t0;
     var per_us = dt / 10000;
@@ -715,7 +711,7 @@ export "C" fn uefi_pt_pool_init(base: usize, pages: usize) using (Mem) {
     }
 }
 
-fn pt_pool_alloc_page() -> usize using (Mem, Asm) {
+fn pt_pool_alloc_page() -> usize using (Mem, Asm) where static requires(0x1000 == 4096) {
     let base: usize = raw(Mem) { g_pt_pool_base };
     let used: usize = raw(Mem) { g_pt_pool_used };
     let pages: usize = raw(Mem) { g_pt_pool_pages };
@@ -730,7 +726,7 @@ fn pt_pool_alloc_page() -> usize using (Mem, Asm) {
     return p;
 }
 
-export "C" fn uefi_enable_gop_pat_wc(fb_phys: u64, fb_bytes: u64) using (Mem, Asm) {
+export "C" fn uefi_enable_gop_pat_wc(fb_phys: u64, fb_bytes: u64) using (Mem, Asm) where static requires(1 << 21 == 0x200000) {
     if fb_phys == 0 || fb_bytes == 0 {
         return;
     }
@@ -787,10 +783,8 @@ export "C" fn uefi_enable_gop_pat_wc(fb_phys: u64, fb_bytes: u64) using (Mem, As
             if (e3 & (1 << 12)) != 0 {
                 pat_bit = 1 << 12;
             }
-            var k: u64 = 0;
-            while k < 512 {
+            for k in 0..512 {
                 uefi_mmio_w64(new_pd + (k as usize) * 8, (base1g + (k << 21)) | flags | (1 << 7) | pat_bit);
-                k = k + 1;
             }
             e3 = (new_pd as u64) | 0x03;
             uefi_mmio_w64(pdpt + i3 * 8, e3);
@@ -807,13 +801,13 @@ export "C" fn uefi_enable_gop_pat_wc(fb_phys: u64, fb_bytes: u64) using (Mem, As
             if (addr & 0x1FFFFF) == 0 && page2m_end <= end {
                 // PA4 for 2MiB PDE: PAT(bit 12)=1, PCD(bit 4)=0, PWT(bit 3)=0
                 uefi_mmio_w64(pd + i2 * 8, (e2 & (~((1 as u64 << 4) | (1 as u64 << 3)))) | ((1 as u64) << 12));
-                marked = marked + 512;
+                marked += 512;
                 addr = page2m_end;
                 continue;
             }
             let new_pt = pt_pool_alloc_page();
             if new_pt == 0 {
-                addr = addr + 0x1000;
+                addr += 0x1000;
                 continue;
             }
             let base2m = e2 & 0x000FFFFFFFE00000;
@@ -822,10 +816,8 @@ export "C" fn uefi_enable_gop_pat_wc(fb_phys: u64, fb_bytes: u64) using (Mem, As
             if (e2 & (1 << 12)) != 0 {
                 pte_pat = 1 << 7;
             }
-            var k: u64 = 0;
-            while k < 512 {
+            for k in 0..512 {
                 uefi_mmio_w64(new_pt + (k as usize) * 8, (base2m + (k << 12)) | flags | pte_pat);
-                k = k + 1;
             }
             e2 = (new_pt as u64) | 0x03;
             uefi_mmio_w64(pd + i2 * 8, e2);
@@ -835,9 +827,9 @@ export "C" fn uefi_enable_gop_pat_wc(fb_phys: u64, fb_bytes: u64) using (Mem, As
         let e1 = uefi_mmio_r64(pt + i1 * 8);
         if (e1 & 1) != 0 {
             uefi_mmio_w64(pt + i1 * 8, (e1 & (~((1 as u64 << 4) | (1 as u64 << 3)))) | ((1 as u64) << 7));
-            marked = marked + 1;
+            marked += 1;
         }
-        addr = addr + 0x1000;
+        addr += 0x1000;
     }
 
     uefi_write_cr3(cr3);

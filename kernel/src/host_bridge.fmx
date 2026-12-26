@@ -137,7 +137,10 @@ fn required_scope_for_opcode(opcode: u32) -> u32 {
 }
 
 // Compute IEEE 802.3 CRC-32 over BridgeFrame header fields + payload[0..payload_len].
-export "C" fn fermix_bridge_frame_crc32(inout frame: BridgeFrame) -> u32 {
+@no_recursion
+export "C" fn fermix_bridge_frame_crc32(inout frame: BridgeFrame) -> u32
+    where static requires(BRIDGE_MAX_PAYLOAD == 64)
+{
     var crc: u32 = 0xFFFFFFFF;
     crc = fmx_crc32_update_u32(crc, frame.guest_id);
     crc = fmx_crc32_update_u32(crc, frame.channel_id);
@@ -159,33 +162,26 @@ export "C" fn fermix_bridge_frame_crc32(inout frame: BridgeFrame) -> u32 {
             break;
         }
         crc = fmx_crc32_update_byte(crc, frame.payload[i]);
-        i = i + 1;
+        i += 1;
     }
     return crc ^ 0xFFFFFFFF;
 }
 
 @no_recursion
-export "C" fn fermix_bridge_init(inout st: HostBridgeState) {
+export "C" fn fermix_bridge_init(inout st: HostBridgeState)
+    where static requires(BRIDGE_MAX_GUESTS == 4), requires(BRIDGE_MAX_CHANNELS == 8), requires(BRIDGE_RING_PAYLOAD_BYTES == 512)
+{
     st.guest_count = 0;
-    var g: i64 = 0;
-    loop(max = 4) {
-        if g >= BRIDGE_MAX_GUESTS {
-            break;
-        }
+    for g in 0..BRIDGE_MAX_GUESTS {
         st.guest_used[g] = 0;
         st.guest_kind[g] = GUEST_KIND_NONE;
         st.guest_scope_mask[g] = SCOPE_NONE;
         st.guest_cap_gen[g] = 1;
         st.guest_handshake[g] = 0;
-        g = g + 1;
     }
 
     st.chan_count = 0;
-    var c: i64 = 0;
-    loop(max = 8) {
-        if c >= BRIDGE_MAX_CHANNELS {
-            break;
-        }
+    for c in 0..BRIDGE_MAX_CHANNELS {
         st.chan_used[c] = 0;
         st.chan_guest_id[c] = 0;
         st.chan_scope[c] = SCOPE_NONE;
@@ -205,17 +201,11 @@ export "C" fn fermix_bridge_init(inout st: HostBridgeState) {
         st.rx_opcode[c] = 0;
         st.rx_payload_len[c] = 0;
         st.rx_crc32[c] = 0;
-        c = c + 1;
     }
 
-    var b: i64 = 0;
-    loop(max = 512) {
-        if b >= BRIDGE_RING_PAYLOAD_BYTES {
-            break;
-        }
+    for b in 0..BRIDGE_RING_PAYLOAD_BYTES {
         st.tx_payload[b] = 0;
         st.rx_payload[b] = 0;
-        b = b + 1;
     }
 
     st.tx_head = 0;
@@ -236,7 +226,9 @@ export "C" fn fermix_bridge_register_guest(
     inout st: HostBridgeState,
     guest_kind: u32,
     scope_mask: u32
-) -> i64 {
+) -> i64
+    where static requires(GUEST_KIND_NONE == 0), requires(GUEST_KIND_GENERIC_UEFI == 3), requires(BRIDGE_MAX_GUESTS == 4)
+{
     if guest_kind == GUEST_KIND_NONE || guest_kind > GUEST_KIND_GENERIC_UEFI {
         return BRIDGE_ERR_INVALID;
     }
@@ -244,20 +236,15 @@ export "C" fn fermix_bridge_register_guest(
     if (scope_mask & (~SCOPE_ALL_VALID)) != 0 {
         return BRIDGE_ERR_NO_AMBIENT_ROOT;
     }
-    var g: i64 = 0;
-    loop(max = 4) {
-        if g >= BRIDGE_MAX_GUESTS {
-            break;
-        }
+    for g in 0..BRIDGE_MAX_GUESTS {
         if st.guest_used[g] == 0 {
             st.guest_used[g] = 1;
             st.guest_kind[g] = guest_kind;
             st.guest_scope_mask[g] = scope_mask;
             st.guest_handshake[g] = 0;
-            st.guest_count = st.guest_count + 1;
+            st.guest_count += 1;
             return g;
         }
-        g = g + 1;
     }
     return BRIDGE_ERR_FULL;
 }
@@ -268,7 +255,9 @@ export "C" fn fermix_bridge_open_channel(
     inout st: HostBridgeState,
     guest_id: u32,
     scope_bit: u32
-) -> i64 {
+) -> i64
+    where static requires(BRIDGE_MAX_GUESTS == 4), requires(BRIDGE_MAX_CHANNELS == 8), requires(SCOPE_ALL_VALID == 15)
+{
     let g = guest_id as i64;
     if g < 0 || g >= BRIDGE_MAX_GUESTS || st.guest_used[g] == 0 {
         return BRIDGE_ERR_BAD_GUEST;
@@ -280,11 +269,7 @@ export "C" fn fermix_bridge_open_channel(
     if (st.guest_scope_mask[g] & scope_bit) != scope_bit {
         return BRIDGE_ERR_CAP_DENIED;
     }
-    var c: i64 = 0;
-    loop(max = 8) {
-        if c >= BRIDGE_MAX_CHANNELS {
-            break;
-        }
+    for c in 0..BRIDGE_MAX_CHANNELS {
         if st.chan_used[c] == 0 {
             let handle = pack_cap_handle(c as u32, st.guest_cap_gen[g]);
             st.chan_used[c] = 1;
@@ -292,16 +277,17 @@ export "C" fn fermix_bridge_open_channel(
             st.chan_scope[c] = scope_bit;
             st.chan_cap_handle[c] = handle;
             st.chan_active[c] = 1;
-            st.chan_count = st.chan_count + 1;
+            st.chan_count += 1;
             return c;
         }
-        c = c + 1;
     }
     return BRIDGE_ERR_FULL;
 }
 
 @no_recursion
-export "C" fn fermix_bridge_channel_cap(inout st: HostBridgeState, channel_id: u32) -> u64 {
+export "C" fn fermix_bridge_channel_cap(inout st: HostBridgeState, channel_id: u32) -> u64
+    where static requires(BRIDGE_MAX_CHANNELS == 8)
+{
     let c = channel_id as i64;
     if c < 0 || c >= BRIDGE_MAX_CHANNELS || st.chan_used[c] == 0 {
         return 0;
@@ -311,23 +297,20 @@ export "C" fn fermix_bridge_channel_cap(inout st: HostBridgeState, channel_id: u
 
 // O(1) generational revocation of all channels belonging to a guest (CapTable semantics).
 @no_recursion
-export "C" fn fermix_bridge_revoke_guest_caps(inout st: HostBridgeState, guest_id: u32) -> i64 {
+export "C" fn fermix_bridge_revoke_guest_caps(inout st: HostBridgeState, guest_id: u32) -> i64
+    where static requires(BRIDGE_MAX_GUESTS == 4), requires(BRIDGE_MAX_CHANNELS == 8)
+{
     let g = guest_id as i64;
     if g < 0 || g >= BRIDGE_MAX_GUESTS || st.guest_used[g] == 0 {
         return BRIDGE_ERR_BAD_GUEST;
     }
-    st.guest_cap_gen[g] = st.guest_cap_gen[g] + 1;
+    st.guest_cap_gen[g] += 1;
     st.guest_scope_mask[g] = SCOPE_NONE;
     st.guest_handshake[g] = 0;
-    var c: i64 = 0;
-    loop(max = 8) {
-        if c >= BRIDGE_MAX_CHANNELS {
-            break;
-        }
+    for c in 0..BRIDGE_MAX_CHANNELS {
         if st.chan_used[c] != 0 && st.chan_guest_id[c] == guest_id {
             st.chan_active[c] = 0;
         }
-        c = c + 1;
     }
     return BRIDGE_OK;
 }
@@ -339,40 +322,40 @@ fn validate_frame(inout st: HostBridgeState, inout frame: BridgeFrame) -> i64 {
     }
     // Unconditionally reject ambient host root access.
     if frame.opcode == OP_AMBIENT_HOST_ROOT {
-        st.frames_rejected_root = st.frames_rejected_root + 1;
+        st.frames_rejected_root += 1;
         return BRIDGE_ERR_NO_AMBIENT_ROOT;
     }
     let g = frame.guest_id as i64;
     if g < 0 || g >= BRIDGE_MAX_GUESTS || st.guest_used[g] == 0 {
-        st.frames_rejected_cap = st.frames_rejected_cap + 1;
+        st.frames_rejected_cap += 1;
         return BRIDGE_ERR_BAD_GUEST;
     }
     let c = frame.channel_id as i64;
     if c < 0 || c >= BRIDGE_MAX_CHANNELS || st.chan_used[c] == 0 {
-        st.frames_rejected_cap = st.frames_rejected_cap + 1;
+        st.frames_rejected_cap += 1;
         return BRIDGE_ERR_BAD_CHANNEL;
     }
     if st.chan_guest_id[c] != frame.guest_id {
-        st.frames_rejected_cap = st.frames_rejected_cap + 1;
+        st.frames_rejected_cap += 1;
         return BRIDGE_ERR_CAP_DENIED;
     }
     // Verify packed CapTable handle (slot + generation) and active state.
     let expected_handle = pack_cap_handle(c as u32, st.guest_cap_gen[g]);
     if st.chan_active[c] == 0 || frame.cap_handle != expected_handle || st.chan_cap_handle[c] != expected_handle {
-        st.frames_rejected_cap = st.frames_rejected_cap + 1;
+        st.frames_rejected_cap += 1;
         return BRIDGE_ERR_CAP_REVOKED;
     }
 
     // Verify IEEE 802.3 CRC-32 integrity before accepting the frame.
     let expected_crc = frame.inout.frame_crc32();
     if frame.crc32 != expected_crc {
-        st.frames_rejected_crc = st.frames_rejected_crc + 1;
+        st.frames_rejected_crc += 1;
         return BRIDGE_ERR_BAD_CRC;
     }
 
     if frame.opcode == OP_HANDSHAKE {
         st.guest_handshake[g] = 1;
-        st.frames_authorized = st.frames_authorized + 1;
+        st.frames_authorized += 1;
         return BRIDGE_OK;
     }
 
@@ -382,28 +365,30 @@ fn validate_frame(inout st: HostBridgeState, inout frame: BridgeFrame) -> i64 {
 
     let req_scope = required_scope_for_opcode(frame.opcode);
     if req_scope == SCOPE_NONE {
-        st.frames_rejected_cap = st.frames_rejected_cap + 1;
+        st.frames_rejected_cap += 1;
         return BRIDGE_ERR_CAP_DENIED;
     }
     if (st.chan_scope[c] & req_scope) != req_scope || (st.guest_scope_mask[g] & req_scope) != req_scope {
-        st.frames_rejected_cap = st.frames_rejected_cap + 1;
+        st.frames_rejected_cap += 1;
         return BRIDGE_ERR_CAP_DENIED;
     }
 
-    st.frames_authorized = st.frames_authorized + 1;
+    st.frames_authorized += 1;
     return BRIDGE_OK;
 }
 
 // Guest -> Host TX push (validates capability + CRC32, enqueues into bounded SPSC TX ring).
 @no_recursion
-export "C" fn fermix_bridge_tx_push(inout st: HostBridgeState, inout frame: BridgeFrame) -> i64 {
+export "C" fn fermix_bridge_tx_push(inout st: HostBridgeState, inout frame: BridgeFrame) -> i64
+    where static requires(BRIDGE_RING_MASK == 7), requires(BRIDGE_RING_CAP == 8)
+{
     let rc = st.inout.frame(inout frame);
     if rc != BRIDGE_OK {
         return rc;
     }
     let used = st.tx_tail - st.tx_head;
     if used >= BRIDGE_RING_CAP {
-        st.tx_dropped = st.tx_dropped + 1;
+        st.tx_dropped += 1;
         return BRIDGE_ERR_FULL;
     }
     let slot = (st.tx_tail as i64) & BRIDGE_RING_MASK;
@@ -416,21 +401,25 @@ export "C" fn fermix_bridge_tx_push(inout st: HostBridgeState, inout frame: Brid
 
     let base = slot * BRIDGE_MAX_PAYLOAD;
     let plen = frame.payload_len as i64;
-    var i: i64 = 0;
-    loop(max = 64) {
-        if i >= plen {
-            break;
-        }
-        st.tx_payload[base + i] = frame.payload[i];
-        i = i + 1;
+    var lim = plen;
+    if lim < 0 {
+        lim = 0;
     }
-    st.tx_tail = st.tx_tail + 1;
+    if lim > BRIDGE_MAX_PAYLOAD {
+        lim = BRIDGE_MAX_PAYLOAD;
+    }
+    for i in 0..lim {
+        st.tx_payload[base + i] = frame.payload[i];
+    }
+    st.tx_tail += 1;
     return BRIDGE_OK;
 }
 
 // Host pops next validated frame from Guest -> Host TX ring.
 @no_recursion
-export "C" fn fermix_bridge_tx_pop(inout st: HostBridgeState, inout out_frame: BridgeFrame) -> i64 {
+export "C" fn fermix_bridge_tx_pop(inout st: HostBridgeState, inout out_frame: BridgeFrame) -> i64
+    where static requires(BRIDGE_RING_MASK == 7), requires(BRIDGE_MAX_PAYLOAD == 64)
+{
     if st.tx_head == st.tx_tail {
         return BRIDGE_ERR_EMPTY;
     }
@@ -444,32 +433,29 @@ export "C" fn fermix_bridge_tx_pop(inout st: HostBridgeState, inout out_frame: B
 
     let base = slot * BRIDGE_MAX_PAYLOAD;
     let plen = out_frame.payload_len as i64;
-    var i: i64 = 0;
-    loop(max = 64) {
-        if i >= BRIDGE_MAX_PAYLOAD {
-            break;
-        }
+    for i in 0..BRIDGE_MAX_PAYLOAD {
         if i < plen {
             out_frame.payload[i] = st.tx_payload[base + i];
         } else {
             out_frame.payload[i] = 0;
         }
-        i = i + 1;
     }
-    st.tx_head = st.tx_head + 1;
+    st.tx_head += 1;
     return BRIDGE_OK;
 }
 
 // Host -> Guest RX push (validates capability + CRC32, enqueues into bounded SPSC RX ring).
 @no_recursion
-export "C" fn fermix_bridge_rx_push(inout st: HostBridgeState, inout frame: BridgeFrame) -> i64 {
+export "C" fn fermix_bridge_rx_push(inout st: HostBridgeState, inout frame: BridgeFrame) -> i64
+    where static requires(BRIDGE_RING_MASK == 7), requires(BRIDGE_RING_CAP == 8)
+{
     let rc = st.inout.frame(inout frame);
     if rc != BRIDGE_OK {
         return rc;
     }
     let used = st.rx_tail - st.rx_head;
     if used >= BRIDGE_RING_CAP {
-        st.rx_dropped = st.rx_dropped + 1;
+        st.rx_dropped += 1;
         return BRIDGE_ERR_FULL;
     }
     let slot = (st.rx_tail as i64) & BRIDGE_RING_MASK;
@@ -482,21 +468,25 @@ export "C" fn fermix_bridge_rx_push(inout st: HostBridgeState, inout frame: Brid
 
     let base = slot * BRIDGE_MAX_PAYLOAD;
     let plen = frame.payload_len as i64;
-    var i: i64 = 0;
-    loop(max = 64) {
-        if i >= plen {
-            break;
-        }
-        st.rx_payload[base + i] = frame.payload[i];
-        i = i + 1;
+    var lim = plen;
+    if lim < 0 {
+        lim = 0;
     }
-    st.rx_tail = st.rx_tail + 1;
+    if lim > BRIDGE_MAX_PAYLOAD {
+        lim = BRIDGE_MAX_PAYLOAD;
+    }
+    for i in 0..lim {
+        st.rx_payload[base + i] = frame.payload[i];
+    }
+    st.rx_tail += 1;
     return BRIDGE_OK;
 }
 
 // Guest pops next validated reply frame from Host -> Guest RX ring.
 @no_recursion
-export "C" fn fermix_bridge_rx_pop(inout st: HostBridgeState, inout out_frame: BridgeFrame) -> i64 {
+export "C" fn fermix_bridge_rx_pop(inout st: HostBridgeState, inout out_frame: BridgeFrame) -> i64
+    where static requires(BRIDGE_RING_MASK == 7), requires(BRIDGE_MAX_PAYLOAD == 64)
+{
     if st.rx_head == st.rx_tail {
         return BRIDGE_ERR_EMPTY;
     }
@@ -510,19 +500,14 @@ export "C" fn fermix_bridge_rx_pop(inout st: HostBridgeState, inout out_frame: B
 
     let base = slot * BRIDGE_MAX_PAYLOAD;
     let plen = out_frame.payload_len as i64;
-    var i: i64 = 0;
-    loop(max = 64) {
-        if i >= BRIDGE_MAX_PAYLOAD {
-            break;
-        }
+    for i in 0..BRIDGE_MAX_PAYLOAD {
         if i < plen {
             out_frame.payload[i] = st.rx_payload[base + i];
         } else {
             out_frame.payload[i] = 0;
         }
-        i = i + 1;
     }
-    st.rx_head = st.rx_head + 1;
+    st.rx_head += 1;
     return BRIDGE_OK;
 }
 
@@ -551,7 +536,10 @@ fn build_signed_frame(
 }
 
 // Deterministic bare-metal self-test for Issue #23 L3 Host-Bridge IPC state machine.
-export "C" fn fermix_host_bridge_self_test() -> i64 {
+@no_recursion
+export "C" fn fermix_host_bridge_self_test() -> i64
+    where static requires(BRIDGE_MAX_GUESTS == 4), requires(BRIDGE_MAX_CHANNELS == 8)
+{
     var st: HostBridgeState = @zeroed();
     st.inout.init();
 

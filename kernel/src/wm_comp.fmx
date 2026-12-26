@@ -30,6 +30,13 @@ const WM_HIT_MIN_BTN: i64 = 3;
 const WM_HIT_CLOSE_BTN: i64 = 4;
 const WM_HIT_MAX_BTN: i64 = 5;
 
+// Per-window activity state bits evaluated via zero-cost BitSet.
+enum WmWindowBit {
+    Used = 0,
+    Visible = 1,
+    Unminimized = 2,
+}
+
 // Dirty / clipped rectangle descriptor aligned with `FbDirtyRect`.
 pub resilient struct WmRect {
     x0: i64,
@@ -96,6 +103,21 @@ pub resilient struct WmCompositor {
 }
 
 @no_recursion
+fn window_active(used: i64, visible: i64, minimized: i64) -> bool {
+    var flags: BitSet[WmWindowBit, u8] = BitSet.[WmWindowBit, u8].empty();
+    if used != 0 {
+        flags.inout.insert(WmWindowBit.Used);
+    }
+    if visible != 0 {
+        flags.inout.insert(WmWindowBit.Visible);
+    }
+    if minimized == 0 {
+        flags.inout.insert(WmWindowBit.Unminimized);
+    }
+    return flags.contains(WmWindowBit.Used) && flags.contains(WmWindowBit.Visible) && flags.contains(WmWindowBit.Unminimized);
+}
+
+@no_recursion
 export "C" fn fermix_wm_rect_intersect(
     ax0: i64,
     ay0: i64,
@@ -140,18 +162,15 @@ export "C" fn fermix_wm_rect_intersect(
 }
 
 @no_recursion
-export "C" fn fermix_wm_dirty_clear(inout wm: WmCompositor) {
+export "C" fn fermix_wm_dirty_clear(inout wm: WmCompositor)
+    where static requires(WM_MAX_DIRTY_RECTS == 16)
+{
     wm.dirty_count = 0;
-    var i: i64 = 0;
-    loop(max = 16) {
-        if i >= WM_MAX_DIRTY_RECTS {
-            break;
-        }
+    for i in 0..WM_MAX_DIRTY_RECTS {
         wm.dirty_x0[i] = 0;
         wm.dirty_y0[i] = 0;
         wm.dirty_x1[i] = 0;
         wm.dirty_y1[i] = 0;
-        i = i + 1;
     }
 }
 
@@ -165,7 +184,9 @@ export "C" fn fermix_wm_dirty_get(
     inout wm: WmCompositor,
     idx: i64,
     inout out_r: WmRect,
-) -> i64 {
+) -> i64
+    where static requires(WM_MAX_DIRTY_RECTS == 16)
+{
     if idx < 0 || idx >= wm.dirty_count || idx >= WM_MAX_DIRTY_RECTS {
         out_r.x0 = 0;
         out_r.y0 = 0;
@@ -191,7 +212,9 @@ export "C" fn fermix_wm_dirty_add(
     y: i64,
     w: i64,
     h: i64,
-) -> i64 {
+) -> i64
+    where static requires(WM_MAX_DIRTY_RECTS == 16)
+{
     if wm.screen_w <= 0 || wm.screen_h <= 0 || w <= 0 || h <= 0 {
         return 0;
     }
@@ -222,7 +245,7 @@ export "C" fn fermix_wm_dirty_add(
         nx1 = nx1 + 1;
     }
 
-    wm.total_dirty_rects = wm.total_dirty_rects + 1;
+    wm.total_dirty_rects += 1;
 
     // Coalesce with any existing overlapping or touching dirty rect.
     var i: i64 = 0;
@@ -249,7 +272,7 @@ export "C" fn fermix_wm_dirty_add(
             }
             return 1;
         }
-        i = i + 1;
+        i += 1;
     }
 
     // Append new disjoint rect if space remains; otherwise union into slot 0.
@@ -259,7 +282,7 @@ export "C" fn fermix_wm_dirty_add(
         wm.dirty_y0[slot] = ny0;
         wm.dirty_x1[slot] = nx1;
         wm.dirty_y1[slot] = ny1;
-        wm.dirty_count = slot + 1;
+        wm.dirty_count += 1;
         return 1;
     }
 
@@ -285,7 +308,9 @@ export "C" fn fermix_wm_init(
     screen_h: i64,
     topbar_h: i64,
     scale: i64,
-) -> i64 {
+) -> i64
+    where static requires(WM_MAX_WINDOWS == 8), requires(WM_MAX_DIRTY_RECTS == 16)
+{
     if screen_w < 320 || screen_h < 240 || topbar_h < 0 || topbar_h >= screen_h {
         return -1;
     }
@@ -310,11 +335,7 @@ export "C" fn fermix_wm_init(
     wm.drag_moves = 0;
     wm.total_dirty_rects = 0;
 
-    var i: i64 = 0;
-    loop(max = 8) {
-        if i >= WM_MAX_WINDOWS {
-            break;
-        }
+    for i in 0..WM_MAX_WINDOWS {
         wm.win_used[i] = 0;
         wm.win_id[i] = 0;
         wm.win_x[i] = 0;
@@ -332,7 +353,6 @@ export "C" fn fermix_wm_init(
         wm.win_focused[i] = 0;
         wm.win_titlebar_h[i] = 0;
         wm.win_dirty[i] = 0;
-        i = i + 1;
     }
     wm.inout.dirty_clear();
     return 0;
@@ -394,22 +414,19 @@ fn clamp_win_y(
 }
 
 @no_recursion
-fn focus_highest_visible(inout wm: WmCompositor) -> i64 {
+fn focus_highest_visible(inout wm: WmCompositor) -> i64
+    where static requires(WM_MAX_WINDOWS == 8)
+{
     var best_slot: i64 = -1;
     var best_z: i64 = -1;
-    var i: i64 = 0;
-    loop(max = 8) {
-        if i >= WM_MAX_WINDOWS {
-            break;
-        }
+    for i in 0..WM_MAX_WINDOWS {
         wm.win_focused[i] = 0;
-        if wm.win_used[i] != 0 && wm.win_visible[i] != 0 && wm.win_minimized[i] == 0 {
+        if window_active(wm.win_used[i], wm.win_visible[i], wm.win_minimized[i]) {
             if wm.win_z[i] > best_z {
                 best_z = wm.win_z[i];
                 best_slot = i;
             }
         }
-        i = i + 1;
     }
     wm.focused_slot = best_slot;
     if best_slot >= 0 {
@@ -425,7 +442,9 @@ fn focus_highest_visible(inout wm: WmCompositor) -> i64 {
 }
 
 @no_recursion
-export "C" fn fermix_wm_focus_window(inout wm: WmCompositor, slot: i64) -> i64 {
+export "C" fn fermix_wm_focus_window(inout wm: WmCompositor, slot: i64) -> i64
+    where static requires(WM_MAX_WINDOWS == 8)
+{
     if slot < 0 || slot >= WM_MAX_WINDOWS || wm.win_used[slot] == 0 {
         return -1;
     }
@@ -441,22 +460,17 @@ export "C" fn fermix_wm_focus_window(inout wm: WmCompositor, slot: i64) -> i64 {
             wm.inout.dirty_add(px, py, pw, pt);
         }
     }
-    var i: i64 = 0;
-    loop(max = 8) {
-        if i >= WM_MAX_WINDOWS {
-            break;
-        }
+    for i in 0..WM_MAX_WINDOWS {
         wm.win_focused[i] = 0;
-        i = i + 1;
     }
     wm.win_minimized[slot] = 0;
     wm.win_visible[slot] = 1;
     wm.win_focused[slot] = 1;
     wm.win_z[slot] = wm.next_z;
-    wm.next_z = wm.next_z + 1;
+    wm.next_z += 1;
     wm.win_dirty[slot] = 1;
     wm.focused_slot = slot;
-    wm.focus_ops = wm.focus_ops + 1;
+    wm.focus_ops += 1;
     let sx = wm.win_x[slot];
     let sy = wm.win_y[slot];
     let sw = wm.win_w[slot];
@@ -474,21 +488,18 @@ export "C" fn fermix_wm_create_window(
     w: i64,
     h: i64,
     titlebar_h: i64,
-) -> i64 {
+) -> i64
+    where static requires(WM_MAX_WINDOWS == 8)
+{
     if w < 64 || h < 48 || titlebar_h < 16 || titlebar_h >= h {
         return -1;
     }
     var slot: i64 = -1;
-    var i: i64 = 0;
-    loop(max = 8) {
-        if i >= WM_MAX_WINDOWS {
-            break;
-        }
+    for i in 0..WM_MAX_WINDOWS {
         if wm.win_used[i] == 0 {
             slot = i;
             break;
         }
-        i = i + 1;
     }
     if slot < 0 {
         return -2;
@@ -528,14 +539,16 @@ export "C" fn fermix_wm_create_window(
     wm.win_saved_w[slot] = cw;
     wm.win_saved_h[slot] = ch;
     wm.win_dirty[slot] = 1;
-    wm.window_count = wm.window_count + 1;
+    wm.window_count += 1;
 
     wm.inout.focus_window(slot);
     return slot;
 }
 
 @no_recursion
-export "C" fn fermix_wm_minimize_window(inout wm: WmCompositor, slot: i64) -> i64 {
+export "C" fn fermix_wm_minimize_window(inout wm: WmCompositor, slot: i64) -> i64
+    where static requires(WM_MAX_WINDOWS == 8)
+{
     if slot < 0 || slot >= WM_MAX_WINDOWS || wm.win_used[slot] == 0 {
         return -1;
     }
@@ -557,7 +570,9 @@ export "C" fn fermix_wm_minimize_window(inout wm: WmCompositor, slot: i64) -> i6
 }
 
 @no_recursion
-export "C" fn fermix_wm_restore_window(inout wm: WmCompositor, slot: i64) -> i64 {
+export "C" fn fermix_wm_restore_window(inout wm: WmCompositor, slot: i64) -> i64
+    where static requires(WM_MAX_WINDOWS == 8)
+{
     if slot < 0 || slot >= WM_MAX_WINDOWS || wm.win_used[slot] == 0 {
         return -1;
     }
@@ -567,7 +582,9 @@ export "C" fn fermix_wm_restore_window(inout wm: WmCompositor, slot: i64) -> i64
 }
 
 @no_recursion
-export "C" fn fermix_wm_toggle_maximize(inout wm: WmCompositor, slot: i64) -> i64 {
+export "C" fn fermix_wm_toggle_maximize(inout wm: WmCompositor, slot: i64) -> i64
+    where static requires(WM_MAX_WINDOWS == 8)
+{
     if slot < 0 || slot >= WM_MAX_WINDOWS || wm.win_used[slot] == 0 {
         return -1;
     }
@@ -603,7 +620,9 @@ export "C" fn fermix_wm_toggle_maximize(inout wm: WmCompositor, slot: i64) -> i6
 }
 
 @no_recursion
-export "C" fn fermix_wm_close_window(inout wm: WmCompositor, slot: i64) -> i64 {
+export "C" fn fermix_wm_close_window(inout wm: WmCompositor, slot: i64) -> i64
+    where static requires(WM_MAX_WINDOWS == 8)
+{
     if slot < 0 || slot >= WM_MAX_WINDOWS || wm.win_used[slot] == 0 {
         return -1;
     }
@@ -624,7 +643,7 @@ export "C" fn fermix_wm_close_window(inout wm: WmCompositor, slot: i64) -> i64 {
     wm.win_z[slot] = 0;
     wm.win_dirty[slot] = 0;
     if wm.window_count > 0 {
-        wm.window_count = wm.window_count - 1;
+        wm.window_count -= 1;
     }
     wm.inout.highest_visible();
     return 0;
@@ -637,11 +656,13 @@ export "C" fn fermix_wm_hit_test_window(
     slot: i64,
     px: i64,
     py: i64,
-) -> i64 {
+) -> i64
+    where static requires(WM_MAX_WINDOWS == 8)
+{
     if slot < 0 || slot >= WM_MAX_WINDOWS {
         return WM_HIT_NONE;
     }
-    if wm.win_used[slot] == 0 || wm.win_visible[slot] == 0 || wm.win_minimized[slot] != 0 {
+    if !window_active(wm.win_used[slot], wm.win_visible[slot], wm.win_minimized[slot]) {
         return WM_HIT_NONE;
     }
     let wx = wm.win_x[slot];
@@ -683,15 +704,13 @@ export "C" fn fermix_wm_hit_test_window(
 }
 
 @no_recursion
-export "C" fn fermix_wm_pick_topmost(inout wm: WmCompositor, px: i64, py: i64) -> i64 {
+export "C" fn fermix_wm_pick_topmost(inout wm: WmCompositor, px: i64, py: i64) -> i64
+    where static requires(WM_MAX_WINDOWS == 8)
+{
     var best_slot: i64 = -1;
     var best_z: i64 = -1;
-    var i: i64 = 0;
-    loop(max = 8) {
-        if i >= WM_MAX_WINDOWS {
-            break;
-        }
-        if wm.win_used[i] != 0 && wm.win_visible[i] != 0 && wm.win_minimized[i] == 0 {
+    for i in 0..WM_MAX_WINDOWS {
+        if window_active(wm.win_used[i], wm.win_visible[i], wm.win_minimized[i]) {
             let wx = wm.win_x[i];
             let wy = wm.win_y[i];
             let ww = wm.win_w[i];
@@ -703,13 +722,14 @@ export "C" fn fermix_wm_pick_topmost(inout wm: WmCompositor, px: i64, py: i64) -
                 }
             }
         }
-        i = i + 1;
     }
     return best_slot;
 }
 
 @no_recursion
-export "C" fn fermix_wm_pointer_down(inout wm: WmCompositor, px: i64, py: i64) -> i64 {
+export "C" fn fermix_wm_pointer_down(inout wm: WmCompositor, px: i64, py: i64) -> i64
+    where static requires(WM_MAX_WINDOWS == 8)
+{
     wm.last_event_slot = -1;
     if py < wm.topbar_h || py >= wm.screen_h - wm.bottom_panel_h {
         return WM_EVT_NONE;
@@ -744,12 +764,14 @@ export "C" fn fermix_wm_pointer_down(inout wm: WmCompositor, px: i64, py: i64) -
 }
 
 @no_recursion
-export "C" fn fermix_wm_pointer_move(inout wm: WmCompositor, px: i64, py: i64) -> i64 {
+export "C" fn fermix_wm_pointer_move(inout wm: WmCompositor, px: i64, py: i64) -> i64
+    where static requires(WM_MAX_WINDOWS == 8)
+{
     if wm.dragging == 0 || wm.drag_slot < 0 || wm.drag_slot >= WM_MAX_WINDOWS {
         return WM_EVT_NONE;
     }
     let slot = wm.drag_slot;
-    if wm.win_used[slot] == 0 || wm.win_visible[slot] == 0 || wm.win_minimized[slot] != 0 {
+    if !window_active(wm.win_used[slot], wm.win_visible[slot], wm.win_minimized[slot]) {
         wm.dragging = 0;
         wm.drag_slot = -1;
         return WM_EVT_NONE;
@@ -780,7 +802,7 @@ export "C" fn fermix_wm_pointer_move(inout wm: WmCompositor, px: i64, py: i64) -
     wm.win_x[slot] = nx;
     wm.win_y[slot] = ny;
     wm.win_dirty[slot] = 1;
-    wm.drag_moves = wm.drag_moves + 1;
+    wm.drag_moves += 1;
     wm.last_event_slot = slot;
     return WM_EVT_DRAG_MOVE;
 }
@@ -798,36 +820,28 @@ export "C" fn fermix_wm_pointer_up(inout wm: WmCompositor) -> i64 {
 
 // Return the slot index of the `rank`-th visible non-minimized window in bottom-to-top Z-order.
 @no_recursion
-export "C" fn fermix_wm_get_z_sorted_slot(inout wm: WmCompositor, rank: i64) -> i64 {
+export "C" fn fermix_wm_get_z_sorted_slot(inout wm: WmCompositor, rank: i64) -> i64
+    where static requires(WM_MAX_WINDOWS == 8)
+{
     if rank < 0 || rank >= WM_MAX_WINDOWS {
         return -1;
     }
-    var i: i64 = 0;
-    loop(max = 8) {
-        if i >= WM_MAX_WINDOWS {
-            break;
-        }
-        if wm.win_used[i] != 0 && wm.win_visible[i] != 0 && wm.win_minimized[i] == 0 {
+    for i in 0..WM_MAX_WINDOWS {
+        if window_active(wm.win_used[i], wm.win_visible[i], wm.win_minimized[i]) {
             let zi = wm.win_z[i];
             var smaller: i64 = 0;
-            var j: i64 = 0;
-            loop(max = 8) {
-                if j >= WM_MAX_WINDOWS {
-                    break;
-                }
-                if j != i && wm.win_used[j] != 0 && wm.win_visible[j] != 0 && wm.win_minimized[j] == 0 {
+            for j in 0..WM_MAX_WINDOWS {
+                if j != i && window_active(wm.win_used[j], wm.win_visible[j], wm.win_minimized[j]) {
                     let zj = wm.win_z[j];
                     if zj < zi || (zj == zi && j < i) {
-                        smaller = smaller + 1;
+                        smaller += 1;
                     }
                 }
-                j = j + 1;
             }
             if smaller == rank {
                 return i;
             }
         }
-        i = i + 1;
     }
     return -1;
 }
@@ -841,8 +855,10 @@ export "C" fn fermix_wm_window_clip_to_rect(
     rx1: i64,
     ry1: i64,
     inout out_r: WmRect,
-) -> i64 {
-    if slot < 0 || slot >= WM_MAX_WINDOWS || wm.win_used[slot] == 0 || wm.win_visible[slot] == 0 || wm.win_minimized[slot] != 0 {
+) -> i64
+    where static requires(WM_MAX_WINDOWS == 8)
+{
+    if slot < 0 || slot >= WM_MAX_WINDOWS || !window_active(wm.win_used[slot], wm.win_visible[slot], wm.win_minimized[slot]) {
         out_r.x0 = 0;
         out_r.y0 = 0;
         out_r.x1 = 0;
@@ -862,7 +878,9 @@ export "C" fn fermix_wm_get_surface_meta(
     inout wm: WmCompositor,
     slot: i64,
     inout out_s: WmSurfaceMeta,
-) -> i64 {
+) -> i64
+    where static requires(WM_MAX_WINDOWS == 8)
+{
     if slot < 0 || slot >= WM_MAX_WINDOWS || wm.win_used[slot] == 0 {
         return -1;
     }
@@ -872,7 +890,7 @@ export "C" fn fermix_wm_get_surface_meta(
     out_s.w = wm.win_w[slot];
     out_s.h = wm.win_h[slot];
     out_s.z_order = wm.win_z[slot];
-    if wm.win_visible[slot] != 0 && wm.win_minimized[slot] == 0 {
+    if window_active(wm.win_used[slot], wm.win_visible[slot], wm.win_minimized[slot]) {
         out_s.visible = 1;
     } else {
         out_s.visible = 0;
@@ -884,7 +902,12 @@ export "C" fn fermix_wm_get_surface_meta(
 // Deterministic pure-Fermix self-test verifying Z-order promotion, drag + dirty-rect
 // union, minimize/maximize/close hit-testing, bottom-panel clamping, and clipping.
 @no_recursion
-export "C" fn fermix_wm_comp_self_test() -> i64 {
+export "C" fn fermix_wm_comp_self_test() -> i64
+    where static requires(WM_MAX_WINDOWS == 8), requires(WM_MAX_DIRTY_RECTS == 16),
+        requires(WM_EVT_FOCUS == 1), requires(WM_EVT_DRAG_START == 2), requires(WM_EVT_DRAG_MOVE == 3),
+        requires(WM_EVT_DRAG_END == 4), requires(WM_EVT_MINIMIZE == 5), requires(WM_EVT_CLOSE == 6),
+        requires(WM_EVT_MAXIMIZE == 8), requires(WM_EVT_RESTORE == 7)
+{
     var wm: WmCompositor = @zeroed();
     if wm.inout.init(1280, 800, 0, 1) != 0 {
         return -10;

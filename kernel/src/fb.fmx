@@ -105,7 +105,9 @@ pub resilient struct FbConsoleLog {
 
 // Unpack a 32-bit GOP pixel (BGRX or RGBX) into an `Rgb` value triple.
 @no_recursion
-fn rgb_from_packed(fmt: u32, packed: u32) -> Rgb {
+fn rgb_from_packed(fmt: u32, packed: u32) -> Rgb
+    where static requires(FB_FMT_RGBX == 0), requires(FB_FMT_BGRX == 1)
+{
     if fmt == FB_FMT_RGBX {
         return Rgb.{
             r: (packed & 0xFF) as i64,
@@ -122,7 +124,9 @@ fn rgb_from_packed(fmt: u32, packed: u32) -> Rgb {
 
 // Pack an `Rgb` value into BGRX/RGBX using 4-lane `Simd[i64, 4]` masks and bitfield merge.
 @no_recursion
-fn rgb_pack(sink c: Rgb, fmt: u32) -> u32 {
+fn rgb_pack(sink c: Rgb, fmt: u32) -> u32
+    where static requires(FB_FMT_RGBX == 0), requires(FB_FMT_BGRX == 1)
+{
     let v = Simd[i64, 4].{ c.r, c.g, c.b, 0 };
     let mask = Simd[i64, 4].splat(0xFF);
     let clamped = v & mask;
@@ -171,14 +175,18 @@ fn simd_blend(bg: Rgb, fg: Rgb, alpha: i64) -> Rgb {
 
 // Pack canonical 0x00RRGGBB color into 32-bit UEFI GOP pixel format (BGRX or RGBX).
 @no_recursion
-export "C" fn fermix_fb_pack_color(pixel_format: u32, rgb: u32) -> u32 {
+export "C" fn fermix_fb_pack_color(pixel_format: u32, rgb: u32) -> u32
+    where static requires(FB_FMT_RGBX == 0), requires(FB_FMT_BGRX == 1)
+{
     let color = rgb_from_packed(FB_FMT_BGRX, rgb);
     return color.sink.pack(pixel_format);
 }
 
 // Alpha-blend two packed GOP pixels in canonical format.
 @no_recursion
-export "C" fn fermix_fb_blend_color(pixel_format: u32, bg: u32, fg: u32, alpha: u32) -> u32 {
+export "C" fn fermix_fb_blend_color(pixel_format: u32, bg: u32, fg: u32, alpha: u32) -> u32
+    where static requires(FB_FMT_RGBX == 0), requires(FB_FMT_BGRX == 1)
+{
     let bg_c = rgb_from_packed(pixel_format, bg);
     let fg_c = rgb_from_packed(pixel_format, fg);
     let blended = rgb_blend(bg_c, fg_c, alpha as i64);
@@ -320,7 +328,9 @@ export "C" fn fermix_fb_compute_layout(
     width: i64,
     height: i64,
     pixel_format: u32,
-) -> i64 {
+) -> i64
+    where static requires(FB_BTN_COUNT == 5)
+{
     if width < 640 || height < 480 {
         return -1;
     }
@@ -350,28 +360,28 @@ export "C" fn fermix_fb_compute_layout(
     lay.btn_y[0] = btn_y;
     lay.btn_w[0] = w0;
     lay.btn_h[0] = btn_h;
-    cur_x = cur_x + w0 + gap;
+    cur_x += w0 + gap;
 
     let w1 = 58 * sc;
     lay.btn_x[1] = cur_x;
     lay.btn_y[1] = btn_y;
     lay.btn_w[1] = w1;
     lay.btn_h[1] = btn_h;
-    cur_x = cur_x + w1 + gap;
+    cur_x += w1 + gap;
 
     let w2 = 52 * sc;
     lay.btn_x[2] = cur_x;
     lay.btn_y[2] = btn_y;
     lay.btn_w[2] = w2;
     lay.btn_h[2] = btn_h;
-    cur_x = cur_x + w2 + gap;
+    cur_x += w2 + gap;
 
     let w3 = 52 * sc;
     lay.btn_x[3] = cur_x;
     lay.btn_y[3] = btn_y;
     lay.btn_w[3] = w3;
     lay.btn_h[3] = btn_h;
-    cur_x = cur_x + w3 + gap;
+    cur_x += w3 + gap;
 
     let w4 = 52 * sc;
     lay.btn_x[4] = cur_x;
@@ -534,16 +544,13 @@ export "C" fn fermix_fb_cursor_pixel(cx: i64, cy: i64) -> u8 {
 }
 
 @no_recursion
-export "C" fn fermix_fb_log_init(inout log: FbConsoleLog) {
+export "C" fn fermix_fb_log_init(inout log: FbConsoleLog)
+    where static requires(FB_LOG_LINES == 32), requires(FB_LOG_COLS == 128)
+{
     log.line_count = 0;
-    var i: i64 = 0;
-    loop(max = 32) {
-        if i >= FB_LOG_LINES {
-            break;
-        }
+    for i in 0..FB_LOG_LINES {
         log.line_len[i] = 0;
         log.line_kind[i] = 0;
-        i = i + 1;
     }
     var k: i64 = 0;
     loop(max = 4096) {
@@ -551,12 +558,14 @@ export "C" fn fermix_fb_log_init(inout log: FbConsoleLog) {
             break;
         }
         log.chars[k] = 0;
-        k = k + 1;
+        k += 1;
     }
 }
 
 @no_recursion
-export "C" fn fermix_fb_log_set_kind(inout log: FbConsoleLog, line_idx: i64, kind: u8) -> i64 {
+export "C" fn fermix_fb_log_set_kind(inout log: FbConsoleLog, line_idx: i64, kind: u8) -> i64
+    where static requires(FB_LOG_LINES == 32)
+{
     if line_idx < 0 || line_idx >= FB_LOG_LINES {
         return -1;
     }
@@ -565,7 +574,9 @@ export "C" fn fermix_fb_log_set_kind(inout log: FbConsoleLog, line_idx: i64, kin
 }
 
 @no_recursion
-export "C" fn fermix_fb_log_push_char(inout log: FbConsoleLog, line_idx: i64, ch: u8) -> i64 {
+export "C" fn fermix_fb_log_push_char(inout log: FbConsoleLog, line_idx: i64, ch: u8) -> i64
+    where static requires(FB_LOG_LINES == 32), requires(FB_LOG_COLS == 128)
+{
     if line_idx < 0 || line_idx >= FB_LOG_LINES {
         return -1;
     }
@@ -574,54 +585,44 @@ export "C" fn fermix_fb_log_push_char(inout log: FbConsoleLog, line_idx: i64, ch
         return -2;
     }
     log.chars[(line_idx * FB_LOG_COLS) + cur] = ch;
-    log.line_len[line_idx] = cur + 1;
+    log.line_len[line_idx] += 1;
     return cur + 1;
 }
 
 // Allocate a new line slot at the bottom of the 32-line UTF-8 console ring (scrolling up if full).
 @no_recursion
-export "C" fn fermix_fb_log_next_line(inout log: FbConsoleLog) -> i64 {
+export "C" fn fermix_fb_log_next_line(inout log: FbConsoleLog) -> i64
+    where static requires(FB_LOG_LINES == 32), requires(FB_LOG_COLS == 128)
+{
     if log.line_count < FB_LOG_LINES {
         let idx = log.line_count;
-        log.line_count = log.line_count + 1;
+        log.line_count += 1;
         log.line_len[idx] = 0;
         log.line_kind[idx] = 0;
         return idx;
     }
     // Scroll lines 1..31 up to 0..30
-    var row: i64 = 0;
-    loop(max = 31) {
-        if row >= FB_LOG_LINES - 1 {
-            break;
-        }
+    for row in 0..31 {
         log.line_len[row] = log.line_len[row + 1];
         log.line_kind[row] = log.line_kind[row + 1];
-        var col: i64 = 0;
-        loop(max = 128) {
-            if col >= FB_LOG_COLS {
-                break;
-            }
+        for col in 0..FB_LOG_COLS {
             log.chars[(row * FB_LOG_COLS) + col] = log.chars[((row + 1) * FB_LOG_COLS) + col];
-            col = col + 1;
         }
-        row = row + 1;
     }
     let last = FB_LOG_LINES - 1;
     log.line_len[last] = 0;
     log.line_kind[last] = 0;
-    var c: i64 = 0;
-    loop(max = 128) {
-        if c >= FB_LOG_COLS {
-            break;
-        }
+    for c in 0..FB_LOG_COLS {
         log.chars[(last * FB_LOG_COLS) + c] = 0;
-        c = c + 1;
     }
     return last;
 }
 
 @no_recursion
-export "C" fn fermix_fb_self_test() -> i64 {
+export "C" fn fermix_fb_self_test() -> i64
+    where static requires(FB_FMT_RGBX == 0), requires(FB_FMT_BGRX == 1),
+        requires(FB_BTN_COUNT == 5), requires(FB_LOG_LINES == 32), requires(FB_LOG_COLS == 128)
+{
     // 1. BGRX vs RGBX packing
     if fermix_fb_pack_color(FB_FMT_BGRX, 0x112233) != 0x00112233 {
         return -10;
@@ -677,16 +678,11 @@ export "C" fn fermix_fb_self_test() -> i64 {
     // 7. Fullscreen UTF-8 console log ring scrolling (32 lines)
     var log: FbConsoleLog = @zeroed();
     log.inout.log_init();
-    var n: i64 = 0;
-    loop(max = 36) {
-        if n >= 36 {
-            break;
-        }
+    for n in 0..36 {
         let idx = log.inout.next_line();
         if log.inout.push_char(idx, 65) != 1 {
             return -24;
         }
-        n = n + 1;
     }
     if log.line_count != FB_LOG_LINES {
         return -25;

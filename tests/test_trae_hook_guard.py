@@ -175,5 +175,397 @@ class TraeHookContractTests(unittest.TestCase):
             self.assertEqual(guard.run_local_gate(ROOT, policy=policy), [])
 
 
+
+class TraeNightRelayRedPrPreemptionTests(unittest.TestCase):
+    def _make_failing_pr(
+        self,
+        number: int,
+        *,
+        head_ref: str = "fix/demo",
+        labels: list[dict[str, str]] | None = None,
+        is_draft: bool = False,
+        is_cross_repo: bool = False,
+        conclusion: str = "FAILURE",
+    ) -> dict[str, object]:
+        return {
+            "number": number,
+            "state": "OPEN",
+            "isDraft": is_draft,
+            "isCrossRepository": is_cross_repo,
+            "headRefName": head_ref,
+            "title": f"fix: demo PR #{number}",
+            "body": f"Closes #{number}",
+            "labels": labels if labels is not None else [{"name": "lane:agent-1"}],
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "name": "Verify CI",
+                    "status": "COMPLETED",
+                    "conclusion": conclusion,
+                }
+            ],
+        }
+
+    def test_red_pr_preempts_new_ready_issue_and_picks_oldest(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "relay.json"
+            env = {
+                "FERMIX_NIGHT_RELAY": "1",
+                "FERMIX_HOOK_STATE_FILE": str(state_file),
+                "FERMIX_HOOK_MAX_CHAIN": "5",
+                "FERMIX_HOOK_MAX_PR_RETRIES": "2",
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("FERMIX_HOOK_LANE", None)
+                res = guard.handle_night_relay(
+                    ROOT,
+                    current_pr_fetcher=lambda _r: {
+                        "number": 200,
+                        "state": "OPEN",
+                        "labels": [{"name": "lane:agent-1"}],
+                        "statusCheckRollup": [],
+                    },
+                    open_prs_fetcher=lambda _r: [
+                        self._make_failing_pr(160, head_ref="fix/pr-160"),
+                        self._make_failing_pr(142, head_ref="fix/pr-142"),
+                    ],
+                    ready_issues_fetcher=lambda _r: [
+                        {"number": 300, "title": "new issue", "body": "", "labels": []}
+                    ],
+                    git_clean_checker=lambda _r: True,
+                    git_head_getter=lambda _r: "sha-current",
+                )
+            self.assertEqual(res.get("decision"), "block")
+            relay = res.get("relay") or {}
+            self.assertEqual(relay.get("slot_action"), "fix-failing-pr")
+            self.assertEqual(relay.get("failing_pr"), 142)
+            self.assertEqual(relay.get("head_ref"), "fix/pr-142")
+            self.assertEqual(relay.get("attempt"), 1)
+            self.assertIn("fix/pr-142", str(res.get("reason")))
+
+    def test_red_pr_preempts_even_when_ready_issues_empty(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "relay.json"
+            env = {
+                "FERMIX_NIGHT_RELAY": "1",
+                "FERMIX_HOOK_STATE_FILE": str(state_file),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("FERMIX_HOOK_LANE", None)
+                res = guard.handle_night_relay(
+                    ROOT,
+                    current_pr_fetcher=lambda _r: None,
+                    open_prs_fetcher=lambda _r: [self._make_failing_pr(142, head_ref="fix/pr-142")],
+                    ready_issues_fetcher=lambda _r: [],
+                    git_clean_checker=lambda _r: True,
+                    git_head_getter=lambda _r: "sha-1",
+                )
+            self.assertEqual(res.get("decision"), "block")
+            self.assertEqual((res.get("relay") or {}).get("failing_pr"), 142)
+
+    def test_red_pr_lane_isolation_and_skip_labels(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "relay.json"
+            env = {
+                "FERMIX_NIGHT_RELAY": "1",
+                "FERMIX_HOOK_STATE_FILE": str(state_file),
+                "FERMIX_HOOK_LANE": "lane:agent-1",
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                res = guard.handle_night_relay(
+                    ROOT,
+                    current_pr_fetcher=lambda _r: None,
+                    open_prs_fetcher=lambda _r: [
+                        self._make_failing_pr(
+                            140, head_ref="fix/other-lane", labels=[{"name": "lane:agent-2"}]
+                        ),
+                        self._make_failing_pr(
+                            141,
+                            head_ref="fix/blocked",
+                            labels=[{"name": "lane:agent-1"}, {"name": "status:blocked"}],
+                        ),
+                        self._make_failing_pr(142, head_ref="fix/draft", is_draft=True),
+                    ],
+                    ready_issues_fetcher=lambda _r: [
+                        {"number": 300, "title": "new issue", "body": "", "labels": []}
+                    ],
+                    git_clean_checker=lambda _r: True,
+                    git_head_getter=lambda _r: "sha-2",
+                )
+            self.assertEqual(res.get("decision"), "block")
+            self.assertEqual((res.get("relay") or {}).get("slot_action"), "next-ready")
+            self.assertEqual((res.get("relay") or {}).get("next_issue"), 300)
+
+    def test_red_pr_retry_cap_falls_through_to_next_issue(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "relay.json"
+            env = {
+                "FERMIX_NIGHT_RELAY": "1",
+                "FERMIX_HOOK_STATE_FILE": str(state_file),
+                "FERMIX_HOOK_MAX_CHAIN": "5",
+                "FERMIX_HOOK_MAX_PR_RETRIES": "2",
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("FERMIX_HOOK_LANE", None)
+                for idx, sha in enumerate(("sha-a", "sha-b"), start=1):
+                    def _head_getter(_r: Path, current_sha: str = sha) -> str:
+                        return current_sha
+
+                    res = guard.handle_night_relay(
+                        ROOT,
+                        current_pr_fetcher=lambda _r: None,
+                        open_prs_fetcher=lambda _r: [
+                            self._make_failing_pr(142, head_ref="fix/pr-142")
+                        ],
+                        ready_issues_fetcher=lambda _r: [
+                            {"number": 301, "title": "fallback issue", "body": "", "labels": []}
+                        ],
+                        git_clean_checker=lambda _r: True,
+                        git_head_getter=_head_getter,
+                    )
+                    self.assertEqual((res.get("relay") or {}).get("slot_action"), "fix-failing-pr")
+                    self.assertEqual((res.get("relay") or {}).get("attempt"), idx)
+
+                # 3rd turn: retry cap reached for PR #142 -> fall through to issue #301
+                res3 = guard.handle_night_relay(
+                    ROOT,
+                    current_pr_fetcher=lambda _r: None,
+                    open_prs_fetcher=lambda _r: [
+                        self._make_failing_pr(142, head_ref="fix/pr-142")
+                    ],
+                    ready_issues_fetcher=lambda _r: [
+                        {"number": 301, "title": "fallback issue", "body": "", "labels": []}
+                    ],
+                    git_clean_checker=lambda _r: True,
+                    git_head_getter=lambda _r: "sha-c",
+                )
+            self.assertEqual((res3.get("relay") or {}).get("slot_action"), "next-ready")
+            self.assertEqual((res3.get("relay") or {}).get("next_issue"), 301)
+
+    def test_session_start_includes_red_pr_preemption_step0(self) -> None:
+        policy = guard.load_policy(repo_root=ROOT)
+        self.assertIn("Step 0 (Red-PR Preemption)", policy.session_start_context)
+
+
+class TraeAdaptiveCircuitBreakerTests(unittest.TestCase):
+    def _make_open_pr(
+        self,
+        number: int,
+        *,
+        head_ref: str = "feat/demo",
+        labels: list[dict[str, str]] | None = None,
+        conclusion: str = "",
+        status: str = "IN_PROGRESS",
+    ) -> dict[str, object]:
+        return {
+            "number": number,
+            "state": "OPEN",
+            "isDraft": False,
+            "isCrossRepository": False,
+            "headRefName": head_ref,
+            "title": f"feat: PR #{number}",
+            "body": f"Closes #{number}",
+            "labels": labels if labels is not None else [{"name": "lane:agent-1"}],
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "name": "Verify CI",
+                    "status": status,
+                    "conclusion": conclusion,
+                }
+            ],
+        }
+
+    def test_adaptive_auto_chain_continues_past_default_3_when_healthy(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "relay.json"
+            state_file.write_text(
+                json.dumps(
+                    {
+                        "completed_count": 10,
+                        "completed_issues": [],
+                        "attempted_issues": {},
+                        "attempted_prs": {},
+                        "last_head_sha": "sha-prev",
+                        "last_relayed_issue": None,
+                        "last_relayed_pr": None,
+                        "consecutive_no_progress": 0,
+                        "consecutive_red_dispatches": 0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env = {
+                "FERMIX_NIGHT_RELAY": "1",
+                "FERMIX_HOOK_STATE_FILE": str(state_file),
+                "FERMIX_HOOK_MAX_CHAIN": "auto",
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                os.environ.pop("FERMIX_HOOK_LANE", None)
+                res = guard.handle_night_relay(
+                    ROOT,
+                    current_pr_fetcher=lambda _r: None,
+                    open_prs_fetcher=lambda _r: [],
+                    ready_issues_fetcher=lambda _r: [
+                        {"number": 400, "title": "issue 400", "body": "", "labels": []}
+                    ],
+                    git_clean_checker=lambda _r: True,
+                    git_head_getter=lambda _r: "sha-new",
+                )
+            self.assertEqual(res.get("decision"), "block")
+            self.assertEqual((res.get("relay") or {}).get("next_issue"), 400)
+
+    def test_wip_backpressure_waits_zero_token_and_proceeds_on_merge(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "relay.json"
+            env = {
+                "FERMIX_NIGHT_RELAY": "1",
+                "FERMIX_HOOK_STATE_FILE": str(state_file),
+                "FERMIX_HOOK_MAX_INFLIGHT_PRS": "2",
+                "FERMIX_HOOK_WAIT_TIMEOUT": "30",
+                "FERMIX_HOOK_POLL_INTERVAL": "1",
+                "FERMIX_HOOK_LANE": "lane:agent-1",
+            }
+            polls: list[int] = []
+
+            def fake_pr_by_num(_r: Path, pr_num: int) -> dict[str, object]:
+                polls.append(pr_num)
+                if len(polls) == 1:
+                    return self._make_open_pr(pr_num)
+                return {
+                    "number": pr_num,
+                    "state": "MERGED",
+                    "mergeCommit": {"oid": "deadbeef1234"},
+                }
+
+            clock = [0.0]
+
+            def fake_sleep(sec: float) -> None:
+                clock[0] += sec
+
+            with mock.patch.dict(os.environ, env, clear=False):
+                res = guard.handle_night_relay(
+                    ROOT,
+                    current_pr_fetcher=lambda _r: None,
+                    pr_by_number_fetcher=fake_pr_by_num,
+                    open_prs_fetcher=lambda _r: [
+                        self._make_open_pr(101, head_ref="feat/pr-101"),
+                        self._make_open_pr(102, head_ref="feat/pr-102"),
+                    ],
+                    ready_issues_fetcher=lambda _r: [
+                        {"number": 401, "title": "next after merge", "body": "", "labels": []}
+                    ],
+                    git_clean_checker=lambda _r: True,
+                    git_head_getter=lambda _r: "sha-wip-1",
+                    git_fetch_verifier=lambda _r, _sha: True,
+                    sleep_fn=fake_sleep,
+                    monotonic_fn=lambda: clock[0],
+                )
+            self.assertEqual(polls, [101, 101])
+            self.assertEqual((res.get("relay") or {}).get("slot_action"), "next-ready")
+            self.assertEqual((res.get("relay") or {}).get("next_issue"), 401)
+
+    def test_wip_backpressure_preempts_immediately_if_inflight_pr_turns_red(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "relay.json"
+            env = {
+                "FERMIX_NIGHT_RELAY": "1",
+                "FERMIX_HOOK_STATE_FILE": str(state_file),
+                "FERMIX_HOOK_MAX_INFLIGHT_PRS": "2",
+                "FERMIX_HOOK_WAIT_TIMEOUT": "30",
+                "FERMIX_HOOK_POLL_INTERVAL": "1",
+                "FERMIX_HOOK_LANE": "lane:agent-1",
+            }
+
+            def fake_pr_turns_red(_r: Path, pr_num: int) -> dict[str, object]:
+                return self._make_open_pr(
+                    pr_num,
+                    head_ref=f"feat/pr-{pr_num}",
+                    status="COMPLETED",
+                    conclusion="FAILURE",
+                )
+
+            with mock.patch.dict(os.environ, env, clear=False):
+                res = guard.handle_night_relay(
+                    ROOT,
+                    current_pr_fetcher=lambda _r: None,
+                    pr_by_number_fetcher=fake_pr_turns_red,
+                    open_prs_fetcher=lambda _r: [
+                        self._make_open_pr(101, head_ref="feat/pr-101"),
+                        self._make_open_pr(102, head_ref="feat/pr-102"),
+                    ],
+                    ready_issues_fetcher=lambda _r: [
+                        {"number": 402, "title": "should wait", "body": "", "labels": []}
+                    ],
+                    git_clean_checker=lambda _r: True,
+                    git_head_getter=lambda _r: "sha-wip-2",
+                    sleep_fn=lambda _s: None,
+                    monotonic_fn=lambda: 0.0,
+                )
+            self.assertEqual((res.get("relay") or {}).get("slot_action"), "fix-failing-pr")
+            self.assertEqual((res.get("relay") or {}).get("failing_pr"), 101)
+
+    def test_consecutive_failure_circuit_breaker_trips_and_stops(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state_file = Path(tmp) / "relay.json"
+            state_file.write_text(
+                json.dumps(
+                    {
+                        "completed_count": 4,
+                        "completed_issues": [],
+                        "attempted_issues": {},
+                        "attempted_prs": {"140": 2, "141": 2},
+                        "last_head_sha": "sha-prev",
+                        "last_relayed_issue": None,
+                        "last_relayed_pr": 141,
+                        "consecutive_no_progress": 0,
+                        "consecutive_red_dispatches": 4,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            env = {
+                "FERMIX_NIGHT_RELAY": "1",
+                "FERMIX_HOOK_STATE_FILE": str(state_file),
+                "FERMIX_HOOK_MAX_CONSECUTIVE_FAILURES": "2",
+                "FERMIX_HOOK_MAX_PR_RETRIES": "2",
+                "FERMIX_HOOK_LANE": "lane:agent-1",
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                res = guard.handle_night_relay(
+                    ROOT,
+                    current_pr_fetcher=lambda _r: None,
+                    open_prs_fetcher=lambda _r: [
+                        self._make_open_pr(
+                            140, head_ref="fix/140", status="COMPLETED", conclusion="FAILURE"
+                        ),
+                        self._make_open_pr(
+                            141, head_ref="fix/141", status="COMPLETED", conclusion="FAILURE"
+                        ),
+                    ],
+                    ready_issues_fetcher=lambda _r: [
+                        {"number": 403, "title": "do not burn tokens", "body": "", "labels": []}
+                    ],
+                    git_clean_checker=lambda _r: True,
+                    git_head_getter=lambda _r: "sha-new",
+                )
+            self.assertEqual(res, {})
+
 if __name__ == "__main__":
     unittest.main()

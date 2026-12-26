@@ -22,6 +22,7 @@ const DRV_MAGIC: u64 = 5065803444329590833; // 0x464D584452563101
 
 const SVC_OP_PING: u64 = 1;
 const SVC_OP_PROCESS_PKT: u64 = 2;
+const SELF_TEST_PKTS: i64 = 16;
 
 const DRV_OK: i64 = 0;
 const DRV_ERR_VWT_MAGIC: i64 = -1;
@@ -59,7 +60,10 @@ pub resilient struct DomainMessage {
     ring_switches: u64,
 }
 
-fn mix_pkt_checksum(acc: u64, payload: u64) -> u64 {
+@no_recursion
+fn mix_pkt_checksum(acc: u64, payload: u64) -> u64
+    where static requires(DRV_MAGIC != 0)
+{
     return (acc ^ payload) * 1099511628211 + 14695981039346656037;
 }
 
@@ -71,16 +75,20 @@ export "C" fn fermix_drv_v1_init(inout d1: NetDriverV1) {
     d1.checksum_acc = 14695981039346656037;
 }
 
-export "C" fn fermix_drv_v1_handle(inout d1: NetDriverV1, payload: u64) -> u64 {
-    d1.rx_packets = d1.rx_packets + 1;
-    d1.tx_packets = d1.tx_packets + 1;
+export "C" fn fermix_drv_v1_handle(inout d1: NetDriverV1, payload: u64) -> u64
+    where requires(d1.version == 1)
+{
+    d1.rx_packets += 1;
+    d1.tx_packets += 1;
     d1.checksum_acc = mix_pkt_checksum(d1.checksum_acc, payload);
     return d1.checksum_acc;
 }
 
-export "C" fn fermix_drv_v2_handle(inout d2: NetDriverV2, payload: u64) -> u64 {
-    d2.rx_packets = d2.rx_packets + 1;
-    d2.tx_packets = d2.tx_packets + 1;
+export "C" fn fermix_drv_v2_handle(inout d2: NetDriverV2, payload: u64) -> u64
+    where requires(d2.version == 2)
+{
+    d2.rx_packets += 1;
+    d2.tx_packets += 1;
     d2.checksum_acc = mix_pkt_checksum(d2.checksum_acc, payload);
     return d2.checksum_acc;
 }
@@ -135,7 +143,9 @@ export "C" fn fermix_drv_hot_upgrade_v1_to_v2(
 }
 
 // D1-D3: Uniform service handler invoked identically across BareMetal, Hardware, and Language domains.
-export "C" fn fermix_domain_dispatch(inout msg: DomainMessage, inout d2: NetDriverV2) -> i64 {
+export "C" fn fermix_domain_dispatch(inout msg: DomainMessage, inout d2: NetDriverV2) -> i64
+    where static requires(DOMAIN_BAREMETAL == 0), requires(DOMAIN_HARDWARE == 1), requires(DOMAIN_LANGUAGE == 2)
+{
     if msg.domain_kind == DOMAIN_BAREMETAL {
         // BareMetalDomain: direct single-address-space call, no Ring switches.
         msg.ring_switches = 0;
@@ -176,17 +186,18 @@ export "C" fn fermix_domain_dispatch(inout msg: DomainMessage, inout d2: NetDriv
 }
 
 // End-to-end K9 + D1-D3 self-test (verifies resilient VWT hot-upgrade + 3-domain parity).
-export "C" fn fermix_k9_hot_upgrade_self_test() -> i64 {
+export "C" fn fermix_k9_hot_upgrade_self_test() -> i64
+    where static requires(SELF_TEST_PKTS == 16), requires(SVC_OP_PING == 1), requires(SVC_OP_PROCESS_PKT == 2)
+{
     var d1: NetDriverV1 = @zeroed();
     var d2: NetDriverV2 = @zeroed();
     d1.inout.v1_init();
 
     // Phase 1: Serve 16 packets on v1.
-    var i: u64 = 1;
     var last_c: u64 = 0;
-    while i <= 16 {
+    for idx in 0..SELF_TEST_PKTS {
+        let i = (idx + 1) as u64;
         last_c = d1.inout.v1_handle(0x1000 + i);
-        i = i + 1;
     }
     if last_c != d1.checksum_acc {
         return -9;
@@ -238,17 +249,15 @@ export "C" fn fermix_k9_hot_upgrade_self_test() -> i64 {
     }
 
     // Phase 2: Continue serving 16 more packets on v2 through LanguageDomain.
-    var j: u64 = 17;
-    while j <= 32 {
+    for idx in 0..SELF_TEST_PKTS {
         var msg: DomainMessage = @zeroed();
         msg.domain_kind = DOMAIN_LANGUAGE;
         msg.op = SVC_OP_PROCESS_PKT;
         msg.cap_authorized = 1;
-        msg.payload = 0x1000 + j;
+        msg.payload = 0x1000 + ((idx + 17) as u64);
         if msg.inout.dispatch(inout d2) != DRV_OK || msg.ring_switches != 0 {
             return -15;
         }
-        j = j + 1;
     }
     if d2.rx_packets != 32 {
         return -16;

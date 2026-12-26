@@ -64,6 +64,18 @@ const DISO_ERR_DOWNGRADE: i64 = -11;
 const DISO_ERR_ROLLED_BACK: i64 = -12;
 const DISO_ERR_CR3_VIOLATION: i64 = -13;
 
+enum DisoCapBit {
+    FbPresent = 0,
+    HidInput = 1,
+    VfsDocs = 2,
+    VfsTmp = 3,
+    HotUpgrade = 4,
+}
+
+enum DisoFlagBit {
+    SimFault = 0,
+}
+
 // Parsed "FMX1" live component upgrade bundle descriptor.
 pub resilient struct Fmx1BundleDesc {
     magic: u32,
@@ -155,7 +167,9 @@ where requires(pos + 8 <= buf.len)
 }
 
 @no_recursion
-export "C" fn fermix_desktop_iso_crc32(data: [u8], start: u32, len: u32) -> u32 {
+export "C" fn fermix_desktop_iso_crc32(data: [u8], start: u32, len: u32) -> u32
+    where static requires(DISO_FMX1_MAGIC == 0x464D5831)
+{
     let total_len = data.len as u32;
     var end: u32 = 0;
     if !@checked_add.[u32](start, len, inout end) {
@@ -169,7 +183,9 @@ export "C" fn fermix_desktop_iso_crc32(data: [u8], start: u32, len: u32) -> u32 
 }
 
 @no_recursion
-fn is_valid_cr3(cr3: u64) -> i64 {
+fn is_valid_cr3(cr3: u64) -> i64
+    where static requires(DISO_MAX_WINDOWS == 8)
+{
     if cr3 == 0 || (cr3 & 4095) != 0 {
         return 0;
     }
@@ -177,25 +193,24 @@ fn is_valid_cr3(cr3: u64) -> i64 {
 }
 
 @no_recursion
-fn cr3_in_use(inout st: DesktopIsoState, cr3: u64, ignore_slot: i64) -> i64 {
+fn cr3_in_use(inout st: DesktopIsoState, cr3: u64, ignore_slot: i64) -> i64
+    where static requires(DISO_MAX_WINDOWS == 8)
+{
     if cr3 == st.kernel_cr3 {
         return 1;
     }
-    var i: i64 = 0;
-    loop(max = 8) {
-        if i >= DISO_MAX_WINDOWS {
-            break;
-        }
+    for i in 0..DISO_MAX_WINDOWS {
         if i != ignore_slot && st.win_used[i] != 0 && st.win_cr3_phys[i] == cr3 {
             return 1;
         }
-        i = i + 1;
     }
     return 0;
 }
 
 @no_recursion
-export "C" fn fermix_desktop_iso_init(inout st: DesktopIsoState, kernel_cr3: u64) -> i64 {
+export "C" fn fermix_desktop_iso_init(inout st: DesktopIsoState, kernel_cr3: u64) -> i64
+    where static requires(DISO_MAX_WINDOWS == 8), requires(DISO_MAX_COMPONENTS == 8)
+{
     if is_valid_cr3(kernel_cr3) == 0 {
         return DISO_ERR_INVALID;
     }
@@ -208,11 +223,7 @@ export "C" fn fermix_desktop_iso_init(inout st: DesktopIsoState, kernel_cr3: u64
     st.rollbacks_total = 0;
     st.downgrades_rejected = 0;
 
-    var i: i64 = 0;
-    loop(max = 8) {
-        if i >= DISO_MAX_WINDOWS {
-            break;
-        }
+    for i in 0..DISO_MAX_WINDOWS {
         st.win_used[i] = 0;
         st.win_id[i] = 0;
         st.win_pid[i] = 0;
@@ -236,7 +247,6 @@ export "C" fn fermix_desktop_iso_init(inout st: DesktopIsoState, kernel_cr3: u64
         st.comp_prev_minor[i] = 0;
         st.comp_prev_patch[i] = 0;
         st.comp_prev_hash[i] = 0;
-        i = i + 1;
     }
     return DISO_OK;
 }
@@ -251,7 +261,9 @@ export "C" fn fermix_desktop_iso_bind_window(
     cr3_pml4_phys: u64,
     cap_mask: u64,
     shm_fb_handle: u64,
-) -> i64 {
+) -> i64
+    where static requires(DISO_MAX_WINDOWS == 8)
+{
     if win_id <= 0 || pid <= 0 || shm_fb_handle == 0 || is_valid_cr3(cr3_pml4_phys) == 0 {
         return DISO_ERR_INVALID;
     }
@@ -260,11 +272,7 @@ export "C" fn fermix_desktop_iso_bind_window(
     }
 
     var free_slot: i64 = -1;
-    var i: i64 = 0;
-    loop(max = 8) {
-        if i >= DISO_MAX_WINDOWS {
-            break;
-        }
+    for i in 0..DISO_MAX_WINDOWS {
         if st.win_used[i] != 0 {
             if st.win_id[i] == win_id {
                 return DISO_ERR_DUP_WIN;
@@ -275,7 +283,6 @@ export "C" fn fermix_desktop_iso_bind_window(
         } else if free_slot < 0 {
             free_slot = i;
         }
-        i = i + 1;
     }
     if free_slot < 0 {
         return DISO_ERR_FULL;
@@ -291,20 +298,18 @@ export "C" fn fermix_desktop_iso_bind_window(
     st.win_fault_count[free_slot] = 0;
     st.win_restart_count[free_slot] = 0;
     st.win_last_fault_code[free_slot] = 0;
-    st.window_count = st.window_count + 1;
+    st.window_count += 1;
     return free_slot;
 }
 
 // Verify every active window has a valid, non-kernel, mutually distinct CR3.
 // Returns the number of verified isolated windows (>= 0) or negative on violation.
 @no_recursion
-export "C" fn fermix_desktop_iso_verify_all_cr3_distinct(inout st: DesktopIsoState) -> i64 {
+export "C" fn fermix_desktop_iso_verify_all_cr3_distinct(inout st: DesktopIsoState) -> i64
+    where static requires(DISO_MAX_WINDOWS == 8)
+{
     var isolated: i64 = 0;
-    var i: i64 = 0;
-    loop(max = 8) {
-        if i >= DISO_MAX_WINDOWS {
-            break;
-        }
+    for i in 0..DISO_MAX_WINDOWS {
         if st.win_used[i] != 0 {
             let cr3_i = st.win_cr3_phys[i];
             if is_valid_cr3(cr3_i) == 0 || cr3_i == st.kernel_cr3 {
@@ -313,19 +318,13 @@ export "C" fn fermix_desktop_iso_verify_all_cr3_distinct(inout st: DesktopIsoSta
             if st.win_state[i] != DISO_WIN_RUNNING {
                 return DISO_ERR_CR3_VIOLATION;
             }
-            var j = i + 1;
-            loop(max = 8) {
-                if j >= DISO_MAX_WINDOWS {
-                    break;
-                }
-                if st.win_used[j] != 0 && st.win_cr3_phys[j] == cr3_i {
+            for j in 0..DISO_MAX_WINDOWS {
+                if j > i && st.win_used[j] != 0 && st.win_cr3_phys[j] == cr3_i {
                     return DISO_ERR_CR3_VIOLATION;
                 }
-                j = j + 1;
             }
-            isolated = isolated + 1;
+            isolated += 1;
         }
-        i = i + 1;
     }
     return isolated;
 }
@@ -340,7 +339,9 @@ export "C" fn fermix_desktop_iso_contain_fault(
     fault_code: i64,
     new_cr3_pml4_phys: u64,
     new_shm_fb_handle: u64,
-) -> i64 {
+) -> i64
+    where static requires(DISO_MAX_WINDOWS == 8)
+{
     if slot < 0 || slot >= DISO_MAX_WINDOWS || st.win_used[slot] == 0 {
         return DISO_ERR_NOT_FOUND;
     }
@@ -357,21 +358,23 @@ export "C" fn fermix_desktop_iso_contain_fault(
 
     st.win_state[slot] = DISO_WIN_FAULTED;
     st.win_last_fault_code[slot] = fault_code;
-    st.win_fault_count[slot] = st.win_fault_count[slot] + 1;
-    st.faults_contained = st.faults_contained + 1;
+    st.win_fault_count[slot] += 1;
+    st.faults_contained += 1;
 
     // Clean isolated restart: fresh CR3, fresh shared-FB handle, bumped generation.
     st.win_cr3_phys[slot] = new_cr3_pml4_phys;
     st.win_shm_fb_handle[slot] = new_shm_fb_handle;
-    st.win_gen[slot] = st.win_gen[slot] + 1;
-    st.win_restart_count[slot] = st.win_restart_count[slot] + 1;
-    st.restarts_total = st.restarts_total + 1;
+    st.win_gen[slot] += 1;
+    st.win_restart_count[slot] += 1;
+    st.restarts_total += 1;
     st.win_state[slot] = DISO_WIN_RUNNING;
     return st.win_gen[slot] as i64;
 }
 
 @no_recursion
-export "C" fn fermix_desktop_iso_window_cr3(inout st: DesktopIsoState, slot: i64) -> u64 {
+export "C" fn fermix_desktop_iso_window_cr3(inout st: DesktopIsoState, slot: i64) -> u64
+    where static requires(DISO_MAX_WINDOWS == 8)
+{
     if slot < 0 || slot >= DISO_MAX_WINDOWS || st.win_used[slot] == 0 {
         return 0;
     }
@@ -379,7 +382,9 @@ export "C" fn fermix_desktop_iso_window_cr3(inout st: DesktopIsoState, slot: i64
 }
 
 @no_recursion
-export "C" fn fermix_desktop_iso_window_pid(inout st: DesktopIsoState, slot: i64) -> i64 {
+export "C" fn fermix_desktop_iso_window_pid(inout st: DesktopIsoState, slot: i64) -> i64
+    where static requires(DISO_MAX_WINDOWS == 8)
+{
     if slot < 0 || slot >= DISO_MAX_WINDOWS || st.win_used[slot] == 0 {
         return -1;
     }
@@ -387,7 +392,9 @@ export "C" fn fermix_desktop_iso_window_pid(inout st: DesktopIsoState, slot: i64
 }
 
 @no_recursion
-export "C" fn fermix_desktop_iso_isolated_count(inout st: DesktopIsoState) -> i64 {
+export "C" fn fermix_desktop_iso_isolated_count(inout st: DesktopIsoState) -> i64
+    where static requires(DISO_MAX_WINDOWS == 8)
+{
     return st.inout.verify_all_cr3_distinct();
 }
 
@@ -396,7 +403,9 @@ export "C" fn fermix_desktop_iso_isolated_count(inout st: DesktopIsoState) -> i6
 // ============================================================================
 
 @no_recursion
-fn find_comp_slot(inout st: DesktopIsoState, comp_id: u32) -> i64 {
+fn find_comp_slot(inout st: DesktopIsoState, comp_id: u32) -> i64
+    where static requires(DISO_MAX_COMPONENTS == 8)
+{
     var i: i64 = 0;
     loop(max = 8) {
         if i >= DISO_MAX_COMPONENTS {
@@ -405,7 +414,7 @@ fn find_comp_slot(inout st: DesktopIsoState, comp_id: u32) -> i64 {
         if st.comp_used[i] != 0 && st.comp_id[i] == comp_id {
             return i;
         }
-        i = i + 1;
+        i += 1;
     }
     return -1;
 }
@@ -445,7 +454,9 @@ export "C" fn fermix_desktop_iso_register_comp(
     minor: u16,
     patch: u16,
     entry_hash: u64,
-) -> i64 {
+) -> i64
+    where static requires(DISO_MAX_COMPONENTS == 8)
+{
     if comp_id == 0 || entry_hash == 0 {
         return DISO_ERR_INVALID;
     }
@@ -453,16 +464,11 @@ export "C" fn fermix_desktop_iso_register_comp(
         return DISO_ERR_INVALID;
     }
     var slot: i64 = -1;
-    var i: i64 = 0;
-    loop(max = 8) {
-        if i >= DISO_MAX_COMPONENTS {
-            break;
-        }
+    for i in 0..DISO_MAX_COMPONENTS {
         if st.comp_used[i] == 0 {
             slot = i;
             break;
         }
-        i = i + 1;
     }
     if slot < 0 {
         return DISO_ERR_FULL;
@@ -479,7 +485,7 @@ export "C" fn fermix_desktop_iso_register_comp(
     st.comp_prev_minor[slot] = minor;
     st.comp_prev_patch[slot] = patch;
     st.comp_prev_hash[slot] = entry_hash;
-    st.comp_count = st.comp_count + 1;
+    st.comp_count += 1;
     return slot;
 }
 
@@ -488,7 +494,9 @@ export "C" fn fermix_desktop_iso_register_comp(
 export "C" fn fermix_desktop_iso_parse_fmx1(
     bundle: [u8],
     inout out_desc: Fmx1BundleDesc,
-) -> i64 {
+) -> i64
+    where static requires(DISO_FMX1_HDR_SIZE == 32), requires(DISO_FMX1_MAX_PAYLOAD == 224)
+{
     out_desc.valid = 0;
     let total_len = bundle.len as u32;
     if total_len < DISO_FMX1_HDR_SIZE {
@@ -547,8 +555,11 @@ export "C" fn fermix_desktop_iso_hot_upgrade(
     bundle: [u8],
     caller_cap_mask: u64,
     simulate_fault: i64,
-) -> i64 {
-    if (caller_cap_mask & DISO_CAP_HOT_UPGRADE) == 0 {
+) -> i64
+    where static requires(DISO_MAX_COMPONENTS == 8), requires(DISO_FMX1_HDR_SIZE == 32)
+{
+    let caller_caps: BitSet[DisoCapBit, u64] = BitSet.[DisoCapBit, u64].from_raw(caller_cap_mask);
+    if !caller_caps.contains(DisoCapBit.HotUpgrade) {
         return DISO_ERR_CAP_DENIED;
     }
 
@@ -572,7 +583,7 @@ export "C" fn fermix_desktop_iso_hot_upgrade(
         st.comp_minor[cslot],
         st.comp_patch[cslot],
     ) == 0 {
-        st.downgrades_rejected = st.downgrades_rejected + 1;
+        st.downgrades_rejected += 1;
         return DISO_ERR_DOWNGRADE;
     }
 
@@ -596,22 +607,29 @@ export "C" fn fermix_desktop_iso_hot_upgrade(
     st.comp_generation[cslot] = old_gen + 1;
 
     // Roll back atomically if activation health check faults
-    if simulate_fault != 0 || (desc.flags & DISO_FMX1_FLAG_SIM_FAULT) != 0 {
+    let bundle_flags: BitSet[DisoFlagBit, u16] = BitSet.[DisoFlagBit, u16].from_raw(desc.flags);
+    var rollback: bool = true;
+    if simulate_fault == 0 && !bundle_flags.contains(DisoFlagBit.SimFault) {
+        rollback = false;
+    }
+    if rollback {
         st.comp_major[cslot] = old_maj;
         st.comp_minor[cslot] = old_min;
         st.comp_patch[cslot] = old_pat;
         st.comp_entry_hash[cslot] = old_hash;
         st.comp_generation[cslot] = old_gen;
-        st.rollbacks_total = st.rollbacks_total + 1;
+        st.rollbacks_total += 1;
         return DISO_ERR_ROLLED_BACK;
     }
 
-    st.upgrades_total = st.upgrades_total + 1;
+    st.upgrades_total += 1;
     return st.comp_generation[cslot] as i64;
 }
 
 @no_recursion
-export "C" fn fermix_desktop_iso_comp_generation(inout st: DesktopIsoState, comp_id: u32) -> u32 {
+export "C" fn fermix_desktop_iso_comp_generation(inout st: DesktopIsoState, comp_id: u32) -> u32
+    where static requires(DISO_MAX_COMPONENTS == 8)
+{
     let slot = st.inout.comp_slot(comp_id);
     if slot < 0 {
         return 0;
@@ -620,7 +638,9 @@ export "C" fn fermix_desktop_iso_comp_generation(inout st: DesktopIsoState, comp
 }
 
 @no_recursion
-export "C" fn fermix_desktop_iso_comp_semver_packed(inout st: DesktopIsoState, comp_id: u32) -> u64 {
+export "C" fn fermix_desktop_iso_comp_semver_packed(inout st: DesktopIsoState, comp_id: u32) -> u64
+    where static requires(DISO_MAX_COMPONENTS == 8)
+{
     let slot = st.inout.comp_slot(comp_id);
     if slot < 0 {
         return 0;
@@ -644,7 +664,8 @@ fn build_fmx1_bundle40(
     patch: u16,
     flags: u16,
     entry_hash: u64,
-) {
+) where static requires(DISO_FMX1_HDR_SIZE == 32), requires(DISO_FMX1_MAX_PAYLOAD == 224)
+{
     // Magic "FMX1"
     buf[0] = 0x46;
     buf[1] = 0x4D;
@@ -700,7 +721,9 @@ fn build_fmx1_bundle40(
 // Execute a deterministic live "FMX1" hot-upgrade of `panel` (v1.0.0 -> v1.1.0)
 // on an active `DesktopIsoState` without disturbing bound Ring-3 window CR3s.
 @no_recursion
-export "C" fn fermix_desktop_iso_demo_upgrade_panel(inout st: DesktopIsoState) -> i64 {
+export "C" fn fermix_desktop_iso_demo_upgrade_panel(inout st: DesktopIsoState) -> i64
+    where static requires(DISO_MAX_COMPONENTS == 8), requires(DISO_FMX1_HDR_SIZE == 32)
+{
     var upg_v11: [u8; 40] = @zeroed();
     build_fmx1_bundle40(inout upg_v11, DISO_COMP_PANEL, 1, 1, 0, 0, 0xCAFE0110);
     return fermix_desktop_iso_hot_upgrade(inout st, upg_v11, DISO_CAP_HOT_UPGRADE, 0);
@@ -711,7 +734,9 @@ export "C" fn fermix_desktop_iso_demo_upgrade_panel(inout st: DesktopIsoState) -
 // ============================================================================
 
 @no_recursion
-export "C" fn fermix_desktop_iso_self_test() -> i64 {
+export "C" fn fermix_desktop_iso_self_test() -> i64
+    where static requires(DISO_MAX_WINDOWS == 8), requires(DISO_MAX_COMPONENTS == 8)
+{
     var st: DesktopIsoState = @zeroed();
     if st.inout.init(0x100000) != DISO_OK {
         return -10;

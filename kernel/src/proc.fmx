@@ -43,6 +43,66 @@ const PROC_ERR_NOT_ZOMBIE: i64 = -9;
 const PROC_ERR_NOT_CHILD: i64 = -10;
 const PROC_ERR_AMPLIFY: i64 = -11;
 
+enum ProcState {
+    Unused = 0,
+    Ready = 1,
+    Running = 2,
+    Zombie = 3,
+    Unknown = 4,
+}
+
+enum ProcRight {
+    Read = 0,
+    Write = 1,
+    Exec = 2,
+    Delegate = 3,
+}
+
+fn proc_state_of(val: i64) -> ProcState {
+    return match val {
+        0 => ProcState.Unused,
+        1 => ProcState.Ready,
+        2 => ProcState.Running,
+        3 => ProcState.Zombie,
+        _ => ProcState.Unknown,
+    };
+}
+
+fn state_is_unused(val: i64) -> bool {
+    return match proc_state_of(val) {
+        ProcState.Unused => true,
+        _ => false,
+    };
+}
+
+fn state_is_zombie(val: i64) -> bool {
+    return match proc_state_of(val) {
+        ProcState.Zombie => true,
+        _ => false,
+    };
+}
+
+fn state_is_inactive(val: i64) -> bool {
+    return match proc_state_of(val) {
+        ProcState.Unused | ProcState.Zombie => true,
+        _ => false,
+    };
+}
+
+fn state_is_runnable(val: i64) -> bool {
+    return match proc_state_of(val) {
+        ProcState.Ready | ProcState.Running => true,
+        _ => false,
+    };
+}
+
+fn rights_subset(sub_raw: u32, super_raw: u32) -> bool {
+    let sub_bits: BitSet[ProcRight, u32] = BitSet.[ProcRight, u32].from_raw(sub_raw);
+    let sup_bits: BitSet[ProcRight, u32] = BitSet.[ProcRight, u32].from_raw(super_raw);
+    let extra: BitSet[ProcRight, u32] = sub_bits.diff(sup_bits);
+    return extra.is_empty();
+}
+
 // Pure capability-based Process Manager (zero uid/gid/root, zero ambient inheritance).
 pub resilient struct ProcessManager {
     state: [i64; 4],
@@ -83,39 +143,34 @@ fn cap_flat_index(pid: i64, slot: i64) -> i64 {
     return pid * PROC_CAP_SLOTS + slot;
 }
 
-fn find_free_cap_slot(inout pm: ProcessManager, pid: i64) -> i64 {
-    var s: i64 = 0;
-    while s < PROC_CAP_SLOTS {
+fn find_free_cap_slot(inout pm: ProcessManager, pid: i64) -> i64 where static requires(PROC_CAP_SLOTS == 8) {
+    for s in 0..PROC_CAP_SLOTS {
         if pm.cap_in_use[cap_flat_index(pid, s)] == 0 {
             return s;
         }
-        s = s + 1;
     }
     return -1;
 }
 
 fn clear_proc_caps(inout pm: ProcessManager, pid: i64) {
-    var s: i64 = 0;
-    while s < PROC_CAP_SLOTS {
+    for s in 0..PROC_CAP_SLOTS {
         let idx = cap_flat_index(pid, s);
         if pm.cap_in_use[idx] != 0 {
             pm.cap_in_use[idx] = 0;
             pm.cap_kind[idx] = CAP_KIND_NONE;
             pm.cap_obj_id[idx] = 0;
             pm.cap_rights[idx] = 0;
-            pm.cap_generation[idx] = pm.cap_generation[idx] + 1;
+            pm.cap_generation[idx] += 1;
         }
-        s = s + 1;
     }
     pm.cap_active_count[pid] = 0;
 }
 
-export "C" fn fermix_proc_init(inout pm: ProcessManager, kernel_cr3: i64) -> i64 {
+export "C" fn fermix_proc_init(inout pm: ProcessManager, kernel_cr3: i64) -> i64 where static requires(MAX_PROCS == 4) {
     if kernel_cr3 <= 0 || (kernel_cr3 & 4095) != 0 {
         return PROC_ERR_INVALID;
     }
-    var p: i64 = 0;
-    while p < MAX_PROCS {
+    for p in 0..MAX_PROCS {
         pm.state[p] = PROC_UNUSED;
         pm.parent_pid[p] = -1;
         pm.tid[p] = -1;
@@ -125,29 +180,22 @@ export "C" fn fermix_proc_init(inout pm: ProcessManager, kernel_cr3: i64) -> i64
         pm.exit_code[p] = 0;
         pm.domain_kind[p] = 0;
         pm.cap_active_count[p] = 0;
-        p = p + 1;
     }
-    var c: i64 = 0;
-    while c < TOTAL_CAP_SLOTS {
+    for c in 0..TOTAL_CAP_SLOTS {
         pm.cap_in_use[c] = 0;
         pm.cap_kind[c] = CAP_KIND_NONE;
         pm.cap_obj_id[c] = 0;
         pm.cap_rights[c] = 0;
         pm.cap_generation[c] = 1;
-        c = c + 1;
     }
-    var ch: i64 = 0;
-    while ch < MAX_IPC_CHANNELS {
+    for ch in 0..MAX_IPC_CHANNELS {
         pm.ipc_head[ch] = 0;
         pm.ipc_tail[ch] = 0;
         pm.ipc_count[ch] = 0;
-        ch = ch + 1;
     }
-    var m: i64 = 0;
-    while m < TOTAL_IPC_SLOTS {
+    for m in 0..TOTAL_IPC_SLOTS {
         pm.ipc_buf[m] = 0;
         pm.ipc_sender[m] = -1;
-        m = m + 1;
     }
 
     // PID 0 is the kernel bootstrap process running in kernel_cr3.
@@ -179,7 +227,7 @@ export "C" fn fermix_proc_spawn(
     user_rsp: u64,
     domain_kind: i64
 ) -> i64 {
-    if parent_pid < 0 || parent_pid >= MAX_PROCS || pm.state[parent_pid] == PROC_UNUSED {
+    if parent_pid < 0 || parent_pid >= MAX_PROCS || state_is_unused(pm.state[parent_pid]) {
         return PROC_ERR_INVALID;
     }
     if tid <= 0 || cr3_phys <= 0 || (cr3_phys & 4095) != 0 {
@@ -189,17 +237,14 @@ export "C" fn fermix_proc_spawn(
         return PROC_ERR_INVALID;
     }
     // Enforce independent CR3 per live process (must differ from kernel and all active processes).
-    var k: i64 = 0;
-    while k < MAX_PROCS {
-        if pm.state[k] != PROC_UNUSED && pm.cr3_phys[k] == cr3_phys {
+    for k in 0..MAX_PROCS {
+        if !state_is_unused(pm.state[k]) && pm.cr3_phys[k] == cr3_phys {
             return PROC_ERR_DUP_CR3;
         }
-        k = k + 1;
     }
 
-    var pid: i64 = 1;
-    while pid < MAX_PROCS {
-        if pm.state[pid] == PROC_UNUSED {
+    for pid in 1..MAX_PROCS {
+        if state_is_unused(pm.state[pid]) {
             pm.state[pid] = PROC_READY;
             pm.parent_pid[pid] = parent_pid;
             pm.tid[pid] = tid;
@@ -209,10 +254,9 @@ export "C" fn fermix_proc_spawn(
             pm.exit_code[pid] = 0;
             pm.domain_kind[pid] = domain_kind;
             pm.inout.caps(pid);
-            pm.spawn_count = pm.spawn_count + 1;
+            pm.spawn_count += 1;
             return pid;
         }
-        pid = pid + 1;
     }
     return PROC_ERR_FULL;
 }
@@ -224,7 +268,7 @@ export "C" fn fermix_proc_cap_mint(
     obj_id: u64,
     rights: u32
 ) -> i64 {
-    if pid < 0 || pid >= MAX_PROCS || pm.state[pid] == PROC_UNUSED || pm.state[pid] == PROC_ZOMBIE {
+    if pid < 0 || pid >= MAX_PROCS || state_is_inactive(pm.state[pid]) {
         return PROC_ERR_INVALID;
     }
     if kind == CAP_KIND_NONE {
@@ -239,7 +283,7 @@ export "C" fn fermix_proc_cap_mint(
     pm.cap_kind[idx] = kind;
     pm.cap_obj_id[idx] = obj_id;
     pm.cap_rights[idx] = rights;
-    pm.cap_active_count[pid] = pm.cap_active_count[pid] + 1;
+    pm.cap_active_count[pid] += 1;
     return s;
 }
 
@@ -254,7 +298,7 @@ export "C" fn fermix_proc_cap_attenuate(
     if pid < 0 || pid >= MAX_PROCS || src_slot < 0 || src_slot >= PROC_CAP_SLOTS {
         return PROC_ERR_INVALID;
     }
-    if pm.state[pid] == PROC_UNUSED || pm.state[pid] == PROC_ZOMBIE {
+    if state_is_inactive(pm.state[pid]) {
         return PROC_ERR_REVOKED;
     }
     let src_idx = cap_flat_index(pid, src_slot);
@@ -262,7 +306,7 @@ export "C" fn fermix_proc_cap_attenuate(
         return PROC_ERR_REVOKED;
     }
     let cur_r = pm.cap_rights[src_idx];
-    if (new_rights & cur_r) != new_rights {
+    if !rights_subset(new_rights, cur_r) {
         return PROC_ERR_AMPLIFY;
     }
     let dst_slot = pm.inout.slot(pid);
@@ -274,7 +318,7 @@ export "C" fn fermix_proc_cap_attenuate(
     pm.cap_kind[dst_idx] = pm.cap_kind[src_idx];
     pm.cap_obj_id[dst_idx] = pm.cap_obj_id[src_idx];
     pm.cap_rights[dst_idx] = new_rights;
-    pm.cap_active_count[pid] = pm.cap_active_count[pid] + 1;
+    pm.cap_active_count[pid] += 1;
     return dst_slot;
 }
 
@@ -294,10 +338,10 @@ export "C" fn fermix_proc_cap_grant(
     if parent_slot < 0 || parent_slot >= PROC_CAP_SLOTS {
         return PROC_ERR_INVALID;
     }
-    if pm.state[parent_pid] == PROC_UNUSED || pm.state[parent_pid] == PROC_ZOMBIE {
+    if state_is_inactive(pm.state[parent_pid]) {
         return PROC_ERR_REVOKED;
     }
-    if pm.state[child_pid] == PROC_UNUSED || pm.state[child_pid] == PROC_ZOMBIE {
+    if state_is_inactive(pm.state[child_pid]) {
         return PROC_ERR_INVALID;
     }
     if pm.parent_pid[child_pid] != parent_pid {
@@ -308,10 +352,11 @@ export "C" fn fermix_proc_cap_grant(
         return PROC_ERR_REVOKED;
     }
     let parent_r = pm.cap_rights[src_idx];
-    if (parent_r & RIGHT_DELEGATE) == 0 {
+    let parent_bits: BitSet[ProcRight, u32] = BitSet.[ProcRight, u32].from_raw(parent_r);
+    if !parent_bits.contains(ProcRight.Delegate) {
         return PROC_ERR_DENIED;
     }
-    if (attenuated_rights & parent_r) != attenuated_rights {
+    if !rights_subset(attenuated_rights, parent_r) {
         return PROC_ERR_AMPLIFY;
     }
     let child_slot = pm.inout.slot(child_pid);
@@ -323,7 +368,7 @@ export "C" fn fermix_proc_cap_grant(
     pm.cap_kind[dst_idx] = pm.cap_kind[src_idx];
     pm.cap_obj_id[dst_idx] = pm.cap_obj_id[src_idx];
     pm.cap_rights[dst_idx] = attenuated_rights;
-    pm.cap_active_count[child_pid] = pm.cap_active_count[child_pid] + 1;
+    pm.cap_active_count[child_pid] += 1;
     return child_slot;
 }
 
@@ -345,7 +390,7 @@ export "C" fn fermix_proc_cap_check(
     if pid < 0 || pid >= MAX_PROCS || slot < 0 || slot >= PROC_CAP_SLOTS {
         return PROC_ERR_INVALID;
     }
-    if pm.state[pid] == PROC_UNUSED || pm.state[pid] == PROC_ZOMBIE {
+    if state_is_inactive(pm.state[pid]) {
         return PROC_ERR_REVOKED;
     }
     let idx = cap_flat_index(pid, slot);
@@ -355,7 +400,7 @@ export "C" fn fermix_proc_cap_check(
     if expected_kind != CAP_KIND_NONE && pm.cap_kind[idx] != expected_kind {
         return PROC_ERR_BAD_KIND;
     }
-    if (pm.cap_rights[idx] & req_rights) != req_rights {
+    if !rights_subset(req_rights, pm.cap_rights[idx]) {
         return PROC_ERR_DENIED;
     }
     return PROC_OK;
@@ -373,9 +418,9 @@ export "C" fn fermix_proc_cap_revoke(inout pm: ProcessManager, pid: i64, slot: i
     pm.cap_kind[idx] = CAP_KIND_NONE;
     pm.cap_obj_id[idx] = 0;
     pm.cap_rights[idx] = 0;
-    pm.cap_generation[idx] = pm.cap_generation[idx] + 1;
+    pm.cap_generation[idx] += 1;
     if pm.cap_active_count[pid] > 0 {
-        pm.cap_active_count[pid] = pm.cap_active_count[pid] - 1;
+        pm.cap_active_count[pid] -= 1;
     }
     return PROC_OK;
 }
@@ -407,8 +452,8 @@ export "C" fn fermix_proc_ipc_send(
         next_tail = 0;
     }
     pm.ipc_tail[chan_id] = next_tail;
-    pm.ipc_count[chan_id] = pm.ipc_count[chan_id] + 1;
-    pm.ipc_sent_total = pm.ipc_sent_total + 1;
+    pm.ipc_count[chan_id] += 1;
+    pm.ipc_sent_total += 1;
     return PROC_OK;
 }
 
@@ -439,8 +484,8 @@ export "C" fn fermix_proc_ipc_recv(
         next_head = 0;
     }
     pm.ipc_head[chan_id] = next_head;
-    pm.ipc_count[chan_id] = pm.ipc_count[chan_id] - 1;
-    pm.ipc_recv_total = pm.ipc_recv_total + 1;
+    pm.ipc_count[chan_id] -= 1;
+    pm.ipc_recv_total += 1;
     return sender;
 }
 
@@ -449,7 +494,7 @@ export "C" fn fermix_proc_switch(inout pm: ProcessManager, next_pid: i64) -> i64
     if next_pid < 0 || next_pid >= MAX_PROCS {
         return PROC_ERR_INVALID;
     }
-    if pm.state[next_pid] != PROC_READY && pm.state[next_pid] != PROC_RUNNING {
+    if !state_is_runnable(pm.state[next_pid]) {
         return PROC_ERR_INVALID;
     }
     let cur = pm.current_pid;
@@ -461,7 +506,7 @@ export "C" fn fermix_proc_switch(inout pm: ProcessManager, next_pid: i64) -> i64
     let next_cr3 = pm.cr3_phys[next_pid];
     if next_cr3 != pm.active_cr3 {
         pm.active_cr3 = next_cr3;
-        pm.cr3_switch_count = pm.cr3_switch_count + 1;
+        pm.cr3_switch_count += 1;
     }
     return next_cr3;
 }
@@ -470,14 +515,14 @@ export "C" fn fermix_proc_exit(inout pm: ProcessManager, pid: i64, code: i64) ->
     if pid <= 0 || pid >= MAX_PROCS {
         return PROC_ERR_INVALID;
     }
-    if pm.state[pid] != PROC_READY && pm.state[pid] != PROC_RUNNING {
+    if !state_is_runnable(pm.state[pid]) {
         return PROC_ERR_INVALID;
     }
     pm.exit_code[pid] = code;
     pm.state[pid] = PROC_ZOMBIE;
     // Deterministic Drop: revoke all capabilities held by the exiting process.
     pm.inout.caps(pid);
-    pm.exit_count = pm.exit_count + 1;
+    pm.exit_count += 1;
     return PROC_OK;
 }
 
@@ -490,13 +535,13 @@ export "C" fn fermix_proc_wait(
     if parent_pid < 0 || parent_pid >= MAX_PROCS || child_pid <= 0 || child_pid >= MAX_PROCS {
         return PROC_ERR_INVALID;
     }
-    if pm.state[child_pid] == PROC_UNUSED {
+    if state_is_unused(pm.state[child_pid]) {
         return PROC_ERR_INVALID;
     }
     if pm.parent_pid[child_pid] != parent_pid {
         return PROC_ERR_NOT_CHILD;
     }
-    if pm.state[child_pid] != PROC_ZOMBIE {
+    if !state_is_zombie(pm.state[child_pid]) {
         return PROC_ERR_NOT_ZOMBIE;
     }
     out_exit_code = pm.exit_code[child_pid];
@@ -506,17 +551,15 @@ export "C" fn fermix_proc_wait(
     pm.cr3_phys[child_pid] = 0;
     pm.entry_va[child_pid] = 0;
     pm.user_rsp[child_pid] = 0;
-    pm.reap_count = pm.reap_count + 1;
+    pm.reap_count += 1;
     return PROC_OK;
 }
 
 export "C" fn fermix_proc_find_by_tid(inout pm: ProcessManager, tid: i64) -> i64 {
-    var p: i64 = 0;
-    while p < MAX_PROCS {
-        if pm.state[p] != PROC_UNUSED && pm.tid[p] == tid {
+    for p in 0..MAX_PROCS {
+        if !state_is_unused(pm.state[p]) && pm.tid[p] == tid {
             return p;
         }
-        p = p + 1;
     }
     return -1;
 }

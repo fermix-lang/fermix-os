@@ -15,6 +15,52 @@ const STATE_READY: i64 = 1;
 const STATE_RUNNING: i64 = 2;
 const STATE_DONE: i64 = 3;
 
+enum ThreadState {
+    Unused = 0,
+    Ready = 1,
+    Running = 2,
+    Done = 3,
+    Unknown = 4,
+}
+
+fn thread_state_of(val: i64) -> ThreadState {
+    return match val {
+        0 => ThreadState.Unused,
+        1 => ThreadState.Ready,
+        2 => ThreadState.Running,
+        3 => ThreadState.Done,
+        _ => ThreadState.Unknown,
+    };
+}
+
+fn state_is_unused(val: i64) -> bool {
+    return match thread_state_of(val) {
+        ThreadState.Unused => true,
+        _ => false,
+    };
+}
+
+fn state_is_ready(val: i64) -> bool {
+    return match thread_state_of(val) {
+        ThreadState.Ready => true,
+        _ => false,
+    };
+}
+
+fn state_is_running(val: i64) -> bool {
+    return match thread_state_of(val) {
+        ThreadState.Running => true,
+        _ => false,
+    };
+}
+
+fn state_is_done(val: i64) -> bool {
+    return match thread_state_of(val) {
+        ThreadState.Done => true,
+        _ => false,
+    };
+}
+
 pub resilient struct ThreadSnapshot {
     tid: i64,
     state: i64,
@@ -84,27 +130,23 @@ fn apply_next_cr3(inout s: KernelScheduler, next_tid: i64) {
     let next_cr3 = s.cr3[next_tid];
     if next_cr3 > 0 && next_cr3 != s.active_cr3 {
         s.active_cr3 = next_cr3;
-        s.cr3_switch_count = s.cr3_switch_count + 1;
+        s.cr3_switch_count += 1;
     }
 }
 
-export "C" fn fermix_sched_init(inout s: KernelScheduler, quantum: i64) -> i64 {
+export "C" fn fermix_sched_init(inout s: KernelScheduler, quantum: i64) -> i64 where static requires(MAX_THREADS == 8) {
     if quantum <= 0 {
         return -1;
     }
-    var i: i64 = 0;
-    while i < MAX_THREADS {
+    for i in 0..MAX_THREADS {
         s.state[i] = STATE_UNUSED;
         s.is_worker[i] = 0;
         s.work_done[i] = 0;
         s.run_slices[i] = 0;
         s.cr3[i] = 0;
-        i = i + 1;
     }
-    var t: i64 = 0;
-    while t < MAX_TRACE {
+    for t in 0..MAX_TRACE {
         s.trace[t] = 0;
-        t = t + 1;
     }
     // Slot 0 is the bootstrap kernel thread currently running on the boot stack.
     s.state[0] = STATE_RUNNING;
@@ -126,20 +168,18 @@ export "C" fn fermix_sched_init(inout s: KernelScheduler, quantum: i64) -> i64 {
 }
 
 export "C" fn fermix_sched_spawn(inout s: KernelScheduler, worker_flag: i64) -> i64 {
-    var tid: i64 = 1;
-    while tid < MAX_THREADS {
-        if s.state[tid] == STATE_UNUSED {
+    for tid in 1..MAX_THREADS {
+        if state_is_unused(s.state[tid]) {
             s.state[tid] = STATE_READY;
             s.is_worker[tid] = worker_flag;
             s.work_done[tid] = 0;
             s.run_slices[tid] = 0;
             s.cr3[tid] = 0;
             if worker_flag != 0 {
-                s.pending_workers = s.pending_workers + 1;
+                s.pending_workers += 1;
             }
             return tid;
         }
-        tid = tid + 1;
     }
     return -1;
 }
@@ -148,7 +188,7 @@ export "C" fn fermix_sched_set_cr3(inout s: KernelScheduler, tid: i64, cr3_phys:
     if tid < 0 || tid >= MAX_THREADS || cr3_phys <= 0 || (cr3_phys & 4095) != 0 {
         return -1;
     }
-    if s.state[tid] == STATE_UNUSED {
+    if state_is_unused(s.state[tid]) {
         return -2;
     }
     s.cr3[tid] = cr3_phys;
@@ -174,8 +214,8 @@ export "C" fn fermix_sched_cr3_switches(inout s: KernelScheduler) -> i64 {
 }
 
 export "C" fn fermix_sched_on_tick(inout s: KernelScheduler) -> i64 {
-    s.tick_count = s.tick_count + 1;
-    s.quantum_elapsed = s.quantum_elapsed + 1;
+    s.tick_count += 1;
+    s.quantum_elapsed += 1;
     if s.quantum_elapsed >= s.quantum_limit {
         s.quantum_elapsed = 0;
         return 1;
@@ -183,39 +223,37 @@ export "C" fn fermix_sched_on_tick(inout s: KernelScheduler) -> i64 {
     return 0;
 }
 
-export "C" fn fermix_sched_pick_next(inout s: KernelScheduler) -> i64 {
-    var offset: i64 = 1;
-    while offset <= MAX_THREADS {
+export "C" fn fermix_sched_pick_next(inout s: KernelScheduler) -> i64 where static requires(MAX_THREADS == 8) {
+    for offset in 1..=MAX_THREADS {
         var cand = s.current_tid + offset;
         if cand >= MAX_THREADS {
-            cand = cand - MAX_THREADS;
+            cand -= MAX_THREADS;
         }
-        if s.state[cand] == STATE_READY {
+        if state_is_ready(s.state[cand]) {
             return cand;
         }
-        offset = offset + 1;
     }
-    if s.current_tid >= 0 && s.current_tid < MAX_THREADS && s.state[s.current_tid] == STATE_RUNNING {
+    if s.current_tid >= 0 && s.current_tid < MAX_THREADS && state_is_running(s.state[s.current_tid]) {
         return s.current_tid;
     }
     return -1;
 }
 
 export "C" fn fermix_sched_yield(inout s: KernelScheduler) -> i64 {
-    s.yield_count = s.yield_count + 1;
+    s.yield_count += 1;
     let cur = s.current_tid;
     let next = s.inout.pick_next();
     if next < 0 || next == cur {
         return cur;
     }
-    if cur >= 0 && cur < MAX_THREADS && s.state[cur] == STATE_RUNNING {
+    if cur >= 0 && cur < MAX_THREADS && state_is_running(s.state[cur]) {
         s.state[cur] = STATE_READY;
     }
     s.state[next] = STATE_RUNNING;
-    s.run_slices[next] = s.run_slices[next] + 1;
+    s.run_slices[next] += 1;
     s.current_tid = next;
     s.quantum_elapsed = 0;
-    s.switch_count = s.switch_count + 1;
+    s.switch_count += 1;
     s.inout.next_cr3(next);
     return next;
 }
@@ -227,9 +265,9 @@ export "C" fn fermix_sched_exit_current(inout s: KernelScheduler) -> i64 {
     }
     s.state[cur] = STATE_DONE;
     if s.is_worker[cur] != 0 {
-        s.completed_count = s.completed_count + 1;
+        s.completed_count += 1;
         if s.pending_workers > 0 {
-            s.pending_workers = s.pending_workers - 1;
+            s.pending_workers -= 1;
         }
     }
     let next = s.inout.pick_next();
@@ -237,26 +275,24 @@ export "C" fn fermix_sched_exit_current(inout s: KernelScheduler) -> i64 {
         return -1;
     }
     s.state[next] = STATE_RUNNING;
-    s.run_slices[next] = s.run_slices[next] + 1;
+    s.run_slices[next] += 1;
     s.current_tid = next;
     s.quantum_elapsed = 0;
-    s.switch_count = s.switch_count + 1;
+    s.switch_count += 1;
     s.inout.next_cr3(next);
     return next;
 }
 
 export "C" fn fermix_sched_reap(inout s: KernelScheduler) -> i64 {
     var reaped: i64 = 0;
-    var tid: i64 = 1;
-    while tid < MAX_THREADS {
-        if s.state[tid] == STATE_DONE {
+    for tid in 1..MAX_THREADS {
+        if state_is_done(s.state[tid]) {
             s.state[tid] = STATE_UNUSED;
             s.is_worker[tid] = 0;
             s.cr3[tid] = 0;
-            reaped = reaped + 1;
-            s.reaped_count = s.reaped_count + 1;
+            reaped += 1;
+            s.reaped_count += 1;
         }
-        tid = tid + 1;
     }
     return reaped;
 }
@@ -265,13 +301,13 @@ export "C" fn fermix_sched_record_work(inout s: KernelScheduler, tid: i64) -> i6
     if tid <= 0 || tid >= MAX_THREADS {
         return -1;
     }
-    if s.state[tid] != STATE_RUNNING || s.current_tid != tid {
+    if !state_is_running(s.state[tid]) || s.current_tid != tid {
         return -2;
     }
-    s.work_done[tid] = s.work_done[tid] + 1;
+    s.work_done[tid] += 1;
     if s.trace_len < MAX_TRACE {
         s.trace[s.trace_len] = tid;
-        s.trace_len = s.trace_len + 1;
+        s.trace_len += 1;
     }
     return s.work_done[tid];
 }
@@ -299,7 +335,7 @@ export "C" fn fermix_sched_work_done(inout s: KernelScheduler, tid: i64) -> i64 
     return s.work_done[tid];
 }
 
-export "C" fn fermix_sched_verify_interleaving(inout s: KernelScheduler, num_workers: i64, steps_per_worker: i64) -> i64 {
+export "C" fn fermix_sched_verify_interleaving(inout s: KernelScheduler, num_workers: i64, steps_per_worker: i64) -> i64 where static requires(MAX_TRACE == 64) {
     if num_workers <= 0 || num_workers >= MAX_THREADS || steps_per_worker <= 0 {
         return -1;
     }
@@ -307,24 +343,20 @@ export "C" fn fermix_sched_verify_interleaving(inout s: KernelScheduler, num_wor
     if s.trace_len != expected_total {
         return -2;
     }
-    var k: i64 = 0;
     var expected_tid: i64 = 1;
-    while k < expected_total {
+    for k in 0..expected_total {
         if s.trace[k] != expected_tid {
             return -3;
         }
-        expected_tid = expected_tid + 1;
+        expected_tid += 1;
         if expected_tid > num_workers {
             expected_tid = 1;
         }
-        k = k + 1;
     }
-    var w: i64 = 1;
-    while w <= num_workers {
+    for w in 1..=num_workers {
         if s.work_done[w] != steps_per_worker {
             return -4;
         }
-        w = w + 1;
     }
     let summary = s.inout.summary();
     if summary.ticks < expected_total {

@@ -22,6 +22,22 @@ const CORE_TYPE_P: u32 = 0x40;
 const TASK_CLASS_UI: u32 = 1;
 const TASK_CLASS_BG: u32 = 2;
 
+enum CoreKind {
+    Sym = 0,
+    Lpe = 32,
+    P = 64,
+    Unknown = 255,
+}
+
+fn core_kind_of(val: u32) -> CoreKind {
+    return match val {
+        0 => CoreKind.Sym,
+        32 => CoreKind.Lpe,
+        64 => CoreKind.P,
+        _ => CoreKind.Unknown,
+    };
+}
+
 pub resilient struct HybridSchedState {
     discovered_cpus: i64,
     online_cpus: i64,
@@ -53,12 +69,10 @@ fn hybrid_mix(acc: u64, cpu_slot: i64, core_type: u32, task_id: u64) -> u64 {
 
 @no_recursion
 fn bump_core_type_count(inout s: HybridSchedState, core_type: u32) {
-    if core_type == CORE_TYPE_P {
-        s.p_core_count = s.p_core_count + 1;
-    } else if core_type == CORE_TYPE_LPE {
-        s.lpe_core_count = s.lpe_core_count + 1;
-    } else {
-        s.sym_core_count = s.sym_core_count + 1;
+    match core_kind_of(core_type) {
+        CoreKind.P => { s.p_core_count += 1; },
+        CoreKind.Lpe => { s.lpe_core_count += 1; },
+        _ => { s.sym_core_count += 1; },
     }
 }
 
@@ -67,7 +81,7 @@ export "C" fn fermix_hybrid_init(
     inout s: HybridSchedState,
     bsp_lapic_id: u32,
     bsp_core_type: u32,
-) -> i64 {
+) -> i64 where static requires(HYBRID_MAX_CPUS == 16) {
     s.discovered_cpus = 1;
     s.online_cpus = 1;
     s.p_core_count = 0;
@@ -82,27 +96,17 @@ export "C" fn fermix_hybrid_init(
     s.stress_runs = 0;
     s.stress_checksum = 0xCBF29CE484222325;
 
-    var i: i64 = 0;
-    loop(max = 16) {
-        if i >= HYBRID_MAX_CPUS {
-            break;
-        }
+    for i in 0..HYBRID_MAX_CPUS {
         s.cpu_online[i] = 0;
         s.cpu_lapic_id[i] = 0;
         s.cpu_core_type[i] = CORE_TYPE_SYM;
         s.cpu_ticks[i] = 0;
         s.cpu_tasks_run[i] = 0;
-        i = i + 1;
     }
 
-    var q: i64 = 0;
-    loop(max = 32) {
-        if q >= HYBRID_QUEUE_CAP {
-            break;
-        }
+    for q in 0..HYBRID_QUEUE_CAP {
         s.p_queue_ids[q] = 0;
         s.lpe_queue_ids[q] = 0;
-        q = q + 1;
     }
 
     s.cpu_online[0] = 1;
@@ -137,7 +141,7 @@ export "C" fn fermix_hybrid_register_cpu(
     s.cpu_online[slot] = 1;
     s.cpu_lapic_id[slot] = lapic_id;
     s.cpu_core_type[slot] = core_type;
-    s.online_cpus = s.online_cpus + 1;
+    s.online_cpus += 1;
     if s.online_cpus > s.discovered_cpus {
         s.discovered_cpus = s.online_cpus;
     }
@@ -171,7 +175,7 @@ export "C" fn fermix_hybrid_enqueue(
             return -2;
         }
         s.p_queue_ids[s.p_queue_len] = task_id;
-        s.p_queue_len = s.p_queue_len + 1;
+        s.p_queue_len += 1;
         return s.p_queue_len;
     }
     if task_class == TASK_CLASS_BG {
@@ -179,7 +183,7 @@ export "C" fn fermix_hybrid_enqueue(
             return -2;
         }
         s.lpe_queue_ids[s.lpe_queue_len] = task_id;
-        s.lpe_queue_len = s.lpe_queue_len + 1;
+        s.lpe_queue_len += 1;
         return s.lpe_queue_len;
     }
     return -3;
@@ -196,7 +200,7 @@ fn pick_matching_cpu(inout s: HybridSchedState, wanted_type: u32, start_cursor: 
         if s.cpu_online[idx] != 0 && s.cpu_core_type[idx] == wanted_type {
             return idx;
         }
-        step = step + 1;
+        step += 1;
     }
     return -1;
 }
@@ -212,7 +216,7 @@ fn pick_any_online_cpu(inout s: HybridSchedState, start_cursor: i64) -> i64 {
         if s.cpu_online[idx] != 0 {
             return idx;
         }
-        step = step + 1;
+        step += 1;
     }
     return -1;
 }
@@ -249,23 +253,21 @@ export "C" fn fermix_hybrid_dispatch_step(inout s: HybridSchedState, task_class:
             return -1;
         }
         let task_id = s.p_queue_ids[0];
-        var i: i64 = 0;
-        loop(max = 31) {
+        for i in 0..31 {
             if i + 1 >= s.p_queue_len {
                 break;
             }
             s.p_queue_ids[i] = s.p_queue_ids[i + 1];
-            i = i + 1;
         }
-        s.p_queue_len = s.p_queue_len - 1;
+        s.p_queue_len -= 1;
         s.p_queue_ids[s.p_queue_len] = 0;
 
         let cpu = s.inout.pick_cpu(TASK_CLASS_UI);
         if cpu < 0 {
             return -2;
         }
-        s.cpu_tasks_run[cpu] = s.cpu_tasks_run[cpu] + 1;
-        s.p_tasks_completed = s.p_tasks_completed + 1;
+        s.cpu_tasks_run[cpu] += 1;
+        s.p_tasks_completed += 1;
         s.stress_checksum = hybrid_mix(s.stress_checksum, cpu, s.cpu_core_type[cpu], task_id);
         return cpu;
     }
@@ -275,23 +277,21 @@ export "C" fn fermix_hybrid_dispatch_step(inout s: HybridSchedState, task_class:
             return -1;
         }
         let task_id = s.lpe_queue_ids[0];
-        var j: i64 = 0;
-        loop(max = 31) {
+        for j in 0..31 {
             if j + 1 >= s.lpe_queue_len {
                 break;
             }
             s.lpe_queue_ids[j] = s.lpe_queue_ids[j + 1];
-            j = j + 1;
         }
-        s.lpe_queue_len = s.lpe_queue_len - 1;
+        s.lpe_queue_len -= 1;
         s.lpe_queue_ids[s.lpe_queue_len] = 0;
 
         let cpu = s.inout.pick_cpu(TASK_CLASS_BG);
         if cpu < 0 {
             return -2;
         }
-        s.cpu_tasks_run[cpu] = s.cpu_tasks_run[cpu] + 1;
-        s.lpe_tasks_completed = s.lpe_tasks_completed + 1;
+        s.cpu_tasks_run[cpu] += 1;
+        s.lpe_tasks_completed += 1;
         s.stress_checksum = hybrid_mix(s.stress_checksum, cpu, s.cpu_core_type[cpu], task_id);
         return cpu;
     }
@@ -303,11 +303,7 @@ export "C" fn fermix_hybrid_dispatch_step(inout s: HybridSchedState, task_class:
 @no_recursion
 export "C" fn fermix_hybrid_sched_stress(inout s: HybridSchedState) -> u64 {
     let run_tag = ((s.stress_runs + 1) as u64) << 16;
-    var k: i64 = 0;
-    loop(max = 16) {
-        if k >= 16 {
-            break;
-        }
+    for k in 0..16 {
         let ui_id = run_tag | 0x1000 | ((k + 1) as u64);
         let bg_id = run_tag | 0x2000 | ((k + 1) as u64);
         if s.inout.hybrid_enqueue(ui_id, TASK_CLASS_UI) < 0 {
@@ -316,24 +312,18 @@ export "C" fn fermix_hybrid_sched_stress(inout s: HybridSchedState) -> u64 {
         if s.inout.hybrid_enqueue(bg_id, TASK_CLASS_BG) < 0 {
             break;
         }
-        k = k + 1;
     }
 
-    var d: i64 = 0;
-    loop(max = 16) {
-        if d >= 16 {
-            break;
-        }
+    for d in 0..16 {
         if s.inout.dispatch_step(TASK_CLASS_UI) < 0 {
             break;
         }
         if s.inout.dispatch_step(TASK_CLASS_BG) < 0 {
             break;
         }
-        d = d + 1;
     }
 
-    s.stress_runs = s.stress_runs + 1;
+    s.stress_runs += 1;
     return s.stress_checksum;
 }
 

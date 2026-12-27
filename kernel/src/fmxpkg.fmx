@@ -120,7 +120,9 @@ where requires(pos + 4 <= buf.len)
 }
 
 @no_recursion
-export "C" fn fmxpkg_crc32(data: [u8], start: u32, len: u32) -> u32 {
+export "C" fn fmxpkg_crc32(data: [u8], start: u32, len: u32) -> u32
+    where static requires(FMXPKG_HEADER_SIZE == 32), requires(FMXPKG_TOC_ENTRY_SIZE == 64)
+{
     let total_len = data.len as u32;
     var end: u32 = 0;
     if !@checked_add.[u32](start, len, inout end) {
@@ -177,12 +179,8 @@ fn sha256_compress(inout st: Sha256State) {
     k[60] = 0x90BEFFFA; k[61] = 0xA4506CEB; k[62] = 0xBEF9A3F7; k[63] = 0xC67178F2;
 
     var w: [u32; 64] = @zeroed();
-    var i: u32 = 0;
-    loop(max = 16) {
-        if i >= 16 {
-            break;
-        }
-        let base = i * 4;
+    for i in 0..16 {
+        let base = (i * 4) as u32;
         if base + 3 >= 64 {
             break;
         }
@@ -191,20 +189,14 @@ fn sha256_compress(inout st: Sha256State) {
         let b2 = (st.buf[base + 2] as u32) << 8;
         let b3 = st.buf[base + 3] as u32;
         w[i] = b0 | b1 | b2 | b3;
-        i = i + 1;
     }
 
-    i = 16;
-    loop(max = 48) {
-        if i < 16 || i >= 64 {
-            break;
-        }
+    for i in 16..64 {
         let w15 = w[i - 15];
         let w2 = w[i - 2];
         let s0 = sha256_rotr32(w15, 7) ^ sha256_rotr32(w15, 18) ^ (w15 >> 3);
         let s1 = sha256_rotr32(w2, 17) ^ sha256_rotr32(w2, 19) ^ (w2 >> 10);
         w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-        i = i + 1;
     }
 
     var a = st.h[0];
@@ -216,11 +208,7 @@ fn sha256_compress(inout st: Sha256State) {
     var g = st.h[6];
     var h = st.h[7];
 
-    i = 0;
-    loop(max = 64) {
-        if i >= 64 {
-            break;
-        }
+    for i in 0..64 {
         let s1 = sha256_rotr32(e, 6) ^ sha256_rotr32(e, 11) ^ sha256_rotr32(e, 25);
         let ch = (e & f) ^ ((e ^ 0xFFFFFFFF) & g);
         let temp1 = h + s1 + ch + k[i] + w[i];
@@ -236,17 +224,16 @@ fn sha256_compress(inout st: Sha256State) {
         c = b;
         b = a;
         a = temp1 + temp2;
-        i = i + 1;
     }
 
-    st.h[0] = st.h[0] + a;
-    st.h[1] = st.h[1] + b;
-    st.h[2] = st.h[2] + c;
-    st.h[3] = st.h[3] + d;
-    st.h[4] = st.h[4] + e;
-    st.h[5] = st.h[5] + f;
-    st.h[6] = st.h[6] + g;
-    st.h[7] = st.h[7] + h;
+    st.h[0] += a;
+    st.h[1] += b;
+    st.h[2] += c;
+    st.h[3] += d;
+    st.h[4] += e;
+    st.h[5] += f;
+    st.h[6] += g;
+    st.h[7] += h;
 }
 
 @no_recursion
@@ -256,8 +243,8 @@ fn sha256_update_byte(inout st: Sha256State, byte_val: u8) {
         st.buf_len = 0;
     }
     st.buf[st.buf_len] = byte_val;
-    st.buf_len = st.buf_len + 1;
-    st.total_bytes = st.total_bytes + 1;
+    st.buf_len += 1;
+    st.total_bytes += 1;
     if st.buf_len == 64 {
         sha256_compress(inout st);
         st.buf_len = 0;
@@ -265,7 +252,9 @@ fn sha256_update_byte(inout st: Sha256State, byte_val: u8) {
 }
 
 @no_recursion
-fn sha256_update_range(inout st: Sha256State, buf: [u8], start: u32, len: u32) -> i64 {
+fn sha256_update_range(inout st: Sha256State, buf: [u8], start: u32, len: u32) -> i64
+    where static requires(FMXPKG_SHA_MAX_BLOCKS == 4096), requires(FMXPKG_SHA_BLOCK_SIZE == 4096)
+{
     let total_len = buf.len as u32;
     var end: u32 = 0;
     if !@checked_add.[u32](start, len, inout end) {
@@ -287,10 +276,10 @@ fn sha256_update_range(inout st: Sha256State, buf: [u8], start: u32, len: u32) -
                 break;
             }
             sha256_update_byte(inout st, buf[pos]);
-            pos = pos + 1;
-            step = step + 1;
+            pos += 1;
+            step += 1;
         }
-        blk = blk + 1;
+        blk += 1;
     }
     if pos != end {
         return -1;
@@ -299,31 +288,33 @@ fn sha256_update_range(inout st: Sha256State, buf: [u8], start: u32, len: u32) -
 }
 
 @no_recursion
-fn sha256_finalize(inout st: Sha256State, inout out: FmxSha256Digest) {
+fn sha256_finalize(inout st: Sha256State, inout out: FmxSha256Digest)
+    where requires(st.buf_len <= 64)
+{
     let total_bits = st.total_bytes * 8;
     if st.buf_len >= 64 {
         sha256_compress(inout st);
         st.buf_len = 0;
     }
     st.buf[st.buf_len] = 0x80;
-    st.buf_len = st.buf_len + 1;
+    st.buf_len += 1;
     if st.buf_len > 56 {
-        loop(max = 64) {
+        for k in 0..64 {
             if st.buf_len >= 64 {
                 break;
             }
             st.buf[st.buf_len] = 0;
-            st.buf_len = st.buf_len + 1;
+            st.buf_len += 1;
         }
         sha256_compress(inout st);
         st.buf_len = 0;
     }
-    loop(max = 56) {
+    for k in 0..56 {
         if st.buf_len >= 56 {
             break;
         }
         st.buf[st.buf_len] = 0;
-        st.buf_len = st.buf_len + 1;
+        st.buf_len += 1;
     }
     st.buf[56] = ((total_bits >> 56) & 0xFF) as u8;
     st.buf[57] = ((total_bits >> 48) & 0xFF) as u8;
@@ -335,13 +326,9 @@ fn sha256_finalize(inout st: Sha256State, inout out: FmxSha256Digest) {
     st.buf[63] = (total_bits & 0xFF) as u8;
     sha256_compress(inout st);
 
-    var wi: u32 = 0;
-    loop(max = 8) {
-        if wi >= 8 {
-            break;
-        }
+    for wi in 0..8 {
         let word = st.h[wi];
-        let off = wi * 4;
+        let off = (wi * 4) as u32;
         if off + 3 >= 32 {
             break;
         }
@@ -349,7 +336,6 @@ fn sha256_finalize(inout st: Sha256State, inout out: FmxSha256Digest) {
         out.bytes[off + 1] = ((word >> 16) & 0xFF) as u8;
         out.bytes[off + 2] = ((word >> 8) & 0xFF) as u8;
         out.bytes[off + 3] = (word & 0xFF) as u8;
-        wi = wi + 1;
     }
 }
 
@@ -375,19 +361,16 @@ export "C" fn fmxpkg_verify_sha256(
     start: u32,
     len: u32,
     inout expected: FmxSha256Digest,
-) -> i64 {
+) -> i64
+    where static requires(FMXPKG_SHA_MAX_BLOCKS == 4096), requires(FMXPKG_SHA_BLOCK_SIZE == 4096)
+{
     var actual: FmxSha256Digest = @zeroed();
     if fmxpkg_sha256(data, start, len, inout actual) != 0 {
         return -1;
     }
     var diff: u8 = 0;
-    var i: u32 = 0;
-    loop(max = 32) {
-        if i >= 32 {
-            break;
-        }
+    for i in 0..32 {
         diff = diff | (actual.bytes[i] ^ expected.bytes[i]);
-        i = i + 1;
     }
     if diff != 0 {
         return -1;
@@ -396,7 +379,9 @@ export "C" fn fmxpkg_verify_sha256(
 }
 
 @no_recursion
-fn path_slice_is_safe(buf: [u8], start: u32, path_len: u32) -> u8 {
+fn path_slice_is_safe(buf: [u8], start: u32, path_len: u32) -> u8
+    where static requires(FMXPKG_PATH_MAX == 48)
+{
     if path_len == 0 || path_len > FMXPKG_PATH_MAX {
         return 0;
     }
@@ -416,11 +401,7 @@ fn path_slice_is_safe(buf: [u8], start: u32, path_len: u32) -> u8 {
     }
 
     var seg_start: u32 = 0;
-    var i: u32 = 0;
-    loop(max = 48) {
-        if i >= path_len {
-            break;
-        }
+    for i in 0..path_len {
         let ch = buf[start + i];
         // Reject NUL (0), control chars (< 32), and backslash '\' (92)
         if ch < 32 || ch == 92 {
@@ -439,7 +420,6 @@ fn path_slice_is_safe(buf: [u8], start: u32, path_len: u32) -> u8 {
             }
             seg_start = i + 1;
         }
-        i = i + 1;
     }
 
     let final_len = path_len - seg_start;
@@ -465,7 +445,9 @@ fn compare_paths(
     buf_b: [u8],
     off_b: u32,
     len_b: u32
-) -> i64 {
+) -> i64
+    where static requires(FMXPKG_PATH_MAX == 48)
+{
     let total_a = buf_a.len as u32;
     let total_b = buf_b.len as u32;
     var end_a: u32 = 0;
@@ -482,11 +464,7 @@ fn compare_paths(
         min_len = len_b;
     }
 
-    var i: u32 = 0;
-    loop(max = 48) {
-        if i >= min_len {
-            break;
-        }
+    for i in 0..min_len {
         let ca = buf_a[off_a + i];
         let cb = buf_b[off_b + i];
         if ca < cb {
@@ -495,7 +473,6 @@ fn compare_paths(
         if ca > cb {
             return 1;
         }
-        i = i + 1;
     }
 
     if len_a < len_b {
@@ -508,7 +485,9 @@ fn compare_paths(
 }
 
 @no_recursion
-export "C" fn fmxpkg_validate_header(pkg: [u8]) -> FmxPkgHeader {
+export "C" fn fmxpkg_validate_header(pkg: [u8]) -> FmxPkgHeader
+    where static requires(FMXPKG_VERSION == 1), requires(FMXPKG_HEADER_SIZE == 32), requires(FMXPKG_TOC_ENTRY_SIZE == 64), requires(FMXPKG_PATH_MAX == 48), requires(FMXPKG_MAX_ENTRIES == 256), requires(FMXPKG_ALIGN == 8), requires(FMXOSIM_MAGIC_LO == 0x4F584D46), requires(FMXOSIM_MAGIC_HI == 0x004D4953)
+{
     var hdr: FmxPkgHeader = @zeroed();
     let buf_len = pkg.len as u32;
     if buf_len < FMXPKG_HEADER_SIZE {
@@ -587,11 +566,7 @@ export "C" fn fmxpkg_validate_header(pkg: [u8]) -> FmxPkgHeader {
     // strict pre-sorted lexicographical order, and payload bounds.
     var prev_path_off: u32 = 0;
     var prev_path_len: u32 = 0;
-    var idx: u32 = 0;
-    loop(max = 256) {
-        if idx >= entry_count {
-            break;
-        }
+    for idx in 0..entry_count {
         let e_off = toc_offset + idx * FMXPKG_TOC_ENTRY_SIZE;
         let e_data_off = read_le32(pkg, e_off);
         let e_data_size = read_le32(pkg, e_off + 4);
@@ -614,16 +589,11 @@ export "C" fn fmxpkg_validate_header(pkg: [u8]) -> FmxPkgHeader {
         }
 
         // Enforce deterministic zero-padding after path_len..48
-        var pad_i = e_path_len as u32;
-        loop(max = 48) {
-            if pad_i >= FMXPKG_PATH_MAX {
-                break;
-            }
+        for pad_i in (e_path_len as u32)..FMXPKG_PATH_MAX {
             if pkg[e_path_off + pad_i] != 0 {
                 hdr.err = FmxPkgError.InvalidPath;
                 return hdr;
             }
-            pad_i = pad_i + 1;
         }
 
         // Enforce strictly ascending pre-sorted lexicographical order (no duplicates)
@@ -654,8 +624,6 @@ export "C" fn fmxpkg_validate_header(pkg: [u8]) -> FmxPkgHeader {
             hdr.err = FmxPkgError.EntryOutOfBounds;
             return hdr;
         }
-
-        idx = idx + 1;
     }
 
     hdr.version = version;
@@ -670,7 +638,9 @@ export "C" fn fmxpkg_validate_header(pkg: [u8]) -> FmxPkgHeader {
 }
 
 @no_recursion
-export "C" fn fmxpkg_find_entry(pkg: [u8], path: [u8]) -> FmxPkgEntry {
+export "C" fn fmxpkg_find_entry(pkg: [u8], path: [u8]) -> FmxPkgEntry
+    where static requires(FMXPKG_PATH_MAX == 48), requires(FMXPKG_TOC_ENTRY_SIZE == 64)
+{
     var out: FmxPkgEntry = @zeroed();
 
     let hdr = fmxpkg_validate_header(pkg);
@@ -739,7 +709,9 @@ export "C" fn fmxpkg_find_entry(pkg: [u8], path: [u8]) -> FmxPkgEntry {
 }
 
 @no_recursion
-export "C" fn fmxpkg_read_slice_bounds(pkg: [u8], path: [u8]) -> FmxPkgSliceBounds {
+export "C" fn fmxpkg_read_slice_bounds(pkg: [u8], path: [u8]) -> FmxPkgSliceBounds
+    where static requires(FMXPKG_PATH_MAX == 48), requires(FMXPKG_TOC_ENTRY_SIZE == 64)
+{
     var bounds: FmxPkgSliceBounds = @zeroed();
     let entry = fmxpkg_find_entry(pkg, path);
     match entry.err {
@@ -777,7 +749,9 @@ export "C" fn fmxpkg_read_slice_bounds(pkg: [u8], path: [u8]) -> FmxPkgSliceBoun
 // ============================================================================
 
 @no_recursion
-export "C" fn fermix_fmxpkg_self_test() -> i64 {
+export "C" fn fermix_fmxpkg_self_test() -> i64
+    where static requires(FMXOSIM_MAGIC_LO == 0x4F584D46), requires(FMXOSIM_MAGIC_HI == 0x004D4953), requires(FMXPKG_HEADER_SIZE == 32), requires(FMXPKG_TOC_ENTRY_SIZE == 64)
+{
     // Construct a deterministic 2-entry FMXOSIM v1 binary (184 bytes, 8-byte aligned):
     //   Header:  32 bytes (0..32)
     //   TOC:     2 * 64 = 128 bytes (32..160), pre-sorted lexicographically:
@@ -900,11 +874,8 @@ export "C" fn fermix_fmxpkg_self_test() -> i64 {
 
     // 2. O(log N) lookup "fonts/zh16.bin" and verify 8-byte aligned zero-copy slice bounds
     var q_font: [u8; 14] = @zeroed();
-    var fi: i64 = 0;
-    loop(max = 14) {
-        if fi >= 14 { break; }
+    for fi in 0..14 {
         q_font[fi] = pkg[112 + fi];
-        fi = fi + 1;
     }
     let b_font = fmxpkg_read_slice_bounds(pkg, q_font);
     match b_font.err {
@@ -920,11 +891,8 @@ export "C" fn fermix_fmxpkg_self_test() -> i64 {
 
     // 3. O(log N) lookup "encodings/cp936.tbl"
     var q_enc: [u8; 19] = @zeroed();
-    var ei: i64 = 0;
-    loop(max = 19) {
-        if ei >= 19 { break; }
+    for ei in 0..19 {
         q_enc[ei] = pkg[48 + ei];
-        ei = ei + 1;
     }
     let b_enc = fmxpkg_read_slice_bounds(pkg, q_enc);
     match b_enc.err {
@@ -940,11 +908,8 @@ export "C" fn fermix_fmxpkg_self_test() -> i64 {
 
     // 4. Reject missing path ("fonts/zh16.bi")
     var q_miss: [u8; 13] = @zeroed();
-    var mi: i64 = 0;
-    loop(max = 13) {
-        if mi >= 13 { break; }
+    for mi in 0..13 {
         q_miss[mi] = pkg[112 + mi];
-        mi = mi + 1;
     }
     let b_miss = fmxpkg_read_slice_bounds(pkg, q_miss);
     match b_miss.err {
@@ -1033,11 +998,8 @@ export "C" fn fermix_fmxpkg_self_test() -> i64 {
 
     // 12. Explicitly reject legacy bare-metal FMXPKG1\0 (32B header / 64B TOC)
     var legacy_bare: [u8; 184] = @zeroed();
-    var li: u32 = 0;
-    loop(max = 184) {
-        if li >= 184 { break; }
+    for li in 0..184 {
         legacy_bare[li] = pkg[li];
-        li = li + 1;
     }
     legacy_bare[3] = 0x50; legacy_bare[4] = 0x4B; legacy_bare[5] = 0x47; legacy_bare[6] = 0x31;
     var acc_leg = fmx_crc32_update_range(0xFFFFFFFF, legacy_bare, 0, 28);

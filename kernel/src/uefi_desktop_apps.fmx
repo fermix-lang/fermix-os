@@ -113,13 +113,11 @@ export "C" fn fermix_desktop_render_window_chrome(
     var xfg = MINT_TEXT_MUTED;
     if focused != 0 { cls_bg = MINT_ACCENT_GREEN; xfg = 0x1E1E1E; }
     fill_circle(inout ctx, inout fb, cls_cx, cls_cy, r, cls_bg);
-    var d = -3 * sc;
-    let d_end = 3 * sc;
-    loop(max = 32) {
-        if d > d_end { break; }
+    let d_start = -3 * sc;
+    let d_stop = 3 * sc + 1;
+    for d in d_start..d_stop {
         fill_rect(inout ctx, inout fb, cls_cx + d, cls_cy + d, 2 * sc, 2 * sc, xfg);
         fill_rect(inout ctx, inout fb, cls_cx + d, cls_cy - d, 2 * sc, 2 * sc, xfg);
-        d = d + 1;
     }
 
     let saved_x1 = ctx.clip_x1;
@@ -143,7 +141,9 @@ export "C" fn fermix_desktop_render_term_client(
     line_len: [i64],
     line_kind: [u8],
     input_buf: [u8],
-) {
+)
+where static requires(TERM_HISTORY_LINES == 64), requires(TERM_MAX_COLS == 128)
+{
     let sc = ctx.scale;
     let cx0 = snap.win_x + sc;
     let cy0 = snap.win_y + snap.titlebar_h;
@@ -169,9 +169,9 @@ export "C" fn fermix_desktop_render_term_client(
     if end_line > max_lines { start_line = end_line - max_lines; }
     var ty = cy0 + pad_y;
 
-    var li = start_line;
-    loop(max = 32) {
-        if li >= end_line { break; }
+    var line_lim = end_line;
+    if line_lim - start_line > 32 { line_lim = start_line + 32; }
+    for li in start_line..line_lim {
         let rslot = (snap.ring_head + li) % TERM_HISTORY_LINES;
         if rslot >= 0 && rslot < (line_len.len as i64) && rslot < (line_kind.len as i64) {
             var llen = line_len[rslot];
@@ -185,12 +185,11 @@ export "C" fn fermix_desktop_render_term_client(
             let _xl = draw_utf8(inout ctx, inout fb, aa_blob, cx0 + pad_x, ty, lbuf, llen, term_kind_color(line_kind[rslot]), sc);
             ty = ty + line_h;
         }
-        li = li + 1;
     }
 
     let py = cy1 - line_h - 6 * sc;
     // "fermix@cap:~$ "
-    let prompt: [u8; 14] = [102, 101, 114, 109, 105, 120, 64, 99, 97, 112, 58, 126, 36, 32];
+    let prompt: [u8; 14] = b"fermix@cap:~$ ";
     var px = draw_utf8(inout ctx, inout fb, aa_blob, cx0 + pad_x, py, prompt, 14, MINT_ACCENT_BRIGHT, sc);
     var ilen = snap.input_len;
     if ilen < 0 { ilen = 0; }
@@ -268,9 +267,7 @@ export "C" fn fermix_desktop_render_mon_client(
     let col_w = (inner_w - col_gap) / 2;
     let row_step = 26 * sc;
 
-    var c: i64 = 0;
-    loop(max = 8) {
-        if c >= ncpus { break; }
+    for c in 0..ncpus {
         let bx = tx + (c % 2) * (col_w + col_gap);
         let by = ty + (c / 2) * row_step;
         let ctype = snap.core_types[c];
@@ -307,7 +304,6 @@ export "C" fn fermix_desktop_render_mon_client(
         if fw > 0 {
             fill_rounded_rect(inout ctx, inout fb, bx, bar_y, fw, 6 * sc, 2 * sc, bar_col);
         }
-        c = c + 1;
     }
 
     let rows = (ncpus + 1) / 2;
@@ -405,16 +401,16 @@ export "C" fn fermix_desktop_render_mon_client(
 @no_recursion
 export "C" fn fermix_desktop_set_fm_preview(inout ctx: DesktopCtx, text: [u8]) {
     var n = text.len as i64;
+    if n < 0 { n = 0; }
     if n > 158 { n = 158; }
-    var i: i64 = 0;
-    loop(max = 158) {
-        if i >= n { break; }
+    var written: i64 = 0;
+    for i in 0..n {
         let ch = text[i];
         if ch == 0 { break; }
         ctx.fm_preview[i] = ch;
-        i = i + 1;
+        written = i + 1;
     }
-    ctx.fm_preview_len = i;
+    ctx.fm_preview_len = written;
 }
 
 @no_recursion
@@ -486,9 +482,9 @@ export "C" fn fermix_desktop_render_files_client(
     let _xh = draw_utf8(inout ctx, inout fb, aa_blob, cx0 + 10 * sc, body_y + 8 * sc, cap_hdr, 12, MINT_TEXT_MUTED, sc);
 
     var srow: i64 = 0;
-    var c: i64 = 0;
-    loop(max = 8) {
-        if c >= 8 || c >= (cap_in_use.len as i64) { break; }
+    var cap_lim = 8;
+    if (cap_in_use.len as i64) < cap_lim { cap_lim = cap_in_use.len as i64; }
+    for c in 0..cap_lim {
         if cap_in_use[c] != 0 {
             let sy = body_y + 30 * sc + srow * 28 * sc;
             if snap.active_cap_slot == c {
@@ -509,7 +505,6 @@ export "C" fn fermix_desktop_render_files_client(
             let _xc = draw_utf8(inout ctx, inout fb, aa_blob, cx0 + 14 * sc, sy + 3 * sc, clbl, clen, ccol, sc);
             srow = srow + 1;
         }
-        c = c + 1;
     }
 
     // Right Confined File List
@@ -517,9 +512,11 @@ export "C" fn fermix_desktop_render_files_client(
     let rw = (cx1 - rx) - 10 * sc;
     let ry = body_y + 8 * sc;
 
-    var fi: i64 = 0;
-    loop(max = 6) {
-        if fi >= snap.visible_count || fi >= 6 || fi >= (visible_slots.len as i64) { break; }
+    var file_lim = snap.visible_count;
+    if file_lim < 0 { file_lim = 0; }
+    if file_lim > 6 { file_lim = 6; }
+    if (visible_slots.len as i64) < file_lim { file_lim = visible_slots.len as i64; }
+    for fi in 0..file_lim {
         let fslot = visible_slots[fi];
         if fslot >= 0 && fslot < (file_in_use.len as i64) && file_in_use[fslot] != 0 {
             var fname: [u8; 32] = @zeroed();
@@ -542,7 +539,6 @@ export "C" fn fermix_desktop_render_files_client(
             fill_rect(inout ctx, inout fb, rx + 11 * sc, iy + 13 * sc, 5 * sc, 2 * sc, MINT_TEXT_SECONDARY);
             let _xf = draw_utf8(inout ctx, inout fb, aa_blob, rx + 28 * sc, iy + 4 * sc, fname, nlen, MINT_TEXT_PRIMARY, sc);
         }
-        fi = fi + 1;
     }
 
     // Bottom File Preview Pane
@@ -574,14 +570,14 @@ export "C" fn fermix_desktop_render_files_client(
                 split = sp;
             }
         }
+        var k1_lim = split;
+        if k1_lim < 0 { k1_lim = 0; }
+        if k1_lim > 64 { k1_lim = 64; }
         var line1: [u8; 64] = @zeroed();
-        var k1: i64 = 0;
-        loop(max = 64) {
-            if k1 >= split || k1 >= 64 { break; }
+        for k1 in 0..k1_lim {
             line1[k1] = ctx.fm_preview[k1];
-            k1 = k1 + 1;
         }
-        let _xl1 = draw_utf8(inout ctx, inout fb, aa_blob, rx + 10 * sc, prev_y + 26 * sc, line1, k1, MINT_TEXT_PRIMARY, sc);
+        let _xl1 = draw_utf8(inout ctx, inout fb, aa_blob, rx + 10 * sc, prev_y + 26 * sc, line1, k1_lim, MINT_TEXT_PRIMARY, sc);
 
         if split < plen {
             var s2 = split;
@@ -589,14 +585,14 @@ export "C" fn fermix_desktop_render_files_client(
                 if s2 >= plen || ctx.fm_preview[s2] != 32 { break; }
                 s2 = s2 + 1;
             }
+            var k2_lim = plen - s2;
+            if k2_lim < 0 { k2_lim = 0; }
+            if k2_lim > 112 { k2_lim = 112; }
             var line2: [u8; 112] = @zeroed();
-            var k2: i64 = 0;
-            loop(max = 112) {
-                if s2 + k2 >= plen || k2 >= 112 { break; }
+            for k2 in 0..k2_lim {
                 line2[k2] = ctx.fm_preview[s2 + k2];
-                k2 = k2 + 1;
             }
-            let _xl2 = draw_utf8(inout ctx, inout fb, aa_blob, rx + 10 * sc, prev_y + 46 * sc, line2, k2, MINT_TEXT_SECONDARY, sc);
+            let _xl2 = draw_utf8(inout ctx, inout fb, aa_blob, rx + 10 * sc, prev_y + 46 * sc, line2, k2_lim, MINT_TEXT_SECONDARY, sc);
         }
     }
 }

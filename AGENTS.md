@@ -25,7 +25,7 @@ python3 scripts/build_and_boot_qemu.py
 python3 scripts/build_uefi_iso.py --boot-test
 ```
 
-## 3. 组织级圆桌治理与 4 通道 Trae 云端认领协议
+## 3. 组织级圆桌治理与 Trae 云端入口
 
 - **Doc Tavern 圆桌评审**：架构演进、治理文档与跨仓契约改动遵循组织级圆桌协议 [fermix-lang/.github/governance/doc-tavern/README.md](https://github.com/fermix-lang/.github/blob/main/governance/doc-tavern/README.md)。
-- **4 通道 Trae 云端认领**：无人值守 Agent 仅可认领带 `agent:ready` 标签的 Issue（严禁认领或越权改动 `human:architecture` 议题）；开工前先加贴专属通道标签 `lane:agent-1..4` 与 `status:in-progress` 防止并发冲突；若任务不依赖自举种子编译，优先使用 `track:no-seed` 通道；本地受 `.trae/hooks.json` 与 `scripts/trae_hook_guard.py` 机械守护。
+- **Trae 云端会话按需指针**：若当前运行在 Trae 云端环境，开工前请先读取 [`docs/TRAE_CLOUD.md`](docs/TRAE_CLOUD.md)（4 通道认领、连续排队、受保护路径边界与云端双层约束；本地桌面端钩子仍保留在 `scripts/trae_hook_guard.py`，云端不执行本地 IDE 钩子）。

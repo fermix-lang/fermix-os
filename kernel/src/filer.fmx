@@ -66,6 +66,22 @@ const FILER_ERR_TOO_LARGE: i64 = -10;
 const FILER_ERR_NO_SELECTION: i64 = -11;
 const FILER_ERR_AMPLIFY: i64 = -12;
 
+enum FilerCapKind {
+    None = 0,
+    Dir = 1,
+}
+
+enum FilerRightBit {
+    Read = 0,
+    Write = 1,
+    Delegate = 3,
+}
+
+enum FilerFlagBit {
+    ReadOnly = 0,
+    ImmutableAssets = 1,
+}
+
 // Two-pane Thunar-style window geometry (toolbar + capability sidebar + file list).
 pub resilient struct FilerLayout {
     win_x: i64,
@@ -101,6 +117,26 @@ pub resilient struct FilerPathBuf {
 pub resilient struct FilerTextBuf {
     bytes: [u8; 128],
     len: i64,
+}
+
+fn load_text_lit(inout buf: FilerTextBuf, lit: [u8]) -> i64
+    where requires(lit.len <= 128)
+{
+    for i in 0..lit.len {
+        buf.bytes[i] = lit[i];
+    }
+    buf.len = lit.len as i64;
+    return buf.len;
+}
+
+fn load_path_lit(inout buf: FilerPathBuf, lit: [u8]) -> i64
+    where requires(lit.len <= FILER_NAME_MAX)
+{
+    for i in 0..lit.len {
+        buf.bytes[i] = lit[i];
+    }
+    buf.len = lit.len as i64;
+    return buf.len;
 }
 
 // Pure-Fermix capability graphical file manager state.
@@ -154,7 +190,9 @@ export "C" fn fermix_filer_compute_layout(
     win_w: i64,
     win_h: i64,
     scale: i64,
-) -> i64 {
+) -> i64
+    where static requires(FILER_TOOLBAR_H_LOGICAL == 32), requires(FILER_SIDEBAR_W_LOGICAL == 140), requires(FILER_ROW_H_LOGICAL == 24)
+{
     var sc = scale;
     if sc <= 0 {
         if win_w >= 1200 && win_h >= 720 {
@@ -205,7 +243,9 @@ export "C" fn fermix_filer_init(
     win_w: i64,
     win_h: i64,
     scale: i64,
-) -> i64 {
+) -> i64
+    where static requires(FILER_MAX_CAPS == 8), requires(FILER_CAP_NAME_MAX == 16), requires(FILER_MAX_FILES == 16)
+{
     let rc = f.layout.inout.compute_layout(win_x, win_y, win_w, win_h, scale);
     if rc != FILER_OK {
         return rc;
@@ -225,11 +265,7 @@ export "C" fn fermix_filer_init(
     f.ops_denied = 0;
     f.dirty = 1;
 
-    var c: i64 = 0;
-    loop(max = 8) {
-        if c >= FILER_MAX_CAPS {
-            break;
-        }
+    for c in 0..FILER_MAX_CAPS {
         f.cap_in_use[c] = 0;
         f.cap_kind[c] = FILER_CAP_KIND_NONE;
         f.cap_dir_id[c] = 0;
@@ -238,29 +274,18 @@ export "C" fn fermix_filer_init(
         f.cap_flags[c] = FILER_FLAG_NONE;
         f.cap_name_len[c] = 0;
         f.nav_history[c] = -1;
-        c = c + 1;
     }
 
-    var cn: i64 = 0;
-    loop(max = 128) {
-        if cn >= 128 {
-            break;
-        }
+    for cn in 0..128 {
         f.cap_names[cn] = 0;
-        cn = cn + 1;
     }
 
-    var fi: i64 = 0;
-    loop(max = 16) {
-        if fi >= FILER_MAX_FILES {
-            break;
-        }
+    for fi in 0..FILER_MAX_FILES {
         f.visible_file_slots[fi] = -1;
         f.file_in_use[fi] = 0;
         f.file_dir_id[fi] = 0;
         f.file_size[fi] = 0;
         f.file_name_len[fi] = 0;
-        fi = fi + 1;
     }
 
     return FILER_OK;
@@ -268,7 +293,9 @@ export "C" fn fermix_filer_init(
 
 // Physically enforces DirCap path confinement (zero ambient root `/`, zero `..` traversal).
 @no_recursion
-export "C" fn fermix_filer_path_is_confined(inout p: FilerPathBuf) -> i64 {
+export "C" fn fermix_filer_path_is_confined(inout p: FilerPathBuf) -> i64
+    where static requires(FILER_NAME_MAX == 32)
+{
     let len = p.len;
     if len <= 0 || len > FILER_NAME_MAX {
         return FILER_ERR_PATH_ESCAPE;
@@ -282,11 +309,7 @@ export "C" fn fermix_filer_path_is_confined(inout p: FilerPathBuf) -> i64 {
         return FILER_ERR_PATH_ESCAPE;
     }
     var seg_start: i64 = 0;
-    var i: i64 = 0;
-    loop(max = 32) {
-        if i >= len {
-            break;
-        }
+    for i in 0..len {
         let ch = p.bytes[i];
         if ch < 32 || ch == 92 {
             // Control chars and '\' forbidden in confined POSIX relative path
@@ -305,7 +328,6 @@ export "C" fn fermix_filer_path_is_confined(inout p: FilerPathBuf) -> i64 {
             }
             seg_start = i + 1;
         }
-        i = i + 1;
     }
     let final_len = len - seg_start;
     if final_len == 0 {
@@ -321,16 +343,13 @@ export "C" fn fermix_filer_path_is_confined(inout p: FilerPathBuf) -> i64 {
 }
 
 @no_recursion
-fn find_free_cap_slot(inout f: FilerState) -> i64 {
-    var i: i64 = 0;
-    loop(max = 8) {
-        if i >= FILER_MAX_CAPS {
-            break;
-        }
+fn find_free_cap_slot(inout f: FilerState) -> i64
+    where static requires(FILER_MAX_CAPS == 8)
+{
+    for i in 0..FILER_MAX_CAPS {
         if f.cap_in_use[i] == 0 {
             return i;
         }
-        i = i + 1;
     }
     return -1;
 }
@@ -341,7 +360,9 @@ fn validate_cap_handle(
     cap_slot: i64,
     handle_gen: u32,
     req_rights: u32,
-) -> i64 {
+) -> i64
+    where static requires(FILER_MAX_CAPS == 8)
+{
     if cap_slot < 0 || cap_slot >= FILER_MAX_CAPS {
         return FILER_ERR_BAD_CAP;
     }
@@ -352,23 +373,28 @@ fn validate_cap_handle(
         return FILER_ERR_BAD_CAP;
     }
     // Layer 2 (kernel-level) immutable read-only enforcement for `@docs:ro` & `@assets`
-    if (req_rights & FILER_RIGHT_WRITE) != 0 {
-        let fl = f.cap_flags[cap_slot];
-        if (fl & (FILER_FLAG_READ_ONLY | FILER_FLAG_IMMUTABLE_ASSETS)) != 0 {
+    let have_bits: BitSet[FilerRightBit, u32] = BitSet.[FilerRightBit, u32].from_raw(f.cap_rights[cap_slot]);
+    let need_bits: BitSet[FilerRightBit, u32] = BitSet.[FilerRightBit, u32].from_raw(req_rights);
+    if need_bits.contains(FilerRightBit.Write) {
+        let fl_bits: BitSet[FilerFlagBit, u32] = BitSet.[FilerFlagBit, u32].from_raw(f.cap_flags[cap_slot]);
+        if fl_bits.contains(FilerFlagBit.ReadOnly) || fl_bits.contains(FilerFlagBit.ImmutableAssets) {
             return FILER_ERR_READ_ONLY;
         }
-        if (f.cap_rights[cap_slot] & FILER_RIGHT_WRITE) == 0 {
+        if !have_bits.contains(FilerRightBit.Write) {
             return FILER_ERR_READ_ONLY;
         }
     }
-    if (f.cap_rights[cap_slot] & req_rights) != req_rights {
+    let missing: BitSet[FilerRightBit, u32] = need_bits.diff(have_bits);
+    if !missing.is_empty() {
         return FILER_ERR_CAP_DENIED;
     }
     return FILER_OK;
 }
 
 @no_recursion
-fn sync_ui_action_state(inout f: FilerState) {
+fn sync_ui_action_state(inout f: FilerState)
+    where static requires(FILER_MAX_CAPS == 8)
+{
     let slot = f.active_cap_slot;
     if slot < 0 || slot >= FILER_MAX_CAPS || f.cap_in_use[slot] == 0 {
         f.ui_can_read = 0;
@@ -377,15 +403,16 @@ fn sync_ui_action_state(inout f: FilerState) {
         f.ui_can_delete = 0;
         return;
     }
-    let rights = f.cap_rights[slot];
-    let fl = f.cap_flags[slot];
-    if (rights & FILER_RIGHT_READ) != 0 {
+    let rights_bits: BitSet[FilerRightBit, u32] = BitSet.[FilerRightBit, u32].from_raw(f.cap_rights[slot]);
+    let fl_bits: BitSet[FilerFlagBit, u32] = BitSet.[FilerFlagBit, u32].from_raw(f.cap_flags[slot]);
+    if rights_bits.contains(FilerRightBit.Read) {
         f.ui_can_read = 1;
     } else {
         f.ui_can_read = 0;
     }
-    let is_ro = ((fl & (FILER_FLAG_READ_ONLY | FILER_FLAG_IMMUTABLE_ASSETS)) != 0)
-        || ((rights & FILER_RIGHT_WRITE) == 0);
+    let is_ro = fl_bits.contains(FilerFlagBit.ReadOnly)
+        || fl_bits.contains(FilerFlagBit.ImmutableAssets)
+        || !rights_bits.contains(FilerRightBit.Write);
     if is_ro {
         f.ui_can_write = 0;
         f.ui_can_create = 0;
@@ -398,15 +425,12 @@ fn sync_ui_action_state(inout f: FilerState) {
 }
 
 @no_recursion
-fn refresh_visible_listing(inout f: FilerState) -> i64 {
+fn refresh_visible_listing(inout f: FilerState) -> i64
+    where static requires(FILER_MAX_FILES == 16), requires(FILER_MAX_CAPS == 8)
+{
     f.visible_count = 0;
-    var k: i64 = 0;
-    loop(max = 16) {
-        if k >= FILER_MAX_FILES {
-            break;
-        }
+    for k in 0..FILER_MAX_FILES {
         f.visible_file_slots[k] = -1;
-        k = k + 1;
     }
 
     let slot = f.active_cap_slot;
@@ -414,23 +438,19 @@ fn refresh_visible_listing(inout f: FilerState) -> i64 {
         f.selected_idx = -1;
         return 0;
     }
-    if (f.cap_rights[slot] & FILER_RIGHT_READ) == 0 {
+    let rights_bits: BitSet[FilerRightBit, u32] = BitSet.[FilerRightBit, u32].from_raw(f.cap_rights[slot]);
+    if !rights_bits.contains(FilerRightBit.Read) {
         f.selected_idx = -1;
         return 0;
     }
 
     let target_dir = f.cap_dir_id[slot];
     var count: i64 = 0;
-    var i: i64 = 0;
-    loop(max = 16) {
-        if i >= FILER_MAX_FILES {
-            break;
-        }
+    for i in 0..FILER_MAX_FILES {
         if f.file_in_use[i] != 0 && f.file_dir_id[i] == target_dir {
             f.visible_file_slots[count] = i;
-            count = count + 1;
+            count += 1;
         }
-        i = i + 1;
     }
     f.visible_count = count;
     if count == 0 {
@@ -451,18 +471,20 @@ export "C" fn fermix_filer_mount_cap(
     dir_id: u32,
     rights: u32,
     flags: u32,
-) -> i64 {
+) -> i64
+    where static requires(FILER_CAP_NAME_MAX == 16), requires(FILER_MAX_CAPS == 8)
+{
     if name.len < 2 || name.len > FILER_CAP_NAME_MAX || dir_id == 0 {
         return FILER_ERR_BAD_CAP;
     }
     // Reject ambient root '/' (ASCII 47)
     if name.bytes[0] == 47 {
-        f.ops_denied = f.ops_denied + 1;
+        f.ops_denied += 1;
         return FILER_ERR_NO_AMBIENT_ROOT;
     }
     // Every sidebar handle must be an explicit '@' capability handle (ASCII 64)
     if name.bytes[0] != 64 {
-        f.ops_denied = f.ops_denied + 1;
+        f.ops_denied += 1;
         return FILER_ERR_BAD_CAP;
     }
 
@@ -472,13 +494,18 @@ export "C" fn fermix_filer_mount_cap(
     }
 
     // Strip WRITE right whenever READ_ONLY or IMMUTABLE_ASSETS is declared.
+    let in_flags: BitSet[FilerFlagBit, u32] = BitSet.[FilerFlagBit, u32].from_raw(flags);
+    let in_rights: BitSet[FilerRightBit, u32] = BitSet.[FilerRightBit, u32].from_raw(rights);
+    let ro_bits: BitSet[FilerFlagBit, u32] = in_flags.with(FilerFlagBit.ReadOnly);
+    let declared_ro = in_flags.contains(FilerFlagBit.ReadOnly) || in_flags.contains(FilerFlagBit.ImmutableAssets);
     var eff_rights = rights;
     var eff_flags = flags;
-    if (eff_flags & (FILER_FLAG_READ_ONLY | FILER_FLAG_IMMUTABLE_ASSETS)) != 0 {
-        eff_rights = eff_rights & (~FILER_RIGHT_WRITE);
-        eff_flags = eff_flags | FILER_FLAG_READ_ONLY;
-    } else if (eff_rights & FILER_RIGHT_WRITE) == 0 {
-        eff_flags = eff_flags | FILER_FLAG_READ_ONLY;
+    if declared_ro {
+        let stripped: BitSet[FilerRightBit, u32] = in_rights.without(FilerRightBit.Write);
+        eff_rights = stripped.raw();
+        eff_flags = ro_bits.raw();
+    } else if !in_rights.contains(FilerRightBit.Write) {
+        eff_flags = ro_bits.raw();
     }
 
     f.cap_in_use[slot] = 1;
@@ -489,20 +516,15 @@ export "C" fn fermix_filer_mount_cap(
     f.cap_name_len[slot] = name.len;
 
     let base = slot * FILER_CAP_NAME_MAX;
-    var i: i64 = 0;
-    loop(max = 16) {
-        if i >= FILER_CAP_NAME_MAX {
-            break;
-        }
+    for i in 0..FILER_CAP_NAME_MAX {
         if i < name.len {
             f.cap_names[base + i] = name.bytes[i];
         } else {
             f.cap_names[base + i] = 0;
         }
-        i = i + 1;
     }
 
-    f.cap_count = f.cap_count + 1;
+    f.cap_count += 1;
     f.dirty = 1;
     return slot;
 }
@@ -515,21 +537,27 @@ export "C" fn fermix_filer_attenuate_cap(
     parent_gen: u32,
     inout new_name: FilerTextBuf,
     new_rights: u32,
-) -> i64 {
+) -> i64
+    where static requires(FILER_MAX_CAPS == 8), requires(FILER_CAP_NAME_MAX == 16)
+{
     if parent_slot < 0 || parent_slot >= FILER_MAX_CAPS {
         return FILER_ERR_BAD_CAP;
     }
     if f.cap_in_use[parent_slot] == 0 || f.cap_gen[parent_slot] != parent_gen {
         return FILER_ERR_REVOKED;
     }
-    let parent_r = f.cap_rights[parent_slot];
-    if (new_rights & parent_r) != new_rights {
-        f.ops_denied = f.ops_denied + 1;
+    let parent_bits: BitSet[FilerRightBit, u32] = BitSet.[FilerRightBit, u32].from_raw(f.cap_rights[parent_slot]);
+    let new_bits: BitSet[FilerRightBit, u32] = BitSet.[FilerRightBit, u32].from_raw(new_rights);
+    let extra: BitSet[FilerRightBit, u32] = new_bits.diff(parent_bits);
+    if !extra.is_empty() {
+        f.ops_denied += 1;
         return FILER_ERR_AMPLIFY;
     }
-    var child_flags = f.cap_flags[parent_slot];
-    if (new_rights & FILER_RIGHT_WRITE) == 0 {
-        child_flags = child_flags | FILER_FLAG_READ_ONLY;
+    let parent_fl: BitSet[FilerFlagBit, u32] = BitSet.[FilerFlagBit, u32].from_raw(f.cap_flags[parent_slot]);
+    let ro_bits: BitSet[FilerFlagBit, u32] = parent_fl.with(FilerFlagBit.ReadOnly);
+    var child_flags = parent_fl.raw();
+    if !new_bits.contains(FilerRightBit.Write) {
+        child_flags = ro_bits.raw();
     }
     let parent_dir_id = f.cap_dir_id[parent_slot];
     return f.inout.mount_cap(
@@ -541,7 +569,9 @@ export "C" fn fermix_filer_attenuate_cap(
 }
 
 @no_recursion
-export "C" fn fermix_filer_cap_gen(inout f: FilerState, cap_slot: i64) -> u32 {
+export "C" fn fermix_filer_cap_gen(inout f: FilerState, cap_slot: i64) -> u32
+    where static requires(FILER_MAX_CAPS == 8)
+{
     if cap_slot < 0 || cap_slot >= FILER_MAX_CAPS {
         return 0;
     }
@@ -550,7 +580,9 @@ export "C" fn fermix_filer_cap_gen(inout f: FilerState, cap_slot: i64) -> u32 {
 
 // O(1) generational revocation of a sidebar capability handle.
 @no_recursion
-export "C" fn fermix_filer_revoke_cap(inout f: FilerState, cap_slot: i64) -> i64 {
+export "C" fn fermix_filer_revoke_cap(inout f: FilerState, cap_slot: i64) -> i64
+    where static requires(FILER_MAX_CAPS == 8)
+{
     if cap_slot < 0 || cap_slot >= FILER_MAX_CAPS {
         return FILER_ERR_BAD_CAP;
     }
@@ -562,8 +594,8 @@ export "C" fn fermix_filer_revoke_cap(inout f: FilerState, cap_slot: i64) -> i64
     f.cap_dir_id[cap_slot] = 0;
     f.cap_rights[cap_slot] = 0;
     f.cap_flags[cap_slot] = FILER_FLAG_NONE;
-    f.cap_gen[cap_slot] = f.cap_gen[cap_slot] + 1;
-    f.cap_count = f.cap_count - 1;
+    f.cap_gen[cap_slot] += 1;
+    f.cap_count -= 1;
     if f.active_cap_slot == cap_slot {
         f.active_cap_slot = -1;
         f.inout.action_state();
@@ -575,7 +607,9 @@ export "C" fn fermix_filer_revoke_cap(inout f: FilerState, cap_slot: i64) -> i64
 
 // Layer 1 UI action state query: returns 1 iff active capability permits write/create/delete.
 @no_recursion
-export "C" fn filer_can_write(inout f: FilerState) -> i64 {
+export "C" fn filer_can_write(inout f: FilerState) -> i64
+    where static requires(FILER_MAX_CAPS == 8)
+{
     let slot = f.active_cap_slot;
     if slot < 0 || slot >= FILER_MAX_CAPS || f.cap_in_use[slot] == 0 {
         return 0;
@@ -583,11 +617,12 @@ export "C" fn filer_can_write(inout f: FilerState) -> i64 {
     if f.ui_can_write == 0 {
         return 0;
     }
-    let fl = f.cap_flags[slot];
-    if (fl & (FILER_FLAG_READ_ONLY | FILER_FLAG_IMMUTABLE_ASSETS)) != 0 {
+    let fl_bits: BitSet[FilerFlagBit, u32] = BitSet.[FilerFlagBit, u32].from_raw(f.cap_flags[slot]);
+    if fl_bits.contains(FilerFlagBit.ReadOnly) || fl_bits.contains(FilerFlagBit.ImmutableAssets) {
         return 0;
     }
-    if (f.cap_rights[slot] & FILER_RIGHT_WRITE) == 0 {
+    let rights_bits: BitSet[FilerRightBit, u32] = BitSet.[FilerRightBit, u32].from_raw(f.cap_rights[slot]);
+    if !rights_bits.contains(FilerRightBit.Write) {
         return 0;
     }
     return 1;
@@ -595,15 +630,17 @@ export "C" fn filer_can_write(inout f: FilerState) -> i64 {
 
 // Switch active capability handle in the sidebar and refresh UI action state + directory listing.
 @no_recursion
-export "C" fn fermix_filer_select_cap(inout f: FilerState, cap_slot: i64) -> i64 {
+export "C" fn fermix_filer_select_cap(inout f: FilerState, cap_slot: i64) -> i64
+    where static requires(FILER_MAX_CAPS == 8), requires(FILER_NAV_MAX == 8)
+{
     if cap_slot < 0 || cap_slot >= FILER_MAX_CAPS || f.cap_in_use[cap_slot] == 0 {
-        f.ops_denied = f.ops_denied + 1;
+        f.ops_denied += 1;
         return FILER_ERR_BAD_CAP;
     }
     if f.active_cap_slot >= 0 && f.active_cap_slot != cap_slot {
         if f.nav_history_count < FILER_NAV_MAX {
             f.nav_history[f.nav_history_count] = f.active_cap_slot;
-            f.nav_history_count = f.nav_history_count + 1;
+            f.nav_history_count += 1;
         }
     }
     f.active_cap_slot = cap_slot;
@@ -615,11 +652,13 @@ export "C" fn fermix_filer_select_cap(inout f: FilerState, cap_slot: i64) -> i64
 
 // Navigate back to previous sidebar capability handle.
 @no_recursion
-export "C" fn fermix_filer_nav_back(inout f: FilerState) -> i64 {
+export "C" fn fermix_filer_nav_back(inout f: FilerState) -> i64
+    where static requires(FILER_MAX_CAPS == 8), requires(FILER_NAV_MAX == 8)
+{
     if f.nav_history_count <= 0 {
         return FILER_ERR_NOT_FOUND;
     }
-    f.nav_history_count = f.nav_history_count - 1;
+    f.nav_history_count -= 1;
     let prev_slot = f.nav_history[f.nav_history_count];
     f.nav_history[f.nav_history_count] = -1;
     if prev_slot < 0 || prev_slot >= FILER_MAX_CAPS || f.cap_in_use[prev_slot] == 0 {
@@ -633,7 +672,9 @@ export "C" fn fermix_filer_nav_back(inout f: FilerState) -> i64 {
 }
 
 @no_recursion
-export "C" fn fermix_filer_select_item(inout f: FilerState, visible_idx: i64) -> i64 {
+export "C" fn fermix_filer_select_item(inout f: FilerState, visible_idx: i64) -> i64
+    where static requires(FILER_MAX_FILES == 16)
+{
     if visible_idx < 0 || visible_idx >= f.visible_count {
         return FILER_ERR_NO_SELECTION;
     }
@@ -643,52 +684,44 @@ export "C" fn fermix_filer_select_item(inout f: FilerState, visible_idx: i64) ->
 }
 
 @no_recursion
-fn file_name_matches(inout f: FilerState, file_slot: i64, inout p: FilerPathBuf) -> i64 {
+fn file_name_matches(inout f: FilerState, file_slot: i64, inout p: FilerPathBuf) -> i64
+    where requires(p.len <= FILER_NAME_MAX)
+{
     if f.file_name_len[file_slot] != p.len {
         return 0;
     }
     let base = file_slot * FILER_NAME_MAX;
-    var i: i64 = 0;
-    loop(max = 32) {
-        if i >= p.len {
-            break;
-        }
+    let plen = p.len;
+    for i in 0..plen {
         if f.file_names[base + i] != p.bytes[i] {
             return 0;
         }
-        i = i + 1;
     }
     return 1;
 }
 
 @no_recursion
-fn find_file_in_dir(inout f: FilerState, dir_id: u32, inout p: FilerPathBuf) -> i64 {
-    var i: i64 = 0;
-    loop(max = 16) {
-        if i >= FILER_MAX_FILES {
-            break;
-        }
+fn find_file_in_dir(inout f: FilerState, dir_id: u32, inout p: FilerPathBuf) -> i64
+    where static requires(FILER_MAX_FILES == 16)
+{
+    for i in 0..FILER_MAX_FILES {
         if f.file_in_use[i] != 0 && f.file_dir_id[i] == dir_id {
             if f.inout.name_matches(i, inout p) != 0 {
                 return i;
             }
         }
-        i = i + 1;
     }
     return -1;
 }
 
 @no_recursion
-fn find_free_file_slot(inout f: FilerState) -> i64 {
-    var i: i64 = 0;
-    loop(max = 16) {
-        if i >= FILER_MAX_FILES {
-            break;
-        }
+fn find_free_file_slot(inout f: FilerState) -> i64
+    where static requires(FILER_MAX_FILES == 16)
+{
+    for i in 0..FILER_MAX_FILES {
         if f.file_in_use[i] == 0 {
             return i;
         }
-        i = i + 1;
     }
     return -1;
 }
@@ -700,7 +733,9 @@ export "C" fn fermix_filer_seed_entry(
     dir_id: u32,
     inout rel_path: FilerPathBuf,
     inout payload: FilerTextBuf,
-) -> i64 {
+) -> i64
+    where static requires(FILER_MAX_FILES == 16), requires(FILER_NAME_MAX == 32), requires(FILER_DATA_MAX == 128)
+{
     if dir_id == 0 {
         return FILER_ERR_BAD_CAP;
     }
@@ -721,32 +756,22 @@ export "C" fn fermix_filer_seed_entry(
         f.file_dir_id[slot] = dir_id;
         f.file_name_len[slot] = rel_path.len;
         let nbase = slot * FILER_NAME_MAX;
-        var k: i64 = 0;
-        loop(max = 32) {
-            if k >= FILER_NAME_MAX {
-                break;
-            }
+        for k in 0..FILER_NAME_MAX {
             if k < rel_path.len {
                 f.file_names[nbase + k] = rel_path.bytes[k];
             } else {
                 f.file_names[nbase + k] = 0;
             }
-            k = k + 1;
         }
     }
     f.file_size[slot] = payload.len;
     let dbase = slot * FILER_DATA_MAX;
-    var d: i64 = 0;
-    loop(max = 128) {
-        if d >= FILER_DATA_MAX {
-            break;
-        }
+    for d in 0..FILER_DATA_MAX {
         if d < payload.len {
             f.file_data[dbase + d] = payload.bytes[d];
         } else {
             f.file_data[dbase + d] = 0;
         }
-        d = d + 1;
     }
     if f.active_cap_slot >= 0 && f.cap_dir_id[f.active_cap_slot] == dir_id {
         f.inout.visible_listing();
@@ -761,26 +786,24 @@ export "C" fn fermix_filer_list_dir(
     cap_slot: i64,
     handle_gen: u32,
     inout out: FilerTextBuf,
-) -> i64 {
+) -> i64
+    where static requires(FILER_MAX_FILES == 16), requires(FILER_NAME_MAX == 32), requires(FILER_DATA_MAX == 128)
+{
     out.len = 0;
     let auth = f.inout.handle(cap_slot, handle_gen, FILER_RIGHT_READ);
     if auth != FILER_OK {
-        f.ops_denied = f.ops_denied + 1;
+        f.ops_denied += 1;
         return auth;
     }
 
     let did = f.cap_dir_id[cap_slot];
     var count: i64 = 0;
     var pos: i64 = 0;
-    var i: i64 = 0;
-    loop(max = 16) {
-        if i >= FILER_MAX_FILES {
-            break;
-        }
+    for i in 0..FILER_MAX_FILES {
         if f.file_in_use[i] != 0 && f.file_dir_id[i] == did {
             if count > 0 && pos < FILER_DATA_MAX - 1 {
                 out.bytes[pos] = 32; // ' '
-                pos = pos + 1;
+                pos += 1;
             }
             let nlen = f.file_name_len[i];
             let nbase = i * FILER_NAME_MAX;
@@ -790,15 +813,14 @@ export "C" fn fermix_filer_list_dir(
                     break;
                 }
                 out.bytes[pos] = f.file_names[nbase + k];
-                pos = pos + 1;
-                k = k + 1;
+                pos += 1;
+                k += 1;
             }
-            count = count + 1;
+            count += 1;
         }
-        i = i + 1;
     }
     out.len = pos;
-    f.ops_ok = f.ops_ok + 1;
+    f.ops_ok += 1;
     return count;
 }
 
@@ -810,16 +832,18 @@ export "C" fn fermix_filer_open_file(
     handle_gen: u32,
     inout rel_path: FilerPathBuf,
     inout out: FilerTextBuf,
-) -> i64 {
+) -> i64
+    where static requires(FILER_MAX_CAPS == 8), requires(FILER_MAX_FILES == 16), requires(FILER_DATA_MAX == 128)
+{
     out.len = 0;
     let auth = f.inout.handle(cap_slot, handle_gen, FILER_RIGHT_READ);
     if auth != FILER_OK {
-        f.ops_denied = f.ops_denied + 1;
+        f.ops_denied += 1;
         return auth;
     }
     let path_rc = rel_path.inout.path_is_confined();
     if path_rc != FILER_OK {
-        f.ops_denied = f.ops_denied + 1;
+        f.ops_denied += 1;
         return path_rc;
     }
 
@@ -831,17 +855,16 @@ export "C" fn fermix_filer_open_file(
 
     let sz = f.file_size[slot];
     let dbase = slot * FILER_DATA_MAX;
-    var i: i64 = 0;
-    loop(max = 128) {
-        if i >= sz || i >= FILER_DATA_MAX {
-            break;
+    var copied: i64 = 0;
+    for i in 0..FILER_DATA_MAX {
+        if i < sz {
+            out.bytes[i] = f.file_data[dbase + i];
+            copied += 1;
         }
-        out.bytes[i] = f.file_data[dbase + i];
-        i = i + 1;
     }
-    out.len = i;
-    f.ops_ok = f.ops_ok + 1;
-    return i;
+    out.len = copied;
+    f.ops_ok += 1;
+    return copied;
 }
 
 // Open the currently selected file in the active sidebar capability handle.
@@ -849,11 +872,13 @@ export "C" fn fermix_filer_open_file(
 export "C" fn fermix_filer_open_selected(
     inout f: FilerState,
     inout out: FilerTextBuf,
-) -> i64 {
+) -> i64
+    where static requires(FILER_MAX_CAPS == 8), requires(FILER_MAX_FILES == 16), requires(FILER_DATA_MAX == 128)
+{
     out.len = 0;
     let cap_slot = f.active_cap_slot;
     if cap_slot < 0 || cap_slot >= FILER_MAX_CAPS || f.cap_in_use[cap_slot] == 0 {
-        f.ops_denied = f.ops_denied + 1;
+        f.ops_denied += 1;
         return FILER_ERR_BAD_CAP;
     }
     if f.selected_idx < 0 || f.selected_idx >= f.visible_count {
@@ -862,7 +887,7 @@ export "C" fn fermix_filer_open_selected(
     let gen = f.cap_gen[cap_slot];
     let auth = f.inout.handle(cap_slot, gen, FILER_RIGHT_READ);
     if auth != FILER_OK {
-        f.ops_denied = f.ops_denied + 1;
+        f.ops_denied += 1;
         return auth;
     }
     let file_slot = f.visible_file_slots[f.selected_idx];
@@ -871,17 +896,16 @@ export "C" fn fermix_filer_open_selected(
     }
     let sz = f.file_size[file_slot];
     let dbase = file_slot * FILER_DATA_MAX;
-    var i: i64 = 0;
-    loop(max = 128) {
-        if i >= sz || i >= FILER_DATA_MAX {
-            break;
+    var copied: i64 = 0;
+    for i in 0..FILER_DATA_MAX {
+        if i < sz {
+            out.bytes[i] = f.file_data[dbase + i];
+            copied += 1;
         }
-        out.bytes[i] = f.file_data[dbase + i];
-        i = i + 1;
     }
-    out.len = i;
-    f.ops_ok = f.ops_ok + 1;
-    return i;
+    out.len = copied;
+    f.ops_ok += 1;
+    return copied;
 }
 
 // Capability-checked file creation (kernel-level read-only enforcement).
@@ -891,22 +915,24 @@ export "C" fn fermix_filer_create_file(
     cap_slot: i64,
     handle_gen: u32,
     inout rel_path: FilerPathBuf,
-) -> i64 {
+) -> i64
+    where static requires(FILER_MAX_CAPS == 8), requires(FILER_MAX_FILES == 16), requires(FILER_NAME_MAX == 32), requires(FILER_DATA_MAX == 128)
+{
     let auth = f.inout.handle(cap_slot, handle_gen, FILER_RIGHT_WRITE);
     if auth != FILER_OK {
-        f.ops_denied = f.ops_denied + 1;
+        f.ops_denied += 1;
         return auth;
     }
     let path_rc = rel_path.inout.path_is_confined();
     if path_rc != FILER_OK {
-        f.ops_denied = f.ops_denied + 1;
+        f.ops_denied += 1;
         return path_rc;
     }
 
     let did = f.cap_dir_id[cap_slot];
     let existing = f.inout.in_dir(did, inout rel_path);
     if existing >= 0 {
-        f.ops_ok = f.ops_ok + 1;
+        f.ops_ok += 1;
         return existing;
     }
 
@@ -919,31 +945,21 @@ export "C" fn fermix_filer_create_file(
     f.file_size[slot] = 0;
     f.file_name_len[slot] = rel_path.len;
     let nbase = slot * FILER_NAME_MAX;
-    var k: i64 = 0;
-    loop(max = 32) {
-        if k >= FILER_NAME_MAX {
-            break;
-        }
+    for k in 0..FILER_NAME_MAX {
         if k < rel_path.len {
             f.file_names[nbase + k] = rel_path.bytes[k];
         } else {
             f.file_names[nbase + k] = 0;
         }
-        k = k + 1;
     }
     let dbase = slot * FILER_DATA_MAX;
-    var d: i64 = 0;
-    loop(max = 128) {
-        if d >= FILER_DATA_MAX {
-            break;
-        }
+    for d in 0..FILER_DATA_MAX {
         f.file_data[dbase + d] = 0;
-        d = d + 1;
     }
     if f.active_cap_slot >= 0 && f.cap_dir_id[f.active_cap_slot] == did {
         f.inout.visible_listing();
     }
-    f.ops_ok = f.ops_ok + 1;
+    f.ops_ok += 1;
     return slot;
 }
 
@@ -955,15 +971,17 @@ export "C" fn fermix_filer_write_file(
     handle_gen: u32,
     inout rel_path: FilerPathBuf,
     inout payload: FilerTextBuf,
-) -> i64 {
+) -> i64
+    where static requires(FILER_MAX_CAPS == 8), requires(FILER_MAX_FILES == 16), requires(FILER_NAME_MAX == 32), requires(FILER_DATA_MAX == 128)
+{
     let auth = f.inout.handle(cap_slot, handle_gen, FILER_RIGHT_WRITE);
     if auth != FILER_OK {
-        f.ops_denied = f.ops_denied + 1;
+        f.ops_denied += 1;
         return auth;
     }
     let path_rc = rel_path.inout.path_is_confined();
     if path_rc != FILER_OK {
-        f.ops_denied = f.ops_denied + 1;
+        f.ops_denied += 1;
         return path_rc;
     }
     if payload.len < 0 || payload.len > FILER_DATA_MAX {
@@ -977,17 +995,12 @@ export "C" fn fermix_filer_write_file(
 
     f.file_size[slot] = payload.len;
     let dbase = slot * FILER_DATA_MAX;
-    var i: i64 = 0;
-    loop(max = 128) {
-        if i >= FILER_DATA_MAX {
-            break;
-        }
+    for i in 0..FILER_DATA_MAX {
         if i < payload.len {
             f.file_data[dbase + i] = payload.bytes[i];
         } else {
             f.file_data[dbase + i] = 0;
         }
-        i = i + 1;
     }
     f.dirty = 1;
     return payload.len;
@@ -1000,15 +1013,17 @@ export "C" fn fermix_filer_delete_file(
     cap_slot: i64,
     handle_gen: u32,
     inout rel_path: FilerPathBuf,
-) -> i64 {
+) -> i64
+    where static requires(FILER_MAX_CAPS == 8), requires(FILER_MAX_FILES == 16), requires(FILER_NAME_MAX == 32), requires(FILER_DATA_MAX == 128)
+{
     let auth = f.inout.handle(cap_slot, handle_gen, FILER_RIGHT_WRITE);
     if auth != FILER_OK {
-        f.ops_denied = f.ops_denied + 1;
+        f.ops_denied += 1;
         return auth;
     }
     let path_rc = rel_path.inout.path_is_confined();
     if path_rc != FILER_OK {
-        f.ops_denied = f.ops_denied + 1;
+        f.ops_denied += 1;
         return path_rc;
     }
 
@@ -1023,35 +1038,27 @@ export "C" fn fermix_filer_delete_file(
     f.file_size[slot] = 0;
     f.file_name_len[slot] = 0;
     let nbase = slot * FILER_NAME_MAX;
-    var k: i64 = 0;
-    loop(max = 32) {
-        if k >= FILER_NAME_MAX {
-            break;
-        }
+    for k in 0..FILER_NAME_MAX {
         f.file_names[nbase + k] = 0;
-        k = k + 1;
     }
     let dbase = slot * FILER_DATA_MAX;
-    var d: i64 = 0;
-    loop(max = 128) {
-        if d >= FILER_DATA_MAX {
-            break;
-        }
+    for d in 0..FILER_DATA_MAX {
         f.file_data[dbase + d] = 0;
-        d = d + 1;
     }
 
     if f.active_cap_slot >= 0 && f.cap_dir_id[f.active_cap_slot] == did {
         f.inout.visible_listing();
     }
-    f.ops_ok = f.ops_ok + 1;
+    f.ops_ok += 1;
     return FILER_OK;
 }
 
 // Deterministic pointer hit-testing for toolbar actions, sidebar capabilities, and file rows.
 // Physically disables Create/Write/Delete toolbar actions when active capability is read-only.
 @no_recursion
-export "C" fn fermix_filer_hit_test(inout f: FilerState, px: i64, py: i64) -> i64 {
+export "C" fn fermix_filer_hit_test(inout f: FilerState, px: i64, py: i64) -> i64
+    where static requires(FILER_MAX_CAPS == 8), requires(FILER_MAX_FILES == 16)
+{
     if px < f.layout.win_x || px >= f.layout.win_x + f.layout.win_w {
         return FILER_HIT_NONE;
     }
@@ -1072,21 +1079,21 @@ export "C" fn fermix_filer_hit_test(inout f: FilerState, px: i64, py: i64) -> i6
             if f.inout.can_write() != 0 && f.ui_can_create != 0 {
                 return FILER_HIT_ACTION_CREATE;
             }
-            f.ops_denied = f.ops_denied + 1;
+            f.ops_denied += 1;
             return FILER_ERR_READ_ONLY;
         }
         if px >= f.layout.btn_write_x && px < f.layout.btn_write_x + bw {
             if f.inout.can_write() != 0 {
                 return FILER_HIT_ACTION_WRITE;
             }
-            f.ops_denied = f.ops_denied + 1;
+            f.ops_denied += 1;
             return FILER_ERR_READ_ONLY;
         }
         if px >= f.layout.btn_delete_x && px < f.layout.btn_delete_x + bw {
             if f.inout.can_write() != 0 && f.ui_can_delete != 0 {
                 return FILER_HIT_ACTION_DELETE;
             }
-            f.ops_denied = f.ops_denied + 1;
+            f.ops_denied += 1;
             return FILER_ERR_READ_ONLY;
         }
         return FILER_HIT_NONE;
@@ -1128,22 +1135,17 @@ export "C" fn fermix_filer_self_test() -> i64 {
     }
 
     // 1. Reject ambient root '/' mount
+    let lit_root: [u8; 2] = b"/r";
     var root_lbl: FilerTextBuf = @zeroed();
-    root_lbl.bytes[0] = 47; // '/'
-    root_lbl.bytes[1] = 114;
-    root_lbl.len = 2;
+    load_text_lit(inout root_lbl, lit_root);
     if fl.inout.mount_cap(inout root_lbl, 1, FILER_RIGHT_READ, FILER_FLAG_NONE) != FILER_ERR_NO_AMBIENT_ROOT {
         return -12;
     }
 
     // 2. Mount explicit sidebar capabilities: `@docs` (RW), `@docs:ro` (attenuated RO), `@tmp` (RW), `@assets` (immutable RO)
+    let lit_docs: [u8; 5] = b"@docs";
     var docs_lbl: FilerTextBuf = @zeroed();
-    docs_lbl.bytes[0] = 64;  // '@'
-    docs_lbl.bytes[1] = 100; // 'd'
-    docs_lbl.bytes[2] = 111; // 'o'
-    docs_lbl.bytes[3] = 99;  // 'c'
-    docs_lbl.bytes[4] = 115; // 's'
-    docs_lbl.len = 5;
+    load_text_lit(inout docs_lbl, lit_docs);
     let docs_slot = fl.inout.mount_cap(
         inout docs_lbl,
         FILER_DIR_DOCS,
@@ -1155,16 +1157,9 @@ export "C" fn fermix_filer_self_test() -> i64 {
     }
     let docs_gen = fl.inout.cap_gen(docs_slot);
 
+    let lit_docs_ro: [u8; 8] = b"@docs:ro";
     var docs_ro_lbl: FilerTextBuf = @zeroed();
-    docs_ro_lbl.bytes[0] = 64;  // '@'
-    docs_ro_lbl.bytes[1] = 100; // 'd'
-    docs_ro_lbl.bytes[2] = 111; // 'o'
-    docs_ro_lbl.bytes[3] = 99;  // 'c'
-    docs_ro_lbl.bytes[4] = 115; // 's'
-    docs_ro_lbl.bytes[5] = 58;  // ':'
-    docs_ro_lbl.bytes[6] = 114; // 'r'
-    docs_ro_lbl.bytes[7] = 111; // 'o'
-    docs_ro_lbl.len = 8;
+    load_text_lit(inout docs_ro_lbl, lit_docs_ro);
     // Monotonic attenuation from `@docs` -> `@docs:ro`
     let docs_ro_slot = fl.inout.attenuate_cap(
         docs_slot,
@@ -1187,12 +1182,9 @@ export "C" fn fermix_filer_self_test() -> i64 {
         return -15;
     }
 
+    let lit_tmp: [u8; 4] = b"@tmp";
     var tmp_lbl: FilerTextBuf = @zeroed();
-    tmp_lbl.bytes[0] = 64;  // '@'
-    tmp_lbl.bytes[1] = 116; // 't'
-    tmp_lbl.bytes[2] = 109; // 'm'
-    tmp_lbl.bytes[3] = 112; // 'p'
-    tmp_lbl.len = 4;
+    load_text_lit(inout tmp_lbl, lit_tmp);
     let tmp_slot = fl.inout.mount_cap(
         inout tmp_lbl,
         FILER_DIR_TMP,
@@ -1204,15 +1196,9 @@ export "C" fn fermix_filer_self_test() -> i64 {
     }
     let tmp_gen = fl.inout.cap_gen(tmp_slot);
 
+    let lit_assets: [u8; 7] = b"@assets";
     var assets_lbl: FilerTextBuf = @zeroed();
-    assets_lbl.bytes[0] = 64;  // '@'
-    assets_lbl.bytes[1] = 97;  // 'a'
-    assets_lbl.bytes[2] = 115; // 's'
-    assets_lbl.bytes[3] = 115; // 's'
-    assets_lbl.bytes[4] = 101; // 'e'
-    assets_lbl.bytes[5] = 116; // 't'
-    assets_lbl.bytes[6] = 115; // 's'
-    assets_lbl.len = 7;
+    load_text_lit(inout assets_lbl, lit_assets);
     // Even if WRITE bit were passed, IMMUTABLE_ASSETS strips it at mount time.
     let assets_slot = fl.inout.mount_cap(
         inout assets_lbl,
@@ -1229,31 +1215,29 @@ export "C" fn fermix_filer_self_test() -> i64 {
     }
 
     // 3. Seed initial `@docs/hello.txt` and `@assets/font.bin` + `@assets/zh16.bin`
+    let lit_hello: [u8; 9] = b"hello.txt";
     var p_hello: FilerPathBuf = @zeroed();
-    p_hello.bytes[0] = 104; p_hello.bytes[1] = 101; p_hello.bytes[2] = 108;
-    p_hello.bytes[3] = 108; p_hello.bytes[4] = 111; p_hello.bytes[5] = 46;
-    p_hello.bytes[6] = 116; p_hello.bytes[7] = 120; p_hello.bytes[8] = 116;
-    p_hello.len = 9;
+    load_path_lit(inout p_hello, lit_hello);
+    let lit_hi: [u8; 2] = b"HI";
     var hello_data: FilerTextBuf = @zeroed();
-    hello_data.bytes[0] = 72; hello_data.bytes[1] = 73; // "HI"
-    hello_data.len = 2;
+    load_text_lit(inout hello_data, lit_hi);
     if fl.inout.seed_entry(FILER_DIR_DOCS, inout p_hello, inout hello_data) < 0 {
         return -19;
     }
 
+    let lit_font: [u8; 4] = b"font";
     var p_font: FilerPathBuf = @zeroed();
-    p_font.bytes[0] = 102; p_font.bytes[1] = 111; p_font.bytes[2] = 110; p_font.bytes[3] = 116;
-    p_font.len = 4;
+    load_path_lit(inout p_font, lit_font);
+    let lit_fmx: [u8; 3] = b"FMX";
     var font_data: FilerTextBuf = @zeroed();
-    font_data.bytes[0] = 70; font_data.bytes[1] = 77; font_data.bytes[2] = 88; // "FMX"
-    font_data.len = 3;
+    load_text_lit(inout font_data, lit_fmx);
     if fl.inout.seed_entry(FILER_DIR_ASSETS, inout p_font, inout font_data) < 0 {
         return -20;
     }
 
+    let lit_zh16: [u8; 4] = b"zh16";
     var p_zh16: FilerPathBuf = @zeroed();
-    p_zh16.bytes[0] = 122; p_zh16.bytes[1] = 104; p_zh16.bytes[2] = 49; p_zh16.bytes[3] = 54;
-    p_zh16.len = 4;
+    load_path_lit(inout p_zh16, lit_zh16);
     if fl.inout.seed_entry(FILER_DIR_ASSETS, inout p_zh16, inout font_data) < 0 {
         return -21;
     }
@@ -1273,12 +1257,12 @@ export "C" fn fermix_filer_self_test() -> i64 {
         return -25;
     }
 
+    let lit_nt: [u8; 3] = b"n.t";
     var p_note: FilerPathBuf = @zeroed();
-    p_note.bytes[0] = 110; p_note.bytes[1] = 46; p_note.bytes[2] = 116; // "n.t"
-    p_note.len = 3;
+    load_path_lit(inout p_note, lit_nt);
+    let lit_ok: [u8; 3] = b"OK!";
     var note_data: FilerTextBuf = @zeroed();
-    note_data.bytes[0] = 79; note_data.bytes[1] = 75; note_data.bytes[2] = 33; // "OK!"
-    note_data.len = 3;
+    load_text_lit(inout note_data, lit_ok);
     if fl.inout.write_file(docs_slot, docs_gen, inout p_note, inout note_data) != 3 {
         return -26;
     }
@@ -1350,15 +1334,15 @@ export "C" fn fermix_filer_self_test() -> i64 {
     }
 
     // 7. Path traversal (`..`, `../x`) and ambient root (`/etc`) rejection
+    let lit_dotdot: [u8; 2] = b"..";
     var p_dotdot: FilerPathBuf = @zeroed();
-    p_dotdot.bytes[0] = 46; p_dotdot.bytes[1] = 46; // ".."
-    p_dotdot.len = 2;
+    load_path_lit(inout p_dotdot, lit_dotdot);
     if fl.inout.open_file(docs_slot, docs_gen, inout p_dotdot, inout rd_buf) != FILER_ERR_PATH_ESCAPE {
         return -45;
     }
+    let lit_etc: [u8; 4] = b"/etc";
     var p_etc: FilerPathBuf = @zeroed();
-    p_etc.bytes[0] = 47; p_etc.bytes[1] = 101; p_etc.bytes[2] = 116; p_etc.bytes[3] = 99; // "/etc"
-    p_etc.len = 4;
+    load_path_lit(inout p_etc, lit_etc);
     if fl.inout.open_file(docs_slot, docs_gen, inout p_etc, inout rd_buf) != FILER_ERR_NO_AMBIENT_ROOT {
         return -46;
     }
@@ -1370,9 +1354,9 @@ export "C" fn fermix_filer_self_test() -> i64 {
     if fl.inout.select_cap(tmp_slot) != 0 || fl.inout.can_write() != 1 {
         return -48;
     }
+    let lit_st: [u8; 3] = b"s.t";
     var p_tmp: FilerPathBuf = @zeroed();
-    p_tmp.bytes[0] = 115; p_tmp.bytes[1] = 46; p_tmp.bytes[2] = 116; // "s.t"
-    p_tmp.len = 3;
+    load_path_lit(inout p_tmp, lit_st);
     if fl.inout.create_file(tmp_slot, tmp_gen, inout p_tmp) < 0 {
         return -49;
     }

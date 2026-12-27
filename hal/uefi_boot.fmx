@@ -786,7 +786,6 @@ extern "C" fn uefi_read_cr3() -> u64;
 extern "C" fn uefi_cpuid(leaf: u32, subleaf: u32, out_a: usize, out_b: usize, out_c: usize, out_d: usize);
 extern "C" fn uefi_com1_init();
 extern "C" fn uefi_serial_putc(c: u8);
-extern "C" fn uefi_serial_puts(s: str);
 extern "C" fn uefi_serial_puts_addr(addr: usize);
 extern "C" fn uefi_serial_put_hex(v: u64);
 extern "C" fn uefi_serial_put_dec(v: u64);
@@ -1060,6 +1059,11 @@ static var g_mmap_buf: [u8; 32768] = @zeroed;
 fn str_addr(s: str) -> usize using (Mem) {
     let a: usize = raw(Mem) { @ptr_to_int(s) };
     return a;
+}
+
+fn uefi_serial_puts(s: str) using (Mem, FFI) {
+    let addr: usize = raw(Mem) { @ptr_to_int(s) };
+    uefi_serial_puts_addr(addr);
 }
 
 fn cstr_len_addr(addr: usize) -> usize using (FFI) where static requires(4096 == 0x1000) {

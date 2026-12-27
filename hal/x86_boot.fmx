@@ -259,13 +259,13 @@ extern "C" fn hal_percpu_get_exit() -> i64;
 extern "C" fn hal_percpu_set_exit(v: i64);
 extern "C" fn hal_serial_init();
 extern "C" fn hal_serial_putc(ch: u8);
-extern "C" fn hal_serial_puts(s: str);
+extern "C" fn fermix_os_serial_write(s_addr: usize);
 extern "C" fn hal_serial_write_hex64(val: u64);
 extern "C" fn hal_serial_write_hex8(val: u8);
 extern "C" fn hal_serial_write_i64(val: i64);
 extern "C" fn hal_serial_write_bytes(buf: usize, len: usize);
 extern "C" fn hal_qemu_debug_exit(code: u8);
-extern "C" fn fermix_os_panic(msg: str);
+extern "C" fn fermix_os_panic_addr(addr: usize);
 extern "C" fn hal_gdt_tss_init();
 extern "C" fn hal_idt_init();
 extern "C" fn hal_ap_gdt_tss_and_idt_init(ap_stack_top: u64, ap_ist1_top: u64, ap_syscall_stack_top: u64);
@@ -593,6 +593,16 @@ static var g_cap_test_gen: u32 = 0;
 static var g_cap_ap_pre_rc: i64 = -99;
 @align(8)
 static var g_cap_ap_post_rc: i64 = -99;
+
+fn hal_serial_puts(s: str) using (Mem, FFI) {
+    let addr: usize = raw(Mem) { @ptr_to_int(s) };
+    fermix_os_serial_write(addr);
+}
+
+fn fermix_os_panic(msg: str) using (Mem, FFI) {
+    let addr: usize = raw(Mem) { @ptr_to_int(msg) };
+    fermix_os_panic_addr(addr);
+}
 
 // ============================================================================
 // Byte / Little-Endian Helpers
@@ -1818,7 +1828,7 @@ fn init_and_verify_k8_ring3_and_caps() using (Mem, Asm, FFI) {
 // K9: FMX1 Resilient ABI Live Driver Hot-Upgrade
 // ============================================================================
 
-fn init_and_verify_k9_hot_upgrade() using (FFI) {
+fn init_and_verify_k9_hot_upgrade() using (Mem, FFI) {
     let rc: i64 = raw(FFI) { fermix_k9_hot_upgrade_self_test() };
     if rc != 0 {
         raw(FFI) {

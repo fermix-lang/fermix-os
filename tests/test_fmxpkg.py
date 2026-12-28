@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import struct
 import sys
 import tempfile
@@ -163,6 +165,26 @@ class FmxPkgTests(unittest.TestCase):
                 fmxpkg.main(["--verify", str(out_pkg), "--expected-sha256", bad_digest]),
                 1,
             )
+
+    def test_rejects_empty_expected_sha256_file_cleanly(self) -> None:
+        blob = fmxpkg.pack_entries({"a.bin": b"hello"})
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            out_pkg = td_path / "out.fmxpkg"
+            out_pkg.write_bytes(blob)
+            for name, content in (("empty.sha256", ""), ("blank.sha256", " \t\n\n")):
+                sidecar = td_path / name
+                sidecar.write_text(content, encoding="utf-8")
+                stderr = io.StringIO()
+                with contextlib.redirect_stderr(stderr):
+                    rc = fmxpkg.main(
+                        ["--verify", str(out_pkg), "--expected-sha256", str(sidecar)]
+                    )
+                err = stderr.getvalue()
+                self.assertEqual(rc, 1, msg=err)
+                self.assertIn("[pack_fmxpkg] ERROR: Empty SHA-256 file:", err)
+                self.assertNotIn("Traceback", err)
+                self.assertNotIn("IndexError", err)
 
     def test_rejects_unsafe_asset_paths(self) -> None:
         for bad_path in (

@@ -713,7 +713,10 @@ def main(argv: list[str] | None = None) -> int:
             if args.expected_sha256 is not None:
                 candidate = Path(args.expected_sha256)
                 if candidate.is_file():
-                    expected_digest = candidate.read_text(encoding="utf-8").split()[0]
+                    parts = candidate.read_text(encoding="utf-8").split()
+                    if not parts:
+                        raise ValueError(f"Empty SHA-256 file: {candidate}")
+                    expected_digest = parts[0]
                 else:
                     expected_digest = args.expected_sha256
             entries = verify_package_bytes(raw, expected_sha256=expected_digest)

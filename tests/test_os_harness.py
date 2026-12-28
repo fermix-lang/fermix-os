@@ -741,6 +741,13 @@ class TestUefiBootHarnessTimeout(unittest.TestCase):
                     uefi_build.verify_boot_sha_sidecar(sidecar, "sha256=deadbeef")
                 self.assertIn(f"Empty SHA-256 sidecar: {sidecar}", str(ctx.exception))
 
+            missing = Path(td) / "missing.fmxpkg.sha256"
+            self.assertFalse(missing.exists())
+            uefi_build.verify_boot_sha_sidecar(missing, "sha256=deadbeef")
+            with self.assertRaises(RuntimeError) as ctx:
+                uefi_build.verify_boot_sha_sidecar(missing, "sha256=deadbeef", required=True)
+            self.assertIn(f"Missing required SHA-256 sidecar: {missing}", str(ctx.exception))
+
 
     def test_bootstrap_compiler_passes_pthread_only_on_posix(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

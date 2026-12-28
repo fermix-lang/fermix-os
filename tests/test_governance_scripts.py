@@ -309,6 +309,46 @@ class TestVerifyGovernanceOs(unittest.TestCase):
             )
         )
 
+    def test_pr_metadata_fails_closed_on_missing_empty_and_whitespace(self) -> None:
+        valid_body = (
+            "<details><summary>简体中文</summary>\n\n测试说明。\n\n</details>\n\n"
+            "## Summary\n\nAdd governance tests.\n\n"
+            "## Verification\n\n- [x] Passed unittest\n"
+        )
+        for bad_title in ("", "   ", "\t\n"):
+            errors = gov.check_pr_metadata(bad_title, valid_body)
+            self.assertTrue(any("Conventional Commits" in e for e in errors), bad_title)
+
+        for bad_body in ("", "   ", "\t\n"):
+            errors = gov.check_pr_metadata("feat(scripts): tighten pr checks", bad_body)
+            self.assertTrue(any("简体中文" in e for e in errors), bad_body)
+            self.assertTrue(any("## Summary" in e for e in errors), bad_body)
+            self.assertTrue(any("## Verification" in e for e in errors), bad_body)
+
+        self.assertEqual(
+            gov.check_pr_metadata("", "", pr_author="dependabot[bot]"),
+            [],
+        )
+        self.assertEqual(
+            gov.check_pr_metadata("   ", "\t", pr_labels={gov.HUMAN_FAST_TRACK_LABEL}),
+            [],
+        )
+
+        for flag in ("--pr-only", "--check-pr"):
+            for env in (
+                {},
+                {"PR_TITLE": "", "PR_BODY": "", "PR_AUTHOR": "contributor"},
+                {"PR_TITLE": "   ", "PR_BODY": "\t\n", "PR_AUTHOR": "contributor"},
+            ):
+                err_pr = io.StringIO()
+                with (
+                    mock.patch.object(sys, "argv", ["verify_governance.py", flag]),
+                    mock.patch.dict(os.environ, env, clear=True),
+                    contextlib.redirect_stderr(err_pr),
+                ):
+                    self.assertEqual(gov.main(), 1)
+                self.assertIn("Governance check FAILED", err_pr.getvalue())
+
     def test_main_workspace_and_check_pr_flag(self) -> None:
         out = io.StringIO()
         with (

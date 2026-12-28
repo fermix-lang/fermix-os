@@ -130,6 +130,7 @@ export "C" fn fermix_cap_mint(
 ) -> i64 where static requires(CAP_MAX_SLOTS == 16) {
     let bad_kind: bool = match cap_kind_of(kind) {
         CapKind.None => true,
+        CapKind.Unknown => true,
         _ => false,
     };
     if bad_kind {

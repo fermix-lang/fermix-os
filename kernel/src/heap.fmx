@@ -17,6 +17,7 @@ const BLOCK_COUNT: i64 = 128;
 const SLAB64_OFFSET: i64 = 2048;
 const BLOCK_OFFSET: i64 = 6144;
 const HEAP_TOTAL_BYTES: i64 = 14336;
+const I64_MAX: i64 = 9223372036854775807;
 
 const STATE_FREE: u8 = 0;
 const STATE_ALLOC: u8 = 1;
@@ -45,7 +46,7 @@ fn block_idx_for_offset(rel: i64) -> i64
 }
 
 export "C" fn fermix_heap_init(inout h: KernelHeap, arena_base: i64) -> i64 where static requires(128 * 64 == 8192) {
-    if arena_base <= 0 || (arena_base & 63) != 0 {
+    if arena_base <= 0 || (arena_base & 63) != 0 || arena_base > I64_MAX - HEAP_TOTAL_BYTES {
         return -1;
     }
     h.base_addr = arena_base;
@@ -105,6 +106,9 @@ fn alloc_slab64(inout h: KernelHeap) -> i64 where static requires(64 * 64 == 409
 }
 
 fn alloc_blocks(inout h: KernelHeap, size: i64) -> i64 where static requires(128 * 64 == 8192) {
+    if size <= 0 || size > BLOCK_COUNT * BLOCK_GRANULE {
+        return -1;
+    }
     let needed = (size + BLOCK_GRANULE - 1) >> 6;
     if needed <= 0 || needed > BLOCK_COUNT {
         return -1;
@@ -193,6 +197,9 @@ fn coalesce_free_blocks(inout h: KernelHeap) {
 }
 
 export "C" fn fermix_heap_free(inout h: KernelHeap, addr: i64) -> i64 where static requires(14336 == 0x3800) {
+    if h.base_addr <= 0 || h.base_addr > I64_MAX - HEAP_TOTAL_BYTES {
+        return -1;
+    }
     if addr < h.base_addr || addr >= h.base_addr + HEAP_TOTAL_BYTES {
         return -1; // Out-of-bounds rejected
     }

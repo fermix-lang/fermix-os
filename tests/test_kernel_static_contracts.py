@@ -409,6 +409,37 @@ class KernelStaticContractAudit(unittest.TestCase):
         self.assertTrue((DOCS_DIR / "ARCHITECTURE.zh-CN.md").is_file())
         self.assertTrue((DOCS_DIR / "COMPAT_BRIDGE_SPEC.md").is_file())
 
+    def test_virtio_net_tx_timeout_and_rx_desc_bounds_contracts(self) -> None:
+        src = (KERNEL_SRC / "virtio_net.fmx").read_text(encoding="utf-8")
+        tx_start = src.index('export "C" fn fermix_virtio_net_tx(')
+        rx_start = src.index('export "C" fn fermix_virtio_net_rx_poll(')
+        rx_end = src.index("// 2. Minimal Ethernet", rx_start)
+        tx_body = src[tx_start:rx_start]
+        rx_body = src[rx_start:rx_end]
+
+        # TX timeout: advance local avail_idx with the published ring before
+        # returning -2, and only count packets on the success path.
+        self.assertRegex(
+            tx_body,
+            r"st\.tx_avail_idx = next_idx;\s*"
+            r"if done == 0 \{(?:\s*//[^\n]*\n)*\s*return -2;\s*\}\s*"
+            r"st\.tx_packets \+= 1;\s*return 0;",
+        )
+
+        # RX bounds: corrupt desc_id rejects with len=0, negative status, and
+        # no rx_packets increment (no fallthrough to the success tail).
+        self.assertRegex(
+            rx_body,
+            r"if \(desc_id as usize\) >= RX_SLOT_COUNT \{\s*"
+            r"(?://[^\n]*\n\s*)*out_frame\.len = 0;\s*return -2;\s*\}",
+        )
+        guard_pos = rx_body.index("if (desc_id as usize) >= RX_SLOT_COUNT {")
+        count_pos = rx_body.index("st.rx_packets += 1;")
+        len_pos = rx_body.index("out_frame.len = eth_len as u32;")
+        self.assertLess(guard_pos, count_pos)
+        self.assertLess(guard_pos, len_pos)
+        self.assertNotIn("if (desc_id as usize) < RX_SLOT_COUNT", rx_body)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -529,9 +529,16 @@ def stream_process_stdout_with_deadline(
     return serial_lines, stderr_buf.decode("utf-8", errors="replace")
 
 
-def verify_boot_sha_sidecar(sha_sidecar: Path, full_output: str) -> None:
-    """Verify boot-measured FMXOSIM SHA-256 against sidecar file if present."""
+def verify_boot_sha_sidecar(
+    sha_sidecar: Path, full_output: str, *, required: bool = False
+) -> None:
+    """Verify boot-measured FMXOSIM SHA-256 against sidecar file if present.
+
+    When ``required`` is True, a missing sidecar file is a hard error.
+    """
     if not sha_sidecar.is_file():
+        if required:
+            raise RuntimeError(f"Missing required SHA-256 sidecar: {sha_sidecar}")
         return
     parts = sha_sidecar.read_text(encoding="utf-8").split()
     if not parts:
@@ -645,7 +652,7 @@ def boot_test_uefi_iso(iso_path: Path, screenshot_png: Path) -> None:
     ):
         raise RuntimeError("WM_COMP serial marker did not report PASS.")
     sha_sidecar = iso_path.parent / "uefi" / "iso_root" / "fermix" / "assets" / "core.fmxpkg.sha256"
-    verify_boot_sha_sidecar(sha_sidecar, full_output)
+    verify_boot_sha_sidecar(sha_sidecar, full_output, required=True)
 
     if not ppm_path.is_file():
         raise RuntimeError("Failed to capture QEMU OVMF framebuffer screendump PPM.")

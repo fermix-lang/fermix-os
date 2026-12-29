@@ -376,6 +376,139 @@ class FermixOsHarnessTests(unittest.TestCase):
         for allowed in (b"a", b"d/a", b"docs/readme.md", b"dir/.hidden", b"a..b", b"a" * 32):
             self.assertEqual(dir_path_safe(allowed), 0, f"should allow {allowed!r}")
 
+    def test_heap_overflow_and_cap_unknown_kind_guards(self) -> None:
+        import os
+        import shutil
+        import subprocess
+
+        heap_src = (ROOT / "kernel" / "src" / "heap.fmx").read_text(encoding="utf-8")
+        self.assertIn("const I64_MAX: i64 = 9223372036854775807;", heap_src)
+        init_body = heap_src[
+            heap_src.index('export "C" fn fermix_heap_init') : heap_src.index("fn alloc_slab32(")
+        ]
+        self.assertIn("arena_base > I64_MAX - HEAP_TOTAL_BYTES", init_body)
+        alloc_blk_body = heap_src[
+            heap_src.index("fn alloc_blocks(") : heap_src.index('export "C" fn fermix_heap_alloc')
+        ]
+        self.assertIn("if size <= 0 || size > BLOCK_COUNT * BLOCK_GRANULE {", alloc_blk_body)
+        self.assertLess(
+            alloc_blk_body.index("size > BLOCK_COUNT * BLOCK_GRANULE"),
+            alloc_blk_body.index("let needed = (size + BLOCK_GRANULE - 1) >> 6;"),
+        )
+        free_body = heap_src[
+            heap_src.index('export "C" fn fermix_heap_free') : heap_src.index(
+                'export "C" fn fermix_heap_self_test'
+            )
+        ]
+        self.assertIn(
+            "if h.base_addr <= 0 || h.base_addr > I64_MAX - HEAP_TOTAL_BYTES {",
+            free_body,
+        )
+        self.assertLess(
+            free_body.index("h.base_addr > I64_MAX - HEAP_TOTAL_BYTES"),
+            free_body.index("addr >= h.base_addr + HEAP_TOTAL_BYTES"),
+        )
+
+        cap_src = (ROOT / "kernel" / "src" / "cap.fmx").read_text(encoding="utf-8")
+        mint_body = cap_src[
+            cap_src.index('export "C" fn fermix_cap_mint') : cap_src.index(
+                'export "C" fn fermix_cap_check'
+            )
+        ]
+        self.assertIn("CapKind.None => true,", mint_body)
+        self.assertIn("CapKind.Unknown => true,", mint_body)
+        self.assertIn("return CAP_ERR_BAD_KIND;", mint_body)
+
+        env = os.environ.copy()
+        fermix1 = shutil.which("fermix1", path=env.get("PATH"))
+        cc = shutil.which("gcc", path=env.get("PATH")) or shutil.which("cc", path=env.get("PATH"))
+        if not fermix1 or not cc:
+            self.skipTest("fermix1 or C compiler not available on PATH")
+
+        harness_c = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "heap.h"
+#include "cap.h"
+
+int main(void) {
+    /* 1. heap: self-test, overflow sizes, and near-INT64_MAX arena_base */
+    static uint64_t heap_buf[8192];
+    KernelHeap *h = (KernelHeap *)heap_buf;
+    memset(heap_buf, 0, sizeof(heap_buf));
+    if (fermix_heap_self_test(h, 0x100000) != 0) return 1;
+
+    memset(heap_buf, 0, sizeof(heap_buf));
+    if (fermix_heap_init(h, 0x100000) != 0) return 2;
+    if (fermix_heap_alloc(h, 8193) != -1) return 3;
+    if (fermix_heap_alloc(h, INT64_MAX - 62) != -1) return 4;
+    if (fermix_heap_alloc(h, INT64_MAX) != -1) return 5;
+
+    memset(heap_buf, 0, sizeof(heap_buf));
+    if (fermix_heap_init(h, INT64_C(0x7FFFFFFFFFFFFFC0)) != -1) return 6;
+
+    /* Corrupted base_addr (first i64 field) at entry to fermix_heap_free must return -1 */
+    memset(heap_buf, 0, sizeof(heap_buf));
+    int64_t bad_base = INT64_C(0x7FFFFFFFFFFFFFC0);
+    memcpy(heap_buf, &bad_base, sizeof(bad_base));
+    if (fermix_heap_free(h, bad_base) != -1) return 7;
+
+    /* 2. cap: self-test, reject kind 0, 5, and 99 without incrementing active_count */
+    if (fermix_cap_self_test() != 0) return 10;
+    static uint64_t cap_buf[8192];
+    CapTable *tbl = (CapTable *)cap_buf;
+    memset(cap_buf, 0, sizeof(cap_buf));
+    fermix_cap_table_init(tbl, 42, 2);
+    if (fermix_cap_mint(tbl, 0, 0x100, 1) != -6) return 11;
+    if (fermix_cap_mint(tbl, 5, 0x100, 1) != -6) return 12;
+    if (fermix_cap_mint(tbl, 99, 0x100, 1) != -6) return 13;
+    if (fermix_cap_active_count(tbl) != 0) return 14;
+    if (fermix_cap_mint(tbl, 1, 0x100, 1) != 0) return 15;
+    if (fermix_cap_active_count(tbl) != 1) return 16;
+
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            for mod in ("heap", "cap"):
+                fmx = ROOT / "kernel" / "src" / f"{mod}.fmx"
+                prefix = td_path / mod
+                res = subprocess.run(
+                    [fermix1, "emit", "--lib", str(fmx), str(prefix)],
+                    cwd=ROOT,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, f"emit {mod} failed: {res.stderr}")
+            (td_path / "harness.c").write_text(harness_c, encoding="utf-8")
+            exe = td_path / "harness"
+            comp = subprocess.run(
+                [
+                    cc,
+                    "-std=c11",
+                    "-O1",
+                    "-I",
+                    str(td_path),
+                    str(td_path / "heap.c"),
+                    str(td_path / "cap.c"),
+                    str(td_path / "harness.c"),
+                    "-o",
+                    str(exe),
+                ],
+                cwd=td_path,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(comp.returncode, 0, f"cc failed: {comp.stderr}")
+            run_res = subprocess.run([str(exe)], env=env, capture_output=True, text=True)
+            self.assertEqual(
+                run_res.returncode, 0, f"harness failed with rc={run_res.returncode}"
+            )
+
 
     def test_doc_ssot_invariants_catches_drift(self) -> None:
         with tempfile.TemporaryDirectory() as td:

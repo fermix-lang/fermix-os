@@ -152,11 +152,11 @@ where static requires(128 > 0)
 
             let lo = pkt[pos + 1];
             let target = ((@bf_get.[u8](len_byte, 0, 6) as u32) << 8) | (lo as u32);
-            if target >= total_len {
+            if target < 12 || target >= total_len {
                 res.err = DnsError.InvalidPointer;
                 return res;
             }
-            if target == pos {
+            if target >= pos {
                 res.err = DnsError.CompressionLoop;
                 return res;
             }
@@ -338,3 +338,68 @@ where static requires(4 == 0x04)
     out_ip = read_be32(pkt, rr.rdata_offset);
     return 0;
 }
+
+@no_recursion
+export "C" fn fermix_dns_self_test() -> i64 {
+    var pkt: [u8; 32] = @zeroed();
+    // Valid prior label "a" at offset 12..14 (past the 12-byte DNS header).
+    pkt[12] = 1;
+    pkt[13] = 97;
+    pkt[14] = 0;
+    // Valid forward label "b" at offset 20..22 to ensure forward pointers are rejected
+    // for their direction, not because the target is malformed.
+    pkt[20] = 1;
+    pkt[21] = 98;
+    pkt[22] = 0;
+
+    // 1. Pointer targeting into 12-byte header (offset 0) -> InvalidPointer.
+    pkt[16] = 0xC0;
+    pkt[17] = 0x00;
+    let r_hdr0 = dns_skip_name(pkt, 16);
+    match r_hdr0.err {
+        DnsError.InvalidPointer => {},
+        _ => { return -1; },
+    }
+
+    // 2. Pointer targeting into 12-byte header (offset 10) -> InvalidPointer.
+    pkt[16] = 0xC0;
+    pkt[17] = 0x0A;
+    let r_hdr10 = dns_skip_name(pkt, 16);
+    match r_hdr10.err {
+        DnsError.InvalidPointer => {},
+        _ => { return -2; },
+    }
+
+    // 3. Self compression pointer (target == pos == 16) -> CompressionLoop.
+    pkt[16] = 0xC0;
+    pkt[17] = 0x10;
+    let r_self = dns_skip_name(pkt, 16);
+    match r_self.err {
+        DnsError.CompressionLoop => {},
+        _ => { return -3; },
+    }
+
+    // 4. Forward compression pointer (target == 20 > pos == 16) -> CompressionLoop.
+    pkt[16] = 0xC0;
+    pkt[17] = 0x14;
+    let r_fwd = dns_skip_name(pkt, 16);
+    match r_fwd.err {
+        DnsError.CompressionLoop => {},
+        _ => { return -4; },
+    }
+
+    // 5. Valid backward compression pointer (target == 12 < pos == 16) -> Ok.
+    pkt[16] = 0xC0;
+    pkt[17] = 0x0C;
+    let r_ok = dns_skip_name(pkt, 16);
+    match r_ok.err {
+        DnsError.Ok => {},
+        _ => { return -5; },
+    }
+    if r_ok.next_offset != 18 || r_ok.label_count != 1 || r_ok.jumps != 1 || r_ok.wire_len != 3 {
+        return -6;
+    }
+
+    return 0;
+}
+

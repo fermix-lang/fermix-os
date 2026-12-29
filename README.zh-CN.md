@@ -91,25 +91,9 @@ python3 scripts/build_and_boot_qemu.py --fermix-dir ../fermix
   - 推送匹配 `v*.*.*` 的版本标签
   - 手动触发（`workflow_dispatch`）
 
-## 文档导航
+## 文档、治理与 AI 协作
 
-- [系统架构（简体中文）](docs/ARCHITECTURE.zh-CN.md) · [Architecture (English)](docs/ARCHITECTURE.md)
-- [L0–L3 兼容与 Host-Bridge 规范](docs/COMPAT_BRIDGE_SPEC.md)
-- [AGENTS.md — 内核工程红线与裸机边界](AGENTS.md)
-
-## 协作与治理
-
-- 内核工程红线与裸机边界：[AGENTS.md](AGENTS.md)
-- 公开路线图与裸机编译器追踪：[Discussion #33](https://github.com/fermix-lang/fermix/discussions/33) · [Issue #32（`--freestanding`）](https://github.com/fermix-lang/fermix/issues/32)
-- 组织治理与社区默认规范：[`fermix-lang/.github`](https://github.com/fermix-lang/.github)
-
-## 开源协议
-
-本项目采用双协议发布，使用者可任选其一遵守：
-
-- Apache License, Version 2.0（含 LLVM-exception，[LICENSE](LICENSE)）
-- 木兰宽松许可证第 2 版（[LICENSE-MULAN](LICENSE-MULAN)）
-
-## 商标政策
-
-Fermix 名称与标识的使用请遵守 [Fermix 商标政策](https://github.com/fermix-lang/.github/blob/main/TRADEMARK.md)。
+- **文档**：[系统架构（ZH）](docs/ARCHITECTURE.zh-CN.md) · [Architecture (EN)](docs/ARCHITECTURE.md) · [L0–L3 兼容与 Host-Bridge 规范](docs/COMPAT_BRIDGE_SPEC.md)
+- **AI Agents**：修改代码前请先阅读 [`AGENTS.md`](AGENTS.md)，了解内核边界、零 C TCB 红线与统一严格 PR 治理规则。
+- **社区**：[Discussion #33](https://github.com/fermix-lang/fermix/discussions/33) · [Issue #32（`--freestanding`）](https://github.com/fermix-lang/fermix/issues/32) · [`fermix-lang/.github`](https://github.com/fermix-lang/.github)
+- **协议与商标**：双协议发布，可任选 [Apache-2.0（含 LLVM-exception）](LICENSE) 或 [木兰宽松许可证第 2 版](LICENSE-MULAN)。商标使用请遵守 [Fermix 商标政策](https://github.com/fermix-lang/.github/blob/main/TRADEMARK.md)。

@@ -252,6 +252,10 @@ export "C" fn fermix_hybrid_dispatch_step(inout s: HybridSchedState, task_class:
         if s.p_queue_len <= 0 {
             return -1;
         }
+        let cpu = s.inout.pick_cpu(TASK_CLASS_UI);
+        if cpu < 0 {
+            return -2;
+        }
         let task_id = s.p_queue_ids[0];
         for i in 0..31 {
             if i + 1 >= s.p_queue_len {
@@ -262,10 +266,6 @@ export "C" fn fermix_hybrid_dispatch_step(inout s: HybridSchedState, task_class:
         s.p_queue_len -= 1;
         s.p_queue_ids[s.p_queue_len] = 0;
 
-        let cpu = s.inout.pick_cpu(TASK_CLASS_UI);
-        if cpu < 0 {
-            return -2;
-        }
         s.cpu_tasks_run[cpu] += 1;
         s.p_tasks_completed += 1;
         s.stress_checksum = hybrid_mix(s.stress_checksum, cpu, s.cpu_core_type[cpu], task_id);
@@ -275,6 +275,10 @@ export "C" fn fermix_hybrid_dispatch_step(inout s: HybridSchedState, task_class:
     if task_class == TASK_CLASS_BG {
         if s.lpe_queue_len <= 0 {
             return -1;
+        }
+        let cpu = s.inout.pick_cpu(TASK_CLASS_BG);
+        if cpu < 0 {
+            return -2;
         }
         let task_id = s.lpe_queue_ids[0];
         for j in 0..31 {
@@ -286,10 +290,6 @@ export "C" fn fermix_hybrid_dispatch_step(inout s: HybridSchedState, task_class:
         s.lpe_queue_len -= 1;
         s.lpe_queue_ids[s.lpe_queue_len] = 0;
 
-        let cpu = s.inout.pick_cpu(TASK_CLASS_BG);
-        if cpu < 0 {
-            return -2;
-        }
         s.cpu_tasks_run[cpu] += 1;
         s.lpe_tasks_completed += 1;
         s.stress_checksum = hybrid_mix(s.stress_checksum, cpu, s.cpu_core_type[cpu], task_id);
@@ -370,5 +370,14 @@ export "C" fn fermix_hybrid_self_test() -> i64 {
     if q.cpu_tasks_run[0] != 8 || q.cpu_tasks_run[1] != 8 || q.cpu_tasks_run[2] != 8 || q.cpu_tasks_run[3] != 8 {
         return -26;
     }
+
+    // 3. Test that dispatch preserves queued tasks when no online CPU is available.
+    var empty_cpus: HybridSchedState = @zeroed();
+    if empty_cpus.inout.hybrid_enqueue(0x1111, TASK_CLASS_UI) != 1 { return -27; }
+    if empty_cpus.inout.hybrid_enqueue(0x2222, TASK_CLASS_BG) != 1 { return -28; }
+    if empty_cpus.inout.dispatch_step(TASK_CLASS_UI) != -2 { return -29; }
+    if empty_cpus.p_queue_len != 1 || empty_cpus.p_queue_ids[0] != 0x1111 { return -30; }
+    if empty_cpus.inout.dispatch_step(TASK_CLASS_BG) != -2 { return -31; }
+    if empty_cpus.lpe_queue_len != 1 || empty_cpus.lpe_queue_ids[0] != 0x2222 { return -32; }
     return 0;
 }

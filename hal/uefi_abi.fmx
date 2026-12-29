@@ -510,7 +510,7 @@ export "C" fn uefi_serial_puts_addr(addr: usize) using (Mem, Asm) {
     }
 }
 
-export "C" fn uefi_serial_puts(s: str) using (Mem, Asm) {
+fn uefi_serial_puts(s: str) using (Mem, Asm) {
     let addr: usize = raw(Mem) { @ptr_to_int(s) };
     uefi_serial_puts_addr(addr);
 }

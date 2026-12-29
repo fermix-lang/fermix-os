@@ -546,7 +546,7 @@ export "C" fn fermix_os_serial_write(s_addr: usize) using (Mem, Asm) {
     hal_spin_unlock(lock_addr);
 }
 
-export "C" fn hal_serial_puts(s: str) using (Mem, Asm) {
+fn hal_serial_puts(s: str) using (Mem, Asm) {
     let addr: usize = raw(Mem) { @ptr_to_int(s) };
     fermix_os_serial_write(addr);
 }
@@ -627,11 +627,16 @@ export "C" fn hal_qemu_debug_exit(code: u8) using (Asm) {
     hal_cli_hlt();
 }
 
-export "C" fn fermix_os_panic(msg: str) using (Mem, Asm) {
+export "C" fn fermix_os_panic_addr(addr: usize) using (Mem, Asm) {
     hal_serial_puts("[fermix-os] PANIC: ");
-    hal_serial_puts(msg);
+    fermix_os_serial_write(addr);
     hal_serial_puts("\n");
     hal_qemu_debug_exit(0x11);
+}
+
+fn fermix_os_panic(msg: str) using (Mem, Asm) {
+    let addr: usize = raw(Mem) { @ptr_to_int(msg) };
+    fermix_os_panic_addr(addr);
 }
 
 export "C" fn fermix_trap_code(code: u32) using (Mem, Asm) {

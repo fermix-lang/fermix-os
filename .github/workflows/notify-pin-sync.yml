@@ -3,6 +3,15 @@ name: Automation · Notify Cross-Repo Pin Sync
 on:
   push:
     branches: [main]
+    paths:
+      - "boot/**"
+      - "hal/**"
+      - "kernel/**"
+      - "user/**"
+      - "scripts/**"
+      - "TOOLCHAIN.toml"
+      - "pyproject.toml"
+      - "uv.lock"
   workflow_dispatch:
 
 permissions:

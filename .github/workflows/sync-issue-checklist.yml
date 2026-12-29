@@ -3,8 +3,6 @@ name: Automation · Sync Issue Checklist
 on:
   push:
     branches: [main]
-  pull_request:
-    types: [closed]
 
 concurrency:
   group: sync-issue-checklist-${{ github.ref }}
@@ -16,7 +14,7 @@ permissions:
 jobs:
   sync-issue-checklist:
     name: Sync Issue Checklist
-    if: github.event_name == 'push' || github.event.pull_request.merged == true
+    if: github.event_name == 'push'
     permissions:
       contents: read
       issues: write

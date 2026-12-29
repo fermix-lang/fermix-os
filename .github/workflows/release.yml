@@ -4,9 +4,10 @@ run-name: Release · ${{ github.ref_name }} · ${{ github.event_name }}
 
 on:
   push:
-    branches: [main]
     tags:
       - "v*.*.*"
+  schedule:
+    - cron: "30 20 * * *"
   workflow_dispatch:
 
 permissions:

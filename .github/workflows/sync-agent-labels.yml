@@ -2,7 +2,7 @@ name: Automation · Sync Agent Labels
 
 on:
   pull_request:
-    types: [opened, reopened, edited, ready_for_review, converted_to_draft, closed]
+    types: [opened, reopened, ready_for_review, converted_to_draft, closed]
   issue_comment:
     types: [created]
 
@@ -16,7 +16,7 @@ permissions:
 jobs:
   sync-agent-labels:
     name: Allowlisted Claim & Status Labels
-    if: github.actor != 'github-actions[bot]'
+    if: github.actor != 'github-actions[bot]' && (github.event_name != 'issue_comment' || contains(github.event.comment.body, '/'))
     permissions:
       contents: read
       issues: write

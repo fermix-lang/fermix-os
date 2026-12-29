@@ -94,6 +94,6 @@ python3 scripts/build_and_boot_qemu.py --fermix-dir ../fermix
 ## Documentation, Governance & AI Agents
 
 - **Docs**: [Architecture (EN)](docs/ARCHITECTURE.md) · [系统架构（ZH）](docs/ARCHITECTURE.zh-CN.md) · [L0–L3 Compat & Host-Bridge Spec](docs/COMPAT_BRIDGE_SPEC.md)
-- **AI Agents**: Read [`AGENTS.md`](AGENTS.md) before editing — it defines kernel boundaries, zero-C TCB rules, and PR governance lanes.
+- **AI Agents**: Read [`AGENTS.md`](AGENTS.md) before editing — it defines kernel boundaries, zero-C TCB rules, and strict PR governance rules.
 - **Community**: [Discussion #33](https://github.com/fermix-lang/fermix/discussions/33) · [Issue #32 (`--freestanding`)](https://github.com/fermix-lang/fermix/issues/32) · [`fermix-lang/.github`](https://github.com/fermix-lang/.github)
 - **License & Trademark**: Dual-licensed under [Apache-2.0 WITH LLVM-exception](LICENSE) or [MulanPSL-2.0](LICENSE-MULAN). See the [Fermix Trademark Policy](https://github.com/fermix-lang/.github/blob/main/TRADEMARK.md).

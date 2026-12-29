@@ -1,3 +1,9 @@
+<details><summary>简体中文</summary>
+
+简要说明本 PR 的改动内容与原因。
+
+</details>
+
 ## Summary
 
 - What changed and why?
@@ -9,4 +15,4 @@
 
 ## Notes / Boundaries
 
-- Confirm zero-C TCB and pure-Fermix `kernel/src/` invariants remain intact (no AI-agent boilerplate required for human PRs).
+- Confirm zero-C TCB and pure-Fermix `kernel/src/` invariants remain intact.

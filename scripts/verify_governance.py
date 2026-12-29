@@ -397,26 +397,18 @@ def parse_pr_labels(raw_labels: str) -> set[str]:
     return {label.strip() for label in raw_labels.split(",") if label.strip()}
 
 
-def is_agent_pr(
+def check_pr_metadata(
+    pr_title: str,
+    pr_body: str,
     pr_author: str = "",
     pr_labels: set[str] | None = None,
-    pr_head_ref: str = "",
-) -> bool:
-    author = pr_author.strip()
-    if author.endswith("[bot]") and author != "dependabot[bot]":
-        return True
-    head_ref = pr_head_ref.strip()
-    if head_ref.startswith(("night/", "agent/")):
-        return True
-    if pr_labels:
-        for label in pr_labels:
-            if "lane:agent-" in label or "agent:" in label:
-                return True
-    return False
-
-
-def _collect_strict_pr_issues(title: str, pr_body: str) -> list[str]:
+) -> list[str]:
+    if pr_author.strip() == "dependabot[bot]":
+        return []
+    if pr_labels and HUMAN_FAST_TRACK_LABEL in pr_labels:
+        return []
     errors: list[str] = []
+    title = pr_title.strip()
     if not CONVENTIONAL_TITLE_RE.match(title):
         errors.append(
             f"PR title `{title}` must follow English Conventional Commits "
@@ -445,36 +437,6 @@ def _collect_strict_pr_issues(title: str, pr_body: str) -> list[str]:
     return errors
 
 
-def check_pr_metadata(
-    pr_title: str,
-    pr_body: str,
-    pr_author: str = "",
-    pr_labels: set[str] | None = None,
-    pr_head_ref: str = "",
-) -> list[str]:
-    if pr_author.strip() == "dependabot[bot]":
-        return []
-    if pr_labels and HUMAN_FAST_TRACK_LABEL in pr_labels:
-        return []
-
-    title = pr_title.strip()
-    if not is_agent_pr(pr_author=pr_author, pr_labels=pr_labels, pr_head_ref=pr_head_ref):
-        errors: list[str] = []
-        if not title:
-            errors.append("Human-lane PR title must not be empty.")
-        if not pr_body.strip():
-            errors.append("Human-lane PR body must not be empty.")
-        if not errors:
-            hints = _collect_strict_pr_issues(title, pr_body)
-            if hints:
-                print("Advisory hints (human lane, non-blocking):")
-                for hint in hints:
-                    print(f"  - {hint}")
-        return errors
-
-    return _collect_strict_pr_issues(title, pr_body)
-
-
 def main() -> int:
     args = sys.argv[1:]
     pr_only = "--pr-only" in args
@@ -497,7 +459,6 @@ def main() -> int:
                 pr_body=os.environ.get("PR_BODY", ""),
                 pr_author=os.environ.get("PR_AUTHOR", ""),
                 pr_labels=parse_pr_labels(os.environ.get("PR_LABELS", "")),
-                pr_head_ref=os.environ.get("PR_HEAD_REF", ""),
             )
         )
 

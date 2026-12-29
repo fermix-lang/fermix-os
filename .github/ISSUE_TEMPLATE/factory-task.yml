@@ -1,7 +1,7 @@
-name: Factory Task
-description: Scoped engineering task for human or agent execution in fermix-os
-title: "[factory] "
-labels: ["lane:agent-factory"]
+name: Scoped Task
+description: Scoped engineering task for fermix-os
+title: "[Task] "
+labels: []
 body:
   - type: textarea
     id: goal

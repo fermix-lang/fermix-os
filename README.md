@@ -83,6 +83,14 @@ python3 scripts/build_uefi_iso.py --boot-test
 python3 scripts/build_and_boot_qemu.py --fermix-dir ../fermix
 ```
 
+## Releases & Versioning
+
+- **Tag convention (CalVer + compatibility suffix)**: Release tags follow **`vYYYY.MM.DD-<compat>`** (matching `tags: ["v*.*.*"]`). The first release tag under this convention is **`v2026.12.29-abi1`**.
+- **`release.yml` triggers**: Following `#157`, the release workflow runs on:
+  - Daily schedule (`cron: "30 20 * * *"`, UTC)
+  - Pushed version tags matching `v*.*.*`
+  - Manual `workflow_dispatch`
+
 ## Documentation
 
 - [Architecture (English)](docs/ARCHITECTURE.md) · [系统架构（简体中文）](docs/ARCHITECTURE.zh-CN.md)

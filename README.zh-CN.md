@@ -83,6 +83,14 @@ python3 scripts/build_uefi_iso.py --boot-test
 python3 scripts/build_and_boot_qemu.py --fermix-dir ../fermix
 ```
 
+## 发布与版本规范
+
+- **Tag 命名规范（CalVer + 自由兼容后缀）**：发布标签统一采用 **`vYYYY.MM.DD-<compat>`**（匹配 `tags: ["v*.*.*"]`）。该规范下的首个发布标签为 **`v2026.12.29-abi1`**。
+- **`release.yml` 触发条件**：自 `#157` 起，发布工作流在以下事件触发：
+  - 每日定时调度（`cron: "30 20 * * *"`，UTC）
+  - 推送匹配 `v*.*.*` 的版本标签
+  - 手动触发（`workflow_dispatch`）
+
 ## 文档导航
 
 - [系统架构（简体中文）](docs/ARCHITECTURE.zh-CN.md) · [Architecture (English)](docs/ARCHITECTURE.md)

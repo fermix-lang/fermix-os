@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Architecture & Roadmap Discussions
+    url: https://github.com/fermix-lang/fermix/discussions/33
+    about: Ask questions or discuss bare-metal compiler and OS roadmap items.
+  - name: Kernel Engineering Rules (AGENTS.md)
+    url: https://github.com/fermix-lang/fermix-os/blob/main/AGENTS.md
+    about: Review bare-metal boundaries and repository governance rules.

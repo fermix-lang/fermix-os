@@ -1,0 +1,32 @@
+name: Bug Report
+description: Report a kernel, HAL, boot, or tooling bug in fermix-os
+title: "[bug] "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: Describe the bug, reproduction steps, and desired outcome.
+      placeholder: What fails, how to reproduce it (e.g. QEMU command / commit SHA), and what should happen?
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      description: Regression test or verification proving the bug is fixed.
+      placeholder: |
+        - [ ] Reproducer passes under QEMU or unit tests
+        - [ ] `python3 scripts/verify_governance.py` passes
+    validations:
+      required: true
+  - type: textarea
+    id: forbidden
+    attributes:
+      label: Forbidden Boundaries
+      description: Constraints or subsystems that must stay untouched during the fix.
+      placeholder: |
+        - Preserve zero-C TCB and pure-Fermix `kernel/src/` hygiene
+    validations:
+      required: false

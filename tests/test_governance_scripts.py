@@ -274,28 +274,43 @@ class TestVerifyGovernanceOs(unittest.TestCase):
             "## Summary\n\nAdd governance tests.\n\n"
             "## Verification\n\n- [x] Passed unittest\n"
         )
-        self.assertEqual(
-            gov.check_pr_metadata("test(governance): add unit tests", valid_body),
-            [],
+        # Agent lane strict enforcement (via label, head ref, or bot author)
+        agent_cases = (
+            {"pr_labels": {"lane:agent-factory"}},
+            {"pr_labels": {"agent:nightly"}},
+            {"pr_head_ref": "night/2026-12-29-fix"},
+            {"pr_head_ref": "agent/docs-tidy"},
+            {"pr_author": "fermix-bot[bot]"},
         )
+        for kwargs in agent_cases:
+            self.assertEqual(
+                gov.check_pr_metadata("test(governance): add unit tests", valid_body, **kwargs),
+                [],
+            )
+            self.assertTrue(
+                any(
+                    "Conventional Commits" in e
+                    for e in gov.check_pr_metadata("Bad title", valid_body, **kwargs)
+                )
+            )
+            missing_errs = gov.check_pr_metadata("feat(kernel): add x", "Plain body", **kwargs)
+            self.assertTrue(any("简体中文" in e for e in missing_errs))
+            self.assertTrue(any("## Summary" in e for e in missing_errs))
+            self.assertTrue(any("## Verification" in e for e in missing_errs))
+
         legacy_body = (
             "## 简体中文\n\n说明。\n\n"
             "## Summary\n\nDone.\n\n"
             "## Verification\n\n- [x] OK\n"
         )
-        self.assertEqual(gov.check_pr_metadata("fix(kernel): boot fix", legacy_body), [])
+        self.assertEqual(
+            gov.check_pr_metadata("fix(kernel): boot fix", legacy_body, pr_head_ref="agent/fix"),
+            [],
+        )
         self.assertEqual(
             gov.check_pr_metadata("Bump foo", "No sections", pr_author="dependabot[bot]"),
             [],
         )
-
-        self.assertTrue(
-            any("Conventional Commits" in e for e in gov.check_pr_metadata("Bad title", valid_body))
-        )
-        missing_errs = gov.check_pr_metadata("feat(kernel): add x", "Plain body")
-        self.assertTrue(any("简体中文" in e for e in missing_errs))
-        self.assertTrue(any("## Summary" in e for e in missing_errs))
-        self.assertTrue(any("## Verification" in e for e in missing_errs))
 
         wrong_order = (
             "## Summary\n\nFirst.\n\n"
@@ -305,9 +320,20 @@ class TestVerifyGovernanceOs(unittest.TestCase):
         self.assertTrue(
             any(
                 "before `## Summary`" in e
-                for e in gov.check_pr_metadata("docs: reorder", wrong_order)
+                for e in gov.check_pr_metadata(
+                    "docs: reorder", wrong_order, pr_labels={"agent:docs"}
+                )
             )
         )
+
+        # Human lane: passes with non-empty title/body and emits advisory hints
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(
+                gov.check_pr_metadata("Quick typo fix", "Fixed README wording.", pr_author="alice"),
+                [],
+            )
+        self.assertIn("Advisory hints (human lane, non-blocking):", out.getvalue())
 
     def test_pr_metadata_fails_closed_on_missing_empty_and_whitespace(self) -> None:
         valid_body = (
@@ -315,15 +341,32 @@ class TestVerifyGovernanceOs(unittest.TestCase):
             "## Summary\n\nAdd governance tests.\n\n"
             "## Verification\n\n- [x] Passed unittest\n"
         )
+        # Agent lane fails closed on empty/whitespace title or body
         for bad_title in ("", "   ", "\t\n"):
-            errors = gov.check_pr_metadata(bad_title, valid_body)
+            errors = gov.check_pr_metadata(bad_title, valid_body, pr_head_ref="agent/check")
             self.assertTrue(any("Conventional Commits" in e for e in errors), bad_title)
 
         for bad_body in ("", "   ", "\t\n"):
-            errors = gov.check_pr_metadata("feat(scripts): tighten pr checks", bad_body)
+            errors = gov.check_pr_metadata(
+                "feat(scripts): tighten pr checks", bad_body, pr_head_ref="agent/check"
+            )
             self.assertTrue(any("简体中文" in e for e in errors), bad_body)
             self.assertTrue(any("## Summary" in e for e in errors), bad_body)
             self.assertTrue(any("## Verification" in e for e in errors), bad_body)
+
+        # Human lane fails closed on empty/whitespace title or body
+        self.assertTrue(
+            any(
+                "title must not be empty" in e
+                for e in gov.check_pr_metadata("   ", "Some body", pr_author="contributor")
+            )
+        )
+        self.assertTrue(
+            any(
+                "body must not be empty" in e
+                for e in gov.check_pr_metadata("Title", "\t\n", pr_author="contributor")
+            )
+        )
 
         self.assertEqual(
             gov.check_pr_metadata("", "", pr_author="dependabot[bot]"),
@@ -364,7 +407,7 @@ class TestVerifyGovernanceOs(unittest.TestCase):
                 "<details><summary>简体中文</summary>\n\n测试。\n</details>\n\n"
                 "## Summary\n\nTests.\n\n## Verification\n\n- [x] Pass\n"
             ),
-            "PR_AUTHOR": "contributor",
+            "PR_AUTHOR": "fermix-agent[bot]",
         }
         out_pr = io.StringIO()
         with (
@@ -374,19 +417,36 @@ class TestVerifyGovernanceOs(unittest.TestCase):
         ):
             self.assertEqual(gov.main(), 0)
 
-        bad_env = {
+        bad_agent_env = {
             "PR_TITLE": "bad title",
             "PR_BODY": "missing sections",
             "PR_AUTHOR": "contributor",
+            "PR_HEAD_REF": "night/auto-fix",
         }
         err_pr = io.StringIO()
         with (
             mock.patch.object(sys, "argv", ["verify_governance.py", "--check-pr"]),
-            mock.patch.dict(os.environ, bad_env, clear=False),
+            mock.patch.dict(os.environ, bad_agent_env, clear=False),
             contextlib.redirect_stderr(err_pr),
         ):
             self.assertEqual(gov.main(), 1)
         self.assertIn("Governance check FAILED", err_pr.getvalue())
+
+        human_env = {
+            "PR_TITLE": "Simple human fix",
+            "PR_BODY": "Updated a comment.",
+            "PR_AUTHOR": "contributor",
+            "PR_HEAD_REF": "fix/comment",
+        }
+        out_human = io.StringIO()
+        with (
+            mock.patch.object(sys, "argv", ["verify_governance.py", "--pr-only"]),
+            mock.patch.dict(os.environ, human_env, clear=True),
+            contextlib.redirect_stdout(out_human),
+        ):
+            self.assertEqual(gov.main(), 0)
+        self.assertIn("Advisory hints", out_human.getvalue())
+        self.assertIn("PR governance check PASSED", out_human.getvalue())
 
 
 if __name__ == "__main__":

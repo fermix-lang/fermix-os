@@ -1,0 +1,33 @@
+name: Factory Task
+description: Scoped engineering task for human or agent execution in fermix-os
+title: "[factory] "
+labels: ["lane:agent-factory"]
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: Goal
+      description: Clear, single-sentence objective and relevant subsystem context.
+      placeholder: What should be built, fixed, or refactored?
+    validations:
+      required: true
+  - type: textarea
+    id: acceptance
+    attributes:
+      label: Acceptance Criteria
+      description: Concrete checks, commands, or QEMU assertions that prove completion.
+      placeholder: |
+        - [ ] `python3 scripts/verify_governance.py` passes
+        - [ ] `python3 -m unittest discover -s tests -v` passes
+    validations:
+      required: true
+  - type: textarea
+    id: forbidden
+    attributes:
+      label: Forbidden Boundaries
+      description: Paths, invariants, or behaviors that must NOT be changed.
+      placeholder: |
+        - Zero handwritten `.c` files and zero `.h` files under `boot/`
+        - Do not introduce `raw(FFI)`, `using(FFI)`, `raw(Asm)`, `extern "C"`, or `as *void` in `kernel/src/`
+    validations:
+      required: true

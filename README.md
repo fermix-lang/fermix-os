@@ -91,25 +91,9 @@ python3 scripts/build_and_boot_qemu.py --fermix-dir ../fermix
   - Pushed version tags matching `v*.*.*`
   - Manual `workflow_dispatch`
 
-## Documentation
+## Documentation, Governance & AI Agents
 
-- [Architecture (English)](docs/ARCHITECTURE.md) · [系统架构（简体中文）](docs/ARCHITECTURE.zh-CN.md)
-- [L0–L3 Compatibility & Host-Bridge Specification](docs/COMPAT_BRIDGE_SPEC.md)
-- [AGENTS.md — kernel engineering rules & bare-metal boundaries](AGENTS.md)
-
-## Contributing & Governance
-
-- Kernel engineering rules & bare-metal boundaries: [AGENTS.md](AGENTS.md)
-- Public roadmap & bare-metal compiler tracking: [Discussion #33](https://github.com/fermix-lang/fermix/discussions/33) · [Issue #32 (`--freestanding`)](https://github.com/fermix-lang/fermix/issues/32)
-- Organization governance defaults: [`fermix-lang/.github`](https://github.com/fermix-lang/.github)
-
-## License
-
-Dual-licensed under either of:
-
-- Apache License, Version 2.0 with LLVM Exceptions ([LICENSE](LICENSE))
-- Mulan Permissive Software License, Version 2 ([LICENSE-MULAN](LICENSE-MULAN))
-
-## Trademark
-
-Use of the Fermix name and logos is governed by the [Fermix Trademark Policy](https://github.com/fermix-lang/.github/blob/main/TRADEMARK.md).
+- **Docs**: [Architecture (EN)](docs/ARCHITECTURE.md) · [系统架构（ZH）](docs/ARCHITECTURE.zh-CN.md) · [L0–L3 Compat & Host-Bridge Spec](docs/COMPAT_BRIDGE_SPEC.md)
+- **AI Agents**: Read [`AGENTS.md`](AGENTS.md) before editing — it defines kernel boundaries, zero-C TCB rules, and PR governance lanes.
+- **Community**: [Discussion #33](https://github.com/fermix-lang/fermix/discussions/33) · [Issue #32 (`--freestanding`)](https://github.com/fermix-lang/fermix/issues/32) · [`fermix-lang/.github`](https://github.com/fermix-lang/.github)
+- **License & Trademark**: Dual-licensed under [Apache-2.0 WITH LLVM-exception](LICENSE) or [MulanPSL-2.0](LICENSE-MULAN). See the [Fermix Trademark Policy](https://github.com/fermix-lang/.github/blob/main/TRADEMARK.md).

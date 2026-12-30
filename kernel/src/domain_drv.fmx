@@ -121,6 +121,13 @@ export "C" fn fermix_drv_hot_upgrade_v1_to_v2(
     if vwt_v1.align == 0 || vwt_v2.align == 0 {
         return DRV_ERR_ABI_INCOMPAT;
     }
+    // Reject non-power-of-two alignments or strides not aligned to `align`.
+    if (vwt_v1.align & (vwt_v1.align - 1)) != 0 || (vwt_v2.align & (vwt_v2.align - 1)) != 0 {
+        return DRV_ERR_ABI_INCOMPAT;
+    }
+    if (vwt_v1.stride % vwt_v1.align) != 0 || (vwt_v2.stride % vwt_v2.align) != 0 {
+        return DRV_ERR_ABI_INCOMPAT;
+    }
     if vwt_v1.stride < vwt_v1.size || vwt_v2.stride < vwt_v2.size {
         return DRV_ERR_ABI_INCOMPAT;
     }
@@ -153,7 +160,7 @@ export "C" fn fermix_domain_dispatch(inout msg: DomainMessage, inout d2: NetDriv
             msg.result = (msg.payload ^ 0x464D5800) + 1;
             return DRV_OK;
         }
-        msg.result = d2.inout.v2_handle(msg.payload);
+        msg.result = fermix_drv_v2_handle(inout d2, msg.payload);
         return DRV_OK;
     }
     if msg.domain_kind == DOMAIN_LANGUAGE {
@@ -166,7 +173,7 @@ export "C" fn fermix_domain_dispatch(inout msg: DomainMessage, inout d2: NetDriv
             msg.result = (msg.payload ^ 0x464D5800) + 1;
             return DRV_OK;
         }
-        msg.result = d2.inout.v2_handle(msg.payload);
+        msg.result = fermix_drv_v2_handle(inout d2, msg.payload);
         return DRV_OK;
     }
     if msg.domain_kind == DOMAIN_HARDWARE {
@@ -179,7 +186,7 @@ export "C" fn fermix_domain_dispatch(inout msg: DomainMessage, inout d2: NetDriv
             msg.result = (msg.payload ^ 0x464D5800) + 1;
             return DRV_OK;
         }
-        msg.result = d2.inout.v2_handle(msg.payload);
+        msg.result = fermix_drv_v2_handle(inout d2, msg.payload);
         return DRV_OK;
     }
     return DRV_ERR_DOMAIN;
@@ -191,13 +198,13 @@ export "C" fn fermix_k9_hot_upgrade_self_test() -> i64
 {
     var d1: NetDriverV1 = @zeroed();
     var d2: NetDriverV2 = @zeroed();
-    d1.inout.v1_init();
+    fermix_drv_v1_init(inout d1);
 
     // Phase 1: Serve 16 packets on v1.
     var last_c: u64 = 0;
     for idx in 0..SELF_TEST_PKTS {
         let i = (idx + 1) as u64;
-        last_c = d1.inout.v1_handle(0x1000 + i);
+        last_c = fermix_drv_v1_handle(inout d1, 0x1000 + i);
     }
     if last_c != d1.checksum_acc {
         return -9;
@@ -229,19 +236,33 @@ export "C" fn fermix_k9_hot_upgrade_self_test() -> i64
     vwt2.stride = 56;
 
     // Unauthorized hot-upgrade without DriverUpgradeCap MUST be rejected.
-    if d1.inout.to_v2(inout d2, inout vwt1, inout vwt2, 0) != DRV_ERR_CAP_DENIED {
+    if fermix_drv_hot_upgrade_v1_to_v2(inout d1, inout d2, inout vwt1, inout vwt2, 0) != DRV_ERR_CAP_DENIED {
         return -11;
     }
 
     // Bad VWT magic MUST be rejected.
     vwt2.magic = 12345;
-    if d1.inout.to_v2(inout d2, inout vwt1, inout vwt2, 1) != DRV_ERR_VWT_MAGIC {
+    if fermix_drv_hot_upgrade_v1_to_v2(inout d1, inout d2, inout vwt1, inout vwt2, 1) != DRV_ERR_VWT_MAGIC {
         return -12;
     }
     vwt2.magic = FMX1_MAGIC;
 
+    // Non-power-of-two alignment MUST be rejected.
+    vwt1.align = 3;
+    if fermix_drv_hot_upgrade_v1_to_v2(inout d1, inout d2, inout vwt1, inout vwt2, 1) != DRV_ERR_ABI_INCOMPAT {
+        return -22;
+    }
+    vwt1.align = 8;
+
+    // Unaligned stride MUST be rejected.
+    vwt1.stride = 41;
+    if fermix_drv_hot_upgrade_v1_to_v2(inout d1, inout d2, inout vwt1, inout vwt2, 1) != DRV_ERR_ABI_INCOMPAT {
+        return -23;
+    }
+    vwt1.stride = 40;
+
     // Authorized live hot-upgrade v1 -> v2 (zero reboot).
-    if d1.inout.to_v2(inout d2, inout vwt1, inout vwt2, 1) != DRV_OK {
+    if fermix_drv_hot_upgrade_v1_to_v2(inout d1, inout d2, inout vwt1, inout vwt2, 1) != DRV_OK {
         return -13;
     }
     if d2.version != 2 || d2.rx_packets != 16 || d2.checksum_acc != pre_csum || d2.crc_mode != 1 {
@@ -255,7 +276,7 @@ export "C" fn fermix_k9_hot_upgrade_self_test() -> i64
         msg.op = SVC_OP_PROCESS_PKT;
         msg.cap_authorized = 1;
         msg.payload = 0x1000 + ((idx + 17) as u64);
-        if msg.inout.dispatch(inout d2) != DRV_OK || msg.ring_switches != 0 {
+        if fermix_domain_dispatch(inout msg, inout d2) != DRV_OK || msg.ring_switches != 0 {
             return -15;
         }
     }
@@ -282,13 +303,13 @@ export "C" fn fermix_k9_hot_upgrade_self_test() -> i64
     m_hw.cap_authorized = 1;
     m_hw.payload = 0x12345678;
 
-    if m_bare.inout.dispatch(inout d2) != DRV_OK {
+    if fermix_domain_dispatch(inout m_bare, inout d2) != DRV_OK {
         return -17;
     }
-    if m_lang.inout.dispatch(inout d2) != DRV_OK {
+    if fermix_domain_dispatch(inout m_lang, inout d2) != DRV_OK {
         return -18;
     }
-    if m_hw.inout.dispatch(inout d2) != DRV_OK {
+    if fermix_domain_dispatch(inout m_hw, inout d2) != DRV_OK {
         return -19;
     }
     if m_bare.result != m_lang.result || m_lang.result != m_hw.result {

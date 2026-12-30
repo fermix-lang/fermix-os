@@ -263,6 +263,9 @@ export "C" fn fermix_sched_exit_current(inout s: KernelScheduler) -> i64 {
     if cur <= 0 || cur >= MAX_THREADS {
         return -1;
     }
+    if !state_is_running(s.state[cur]) {
+        return -1;
+    }
     s.state[cur] = STATE_DONE;
     if s.is_worker[cur] != 0 {
         s.completed_count += 1;
@@ -430,6 +433,32 @@ export "C" fn fermix_sched_self_test() -> i64 {
     }
     if s.inout.verify_interleaving(2, 1) != 0 {
         return -23;
+    }
+    // Verify repeated exit_current on a STATE_DONE thread does not double-account
+    var s2: KernelScheduler = @zeroed();
+    if s2.inout.init(2) != 0 {
+        return -27;
+    }
+    let w1 = s2.inout.sched_spawn(1);
+    if w1 != 1 {
+        return -28;
+    }
+    if s2.inout.sched_yield() != 1 {
+        return -29;
+    }
+    // Mark slot 0 done so pick_next() finds no STATE_READY thread when w1 exits.
+    s2.state[0] = STATE_DONE;
+    if s2.inout.exit_current() != -1 {
+        return -30;
+    }
+    if s2.completed_count != 1 || s2.pending_workers != 0 {
+        return -31;
+    }
+    if s2.inout.exit_current() != -1 {
+        return -32;
+    }
+    if s2.completed_count != 1 || s2.pending_workers != 0 {
+        return -33;
     }
     return 0;
 }

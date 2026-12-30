@@ -563,9 +563,11 @@ export "C" fn fmxpkg_validate_header(pkg: [u8]) -> FmxPkgHeader
     }
 
     // Validate all TOC entries: flags, 8-byte alignment, path safety, zero-padding,
-    // strict pre-sorted lexicographical order, and payload bounds.
+    // strict pre-sorted lexicographical order, sequential non-overlapping offsets,
+    // zero alignment padding, and exact payload bounds.
     var prev_path_off: u32 = 0;
     var prev_path_len: u32 = 0;
+    var expected_offset: u32 = data_offset;
     for idx in 0..entry_count {
         let e_off = toc_offset + idx * FMXPKG_TOC_ENTRY_SIZE;
         let e_data_off = read_le32(pkg, e_off);
@@ -624,6 +626,39 @@ export "C" fn fmxpkg_validate_header(pkg: [u8]) -> FmxPkgHeader
             hdr.err = FmxPkgError.EntryOutOfBounds;
             return hdr;
         }
+
+        // Enforce strictly sequential, non-overlapping TOC layout (parity with pack_fmxpkg.py)
+        if e_data_off != expected_offset {
+            hdr.err = FmxPkgError.EntryOutOfBounds;
+            return hdr;
+        }
+
+        var pad_len: u32 = 0;
+        let rem = e_data_size & (FMXPKG_ALIGN - 1);
+        if rem != 0 {
+            pad_len = FMXPKG_ALIGN - rem;
+        }
+        var padded_end: u32 = 0;
+        if !@checked_add.[u32](e_end, pad_len, inout padded_end) {
+            hdr.err = FmxPkgError.EntryOutOfBounds;
+            return hdr;
+        }
+        if padded_end > total_size {
+            hdr.err = FmxPkgError.EntryOutOfBounds;
+            return hdr;
+        }
+        for pad_i in e_end..padded_end {
+            if pkg[pad_i] != 0 {
+                hdr.err = FmxPkgError.EntryOutOfBounds;
+                return hdr;
+            }
+        }
+        expected_offset = padded_end;
+    }
+
+    if expected_offset != total_size {
+        hdr.err = FmxPkgError.EntryOutOfBounds;
+        return hdr;
     }
 
     hdr.version = version;
@@ -1064,6 +1099,65 @@ export "C" fn fermix_fmxpkg_self_test() -> i64
     dig_pkg.bytes[15] = dig_pkg.bytes[15] ^ 0x01;
     if fmxpkg_verify_sha256(pkg, 0, 184, inout dig_pkg) == 0 {
         return -26;
+    }
+
+    // 16. Reject overlapping/aliased TOC entries (Entry 1 data_offset == Entry 0 data_offset)
+    pkg[96] = 160;
+    var acc_ov = fmx_crc32_update_range(0xFFFFFFFF, pkg, 0, 28);
+    acc_ov = fmx_crc32_update_range(acc_ov, pkg, FMXPKG_HEADER_SIZE, 184 - FMXPKG_HEADER_SIZE);
+    let crc_ov = acc_ov ^ 0xFFFFFFFF;
+    pkg[28] = (crc_ov & 0xFF) as u8;
+    pkg[29] = ((crc_ov >> 8) & 0xFF) as u8;
+    pkg[30] = ((crc_ov >> 16) & 0xFF) as u8;
+    pkg[31] = ((crc_ov >> 24) & 0xFF) as u8;
+    let h_overlap = fmxpkg_validate_header(pkg);
+    match h_overlap.err {
+        FmxPkgError.EntryOutOfBounds => {},
+        _ => { return -27; },
+    }
+    pkg[96] = 168;
+    pkg[28] = (pkg_crc & 0xFF) as u8;
+    pkg[29] = ((pkg_crc >> 8) & 0xFF) as u8;
+    pkg[30] = ((pkg_crc >> 16) & 0xFF) as u8;
+    pkg[31] = ((pkg_crc >> 24) & 0xFF) as u8;
+
+    // 17. Reject non-zero alignment padding byte in Entry 1 [180, 184)
+    pkg[180] = 0x5A;
+    var acc_pad = fmx_crc32_update_range(0xFFFFFFFF, pkg, 0, 28);
+    acc_pad = fmx_crc32_update_range(acc_pad, pkg, FMXPKG_HEADER_SIZE, 184 - FMXPKG_HEADER_SIZE);
+    let crc_pad = acc_pad ^ 0xFFFFFFFF;
+    pkg[28] = (crc_pad & 0xFF) as u8;
+    pkg[29] = ((crc_pad >> 8) & 0xFF) as u8;
+    pkg[30] = ((crc_pad >> 16) & 0xFF) as u8;
+    pkg[31] = ((crc_pad >> 24) & 0xFF) as u8;
+    let h_bad_pad = fmxpkg_validate_header(pkg);
+    match h_bad_pad.err {
+        FmxPkgError.EntryOutOfBounds => {},
+        _ => { return -28; },
+    }
+    pkg[180] = 0;
+    pkg[28] = (pkg_crc & 0xFF) as u8;
+    pkg[29] = ((pkg_crc >> 8) & 0xFF) as u8;
+    pkg[30] = ((pkg_crc >> 16) & 0xFF) as u8;
+    pkg[31] = ((pkg_crc >> 24) & 0xFF) as u8;
+
+    // 18. Reject trailing slack bytes (total_size 192 > expected_offset 184)
+    var pkg_slack: [u8; 192] = @zeroed();
+    for si in 0..184 {
+        pkg_slack[si] = pkg[si];
+    }
+    pkg_slack[24] = 192;
+    var acc_slack = fmx_crc32_update_range(0xFFFFFFFF, pkg_slack, 0, 28);
+    acc_slack = fmx_crc32_update_range(acc_slack, pkg_slack, FMXPKG_HEADER_SIZE, 192 - FMXPKG_HEADER_SIZE);
+    let crc_slack = acc_slack ^ 0xFFFFFFFF;
+    pkg_slack[28] = (crc_slack & 0xFF) as u8;
+    pkg_slack[29] = ((crc_slack >> 8) & 0xFF) as u8;
+    pkg_slack[30] = ((crc_slack >> 16) & 0xFF) as u8;
+    pkg_slack[31] = ((crc_slack >> 24) & 0xFF) as u8;
+    let h_slack = fmxpkg_validate_header(pkg_slack);
+    match h_slack.err {
+        FmxPkgError.EntryOutOfBounds => {},
+        _ => { return -29; },
     }
 
     return 0;

@@ -509,6 +509,94 @@ int main(void) {
                 run_res.returncode, 0, f"harness failed with rc={run_res.returncode}"
             )
 
+    def test_proc_cap_mint_unknown_kind_guard(self) -> None:
+        import os
+        import shutil
+        import subprocess
+
+        proc_src = (ROOT / "kernel" / "src" / "proc.fmx").read_text(encoding="utf-8")
+        mint_body = proc_src[
+            proc_src.index('export "C" fn fermix_proc_cap_mint') : proc_src.index(
+                'export "C" fn fermix_proc_cap_attenuate'
+            )
+        ]
+        self.assertIn("if kind == CAP_KIND_NONE || kind > CAP_KIND_IPC {", mint_body)
+        self.assertIn("return PROC_ERR_BAD_KIND;", mint_body)
+
+        env = os.environ.copy()
+        fermix1 = shutil.which("fermix1", path=env.get("PATH"))
+        if not fermix1 and Path("/home/spark/tools/bin/fermix1").is_file():
+            fermix1 = "/home/spark/tools/bin/fermix1"
+        cc = shutil.which("gcc", path=env.get("PATH")) or shutil.which("cc", path=env.get("PATH"))
+        if not cc and Path("/home/spark/tools/gcc16/bin/gcc").is_file():
+            cc = "/home/spark/tools/gcc16/bin/gcc"
+        if not fermix1 or not cc:
+            self.skipTest("fermix1 or C compiler not available")
+
+        harness_c = r"""
+#include <stdint.h>
+#include <string.h>
+#include "proc.h"
+
+int main(void) {
+    if (fermix_proc_self_test() != 0) return 1;
+
+    static uint64_t proc_buf[8192];
+    ProcessManager *pm = (ProcessManager *)proc_buf;
+    memset(proc_buf, 0, sizeof(proc_buf));
+    if (fermix_proc_init(pm, 0x100000) != 0) return 2;
+
+    if (fermix_proc_cap_mint(pm, 0, 0, 0x100, 1) != -5) return 3;
+    if (fermix_proc_cap_mint(pm, 0, 6, 0x100, 1) != -5) return 4;
+    if (fermix_proc_cap_mint(pm, 0, 99, 0x100, 1) != -5) return 5;
+    if (fermix_proc_cap_count(pm, 0) != 0) return 6;
+
+    if (fermix_proc_cap_mint(pm, 0, 5, 0x100, 1) != 0) return 7;
+    if (fermix_proc_cap_count(pm, 0) != 1) return 8;
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fmx = ROOT / "kernel" / "src" / "proc.fmx"
+            prefix = td_path / "proc"
+            res = subprocess.run(
+                [fermix1, "emit", "--lib", str(fmx), str(prefix)],
+                cwd=ROOT,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(res.returncode, 0, f"emit proc failed: {res.stderr}")
+            (td_path / "harness.c").write_text(harness_c, encoding="utf-8")
+            exe = td_path / "harness"
+            comp = subprocess.run(
+                [
+                    cc,
+                    "-pipe",
+                    "-std=c11",
+                    "-O1",
+                    "-Wall",
+                    "-Wextra",
+                    "-Werror",
+                    "-I",
+                    str(td_path),
+                    str(td_path / "proc.c"),
+                    str(td_path / "harness.c"),
+                    "-o",
+                    str(exe),
+                ],
+                cwd=td_path,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(comp.returncode, 0, f"cc failed: {comp.stderr}")
+            run_res = subprocess.run([str(exe)], env=env, capture_output=True, text=True)
+            self.assertEqual(
+                run_res.returncode, 0, f"harness failed with rc={run_res.returncode}"
+            )
+
 
     def test_doc_ssot_invariants_catches_drift(self) -> None:
         with tempfile.TemporaryDirectory() as td:

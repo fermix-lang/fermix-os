@@ -271,7 +271,7 @@ export "C" fn fermix_proc_cap_mint(
     if pid < 0 || pid >= MAX_PROCS || state_is_inactive(pm.state[pid]) {
         return PROC_ERR_INVALID;
     }
-    if kind == CAP_KIND_NONE {
+    if kind == CAP_KIND_NONE || kind > CAP_KIND_IPC {
         return PROC_ERR_BAD_KIND;
     }
     let s = pm.inout.slot(pid);
@@ -612,6 +612,14 @@ export "C" fn fermix_proc_self_test() -> i64 {
     var pm: ProcessManager = @zeroed();
     if pm.inout.init(0x100000) != PROC_OK {
         return -10;
+    }
+
+    // Reject unknown/empty capability kinds without incrementing active cap count.
+    if pm.inout.cap_mint(0, CAP_KIND_NONE, 0, RIGHT_READ) != PROC_ERR_BAD_KIND
+        || pm.inout.cap_mint(0, 6, 0, RIGHT_READ) != PROC_ERR_BAD_KIND
+        || pm.inout.cap_mint(0, 99, 0, RIGHT_READ) != PROC_ERR_BAD_KIND
+        || pm.inout.cap_count(0) != 0 {
+        return -37;
     }
 
     // Parent (PID 0) holds two capabilities:

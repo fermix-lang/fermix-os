@@ -196,13 +196,19 @@ export "C" fn fermix_vfs_load_superblock(inout vfs: VfsState, inout sb: VfsSecto
     if ver != FMXFS_VERSION || sec_sz != FMXFS_SECTOR_SIZE || total_sec < 32 {
         return VFS_ERR_BAD_MAGIC;
     }
-    vfs.total_sectors = total_sec;
-    vfs.dir_count = read_le32(inout sb, 32);
-    vfs.file_count = read_le32(inout sb, 36);
-    vfs.next_data_sector = read_le32(inout sb, 40);
-    if vfs.next_data_sector < DATA_START_SECTOR || vfs.next_data_sector > DATA_END_SECTOR {
+    let dir_count = read_le32(inout sb, 32);
+    let file_count = read_le32(inout sb, 36);
+    let next_data_sector = read_le32(inout sb, 40);
+    if dir_count > MAX_DIRS as u32 || file_count > MAX_FILES as u32 {
+        return VFS_ERR_BAD_MAGIC;
+    }
+    if next_data_sector < DATA_START_SECTOR || next_data_sector > DATA_END_SECTOR {
         return VFS_ERR_BAD_SECTOR;
     }
+    vfs.total_sectors = total_sec;
+    vfs.dir_count = dir_count;
+    vfs.file_count = file_count;
+    vfs.next_data_sector = next_data_sector;
     return VFS_OK;
 }
 
@@ -656,6 +662,43 @@ export "C" fn fermix_vfs_self_test() -> i64
     }
     if rd_out.bytes[0] != 79 || rd_out.bytes[1] != 75 {
         return -24;
+    }
+
+    // 4. Reject out-of-bounds superblock counts and data sector without mutating VfsState.
+    let saved_total = vfs2.total_sectors;
+    let saved_dirs = vfs2.dir_count;
+    let saved_files = vfs2.file_count;
+    let saved_next = vfs2.next_data_sector;
+
+    var bad_sb: VfsSectorBuf = @zeroed();
+    write_le32(inout bad_sb, 0, FMXFS_MAGIC_LO);
+    write_le32(inout bad_sb, 4, FMXFS_MAGIC_HI);
+    write_le32(inout bad_sb, 8, FMXFS_VERSION);
+    write_le32(inout bad_sb, 12, FMXFS_SECTOR_SIZE);
+    write_le32(inout bad_sb, 16, FMXFS_TOTAL_SECTORS + 16);
+    write_le32(inout bad_sb, 32, (MAX_DIRS + 1) as u32);
+    write_le32(inout bad_sb, 36, 0);
+    write_le32(inout bad_sb, 40, DATA_START_SECTOR);
+    if vfs2.inout.load_superblock(inout bad_sb) != VFS_ERR_BAD_MAGIC { return -25; }
+    if vfs2.total_sectors != saved_total || vfs2.dir_count != saved_dirs ||
+       vfs2.file_count != saved_files || vfs2.next_data_sector != saved_next {
+        return -26;
+    }
+
+    write_le32(inout bad_sb, 32, 2);
+    write_le32(inout bad_sb, 36, (MAX_FILES + 1) as u32);
+    if vfs2.inout.load_superblock(inout bad_sb) != VFS_ERR_BAD_MAGIC { return -27; }
+    if vfs2.total_sectors != saved_total || vfs2.dir_count != saved_dirs ||
+       vfs2.file_count != saved_files || vfs2.next_data_sector != saved_next {
+        return -28;
+    }
+
+    write_le32(inout bad_sb, 36, 0);
+    write_le32(inout bad_sb, 40, DATA_END_SECTOR + 1);
+    if vfs2.inout.load_superblock(inout bad_sb) != VFS_ERR_BAD_SECTOR { return -29; }
+    if vfs2.total_sectors != saved_total || vfs2.dir_count != saved_dirs ||
+       vfs2.file_count != saved_files || vfs2.next_data_sector != saved_next {
+        return -30;
     }
     return 0;
 }

@@ -21,6 +21,60 @@ static var g_pat_msr_val: u64 = 0;
 static var g_pat_wc_pages: u64 = 0;
 static var g_simd_avx2: i32 = 0;
 
+// Named bitmasks and architectural constants (no ABI layout impact).
+const AVX2_BLOCK_BYTES: usize = 128;
+const VEC_BLOCK_BYTES: usize = 64;
+const U64_ALIGN_MASK: usize = 7;
+
+const CR0_MP: u64 = 0x0000000000000002;
+const CR0_EM: u64 = 0x0000000000000004;
+const CR0_TS: u64 = 0x0000000000000008;
+const CR0_WP: u64 = 0x0000000000010000;
+const CR4_OSFXSR: u64 = 0x0000000000000200;
+const CR4_OSXMMEXCPT: u64 = 0x0000000000000400;
+const CR4_OSXSAVE: u64 = 0x0000000000040000;
+
+const CPUID1_EDX_PAT: u32 = 0x00010000;
+const CPUID1_ECX_XSAVE: u32 = 0x04000000;
+const CPUID1_ECX_AVX: u32 = 0x10000000;
+const CPUID7_EBX_AVX2: u32 = 0x00000020;
+const XCR0_SSE_SUPPORT: u64 = 0x07;
+const XCR0_AVX_SUPPORT: u64 = 0x06;
+
+const COM1_BASE: u16 = 0x3F8;
+const UART_LSR_THRE: u8 = 0x20;
+const ASCII_ZERO: u8 = 48;
+
+const PAT_MSR: u32 = 0x277;
+const PAT_PA4_MASK: u64 = 0x000000FF00000000;
+const PAT_PA4_WC: u64 = 0x0000000100000000;
+
+const PAGE_BYTES: usize = 4096;
+const PAGE_BYTES_U64: u64 = 4096;
+const PAGE_OFFSET_MASK: u64 = 0xFFF;
+const PAGE_ADDR_MASK: u64 = 0x000FFFFFFFFFF000;
+const PAGE_TABLE_INDEX_MASK: u64 = 0x1FF;
+const PAGE_TABLE_ENTRY_BYTES: usize = 8;
+const PML4_SHIFT: u64 = 39;
+const PDPT_SHIFT: u64 = 30;
+const PD_SHIFT: u64 = 21;
+const PT_SHIFT: u64 = 12;
+
+const PAGE_PRESENT: u64 = 0x0000000000000001;
+const PAGE_PRESENT_RW: u64 = 0x0000000000000003;
+const PAGE_PWT: u64 = 0x0000000000000008;
+const PAGE_PCD: u64 = 0x0000000000000010;
+const PAGE_PS: u64 = 0x0000000000000080;
+const PAGE_PAT: u64 = 0x0000000000001000;
+const PAGE_PAT_4K: u64 = 0x0000000000000080;
+const PAGE_FLAGS_MASK: u64 = 0x800000000000007F;
+const PAGE_1G_BASE_MASK: u64 = 0x000FFFFFC0000000;
+const PAGE_2M_BASE_MASK: u64 = 0x000FFFFFFFE00000;
+const PAGE_2M_MASK: u64 = 0x00000000001FFFFF;
+const PAGE_2M_BYTES: u64 = 0x0000000000200000;
+
+const UEFI_STATUS_INVALID_PARAMETER: u64 = 0x8000000000000002;
+
 // ============================================================================
 // Freestanding Memory Primitives (Clang PE32+ & HAL shared helpers)
 // ============================================================================
@@ -35,9 +89,9 @@ export "C" fn memset(dst: usize, c: i32, n: usize) -> usize using (Mem, Asm) {
         | (b64 << 32) | (b64 << 40) | (b64 << 48) | (b64 << 56);
     var i: usize = 0;
     let use_avx2: i32 = raw(Mem) { g_simd_avx2 };
-    if use_avx2 != 0 && n >= 128 {
+    if use_avx2 != 0 && n >= AVX2_BLOCK_BYTES {
         var cur = dst;
-        let end128 = dst + (n & (~127));
+        let end128 = dst + (n & ~(AVX2_BLOCK_BYTES - 1));
         raw(Asm) {
             @asm(
                 "vmovq %1, %%xmm0\n\tvpbroadcastq %%xmm0, %%ymm0\n\t1:\n\tvmovdqu %%ymm0, (%0)\n\tvmovdqu %%ymm0, 32(%0)\n\tvmovdqu %%ymm0, 64(%0)\n\tvmovdqu %%ymm0, 96(%0)\n\taddq $128, %0\n\tcmpq %2, %0\n\tjb 1b\n\tvzeroupper",
@@ -48,9 +102,9 @@ export "C" fn memset(dst: usize, c: i32, n: usize) -> usize using (Mem, Asm) {
             );
         }
         i = end128 - dst;
-    } else if n >= 64 {
+    } else if n >= VEC_BLOCK_BYTES {
         var cur = dst;
-        let end64 = dst + (n & (~63));
+        let end64 = dst + (n & ~(VEC_BLOCK_BYTES - 1));
         raw(Asm) {
             @asm(
                 "movq %1, %%xmm0\n\tpunpcklqdq %%xmm0, %%xmm0\n\t1:\n\tmovdqu %%xmm0, (%0)\n\tmovdqu %%xmm0, 16(%0)\n\tmovdqu %%xmm0, 32(%0)\n\tmovdqu %%xmm0, 48(%0)\n\taddq $64, %0\n\tcmpq %2, %0\n\tjb 1b",
@@ -62,7 +116,7 @@ export "C" fn memset(dst: usize, c: i32, n: usize) -> usize using (Mem, Asm) {
         }
         i = end64 - dst;
     }
-    if (dst & 7) == 0 {
+    if (dst & U64_ALIGN_MASK) == 0 {
         while i + 8 <= n {
             raw(Mem) {
                 @mmio_write.[u64](dst + i, pat);
@@ -85,10 +139,10 @@ export "C" fn memcpy(dst: usize, src: usize, n: usize) -> usize using (Mem, Asm)
     }
     var i: usize = 0;
     let use_avx2: i32 = raw(Mem) { g_simd_avx2 };
-    if use_avx2 != 0 && n >= 128 {
+    if use_avx2 != 0 && n >= AVX2_BLOCK_BYTES {
         var d = dst;
         var s = src;
-        let end128 = dst + (n & (~127));
+        let end128 = dst + (n & ~(AVX2_BLOCK_BYTES - 1));
         raw(Asm) {
             @asm(
                 "1:\n\tvmovdqu (%1), %%ymm0\n\tvmovdqu 32(%1), %%ymm1\n\tvmovdqu 64(%1), %%ymm2\n\tvmovdqu 96(%1), %%ymm3\n\tvmovdqu %%ymm0, (%0)\n\tvmovdqu %%ymm1, 32(%0)\n\tvmovdqu %%ymm2, 64(%0)\n\tvmovdqu %%ymm3, 96(%0)\n\taddq $128, %1\n\taddq $128, %0\n\tcmpq %2, %0\n\tjb 1b\n\tvzeroupper",
@@ -99,10 +153,10 @@ export "C" fn memcpy(dst: usize, src: usize, n: usize) -> usize using (Mem, Asm)
             );
         }
         i = end128 - dst;
-    } else if n >= 64 {
+    } else if n >= VEC_BLOCK_BYTES {
         var d = dst;
         var s = src;
-        let end64 = dst + (n & (~63));
+        let end64 = dst + (n & ~(VEC_BLOCK_BYTES - 1));
         raw(Asm) {
             @asm(
                 "1:\n\tmovdqu (%1), %%xmm0\n\tmovdqu 16(%1), %%xmm1\n\tmovdqu 32(%1), %%xmm2\n\tmovdqu 48(%1), %%xmm3\n\tmovdqu %%xmm0, (%0)\n\tmovdqu %%xmm1, 16(%0)\n\tmovdqu %%xmm2, 32(%0)\n\tmovdqu %%xmm3, 48(%0)\n\taddq $64, %1\n\taddq $64, %0\n\tcmpq %2, %0\n\tjb 1b",
@@ -114,7 +168,7 @@ export "C" fn memcpy(dst: usize, src: usize, n: usize) -> usize using (Mem, Asm)
         }
         i = end64 - dst;
     }
-    if (dst & 7) == 0 && (src & 7) == 0 {
+    if (dst & U64_ALIGN_MASK) == 0 && (src & U64_ALIGN_MASK) == 0 {
         while i + 8 <= n {
             let v: u64 = raw(Mem) { @mmio_read.[u64](src + i) };
             raw(Mem) {
@@ -145,9 +199,8 @@ export "C" fn memmove(dst: usize, src: usize, n: usize) -> usize using (Mem) {
             }
         }
     } else if dst > src {
-        var i = n;
-        while i > 0 {
-            i -= 1;
+        for back in 1..=n {
+            let i = n - back;
             let b: u8 = raw(Mem) { @mmio_read.[u8](src + i) };
             raw(Mem) {
                 @mmio_write.[u8](dst + i, b);
@@ -373,9 +426,9 @@ export "C" fn uefi_simd_init() -> i32 using (Mem, Asm) {
     let pd1: usize = raw(Mem) { @ptr_to_int(@ptr_mut(d1)) };
     uefi_cpuid(1, 0, pa1, pb1, pc1, pd1);
 
-    // Require XSAVE (bit 26) and AVX (bit 28) in CPUID.1:ECX
-    let has_xsave = (c1 & (1 << 26)) != 0;
-    let has_avx = (c1 & (1 << 28)) != 0;
+    // Require XSAVE and AVX in CPUID.1:ECX
+    let has_xsave = (c1 & CPUID1_ECX_XSAVE) != 0;
+    let has_avx = (c1 & CPUID1_ECX_AVX) != 0;
     if !has_xsave || !has_avx {
         raw(Mem) { g_simd_avx2 = 0; }
         return 0;
@@ -390,29 +443,29 @@ export "C" fn uefi_simd_init() -> i32 using (Mem, Asm) {
     let pc7: usize = raw(Mem) { @ptr_to_int(@ptr_mut(c7)) };
     let pd7: usize = raw(Mem) { @ptr_to_int(@ptr_mut(d7)) };
     uefi_cpuid(7, 0, pa7, pb7, pc7, pd7);
-    if (b7 & (1 << 5)) == 0 {
+    if (b7 & CPUID7_EBX_AVX2) == 0 {
         raw(Mem) { g_simd_avx2 = 0; }
         return 0;
     }
 
     // Ensure SSE + OSXSAVE enabled in CR0/CR4 before touching XCR0
     let cr0 = uefi_read_cr0();
-    let new_cr0 = (cr0 & (~((1 as u64) << 2)) & (~((1 as u64) << 3))) | ((1 as u64) << 1);
+    let new_cr0 = (cr0 & ~CR0_EM & ~CR0_TS) | CR0_MP;
     if new_cr0 != cr0 {
         uefi_write_cr0(new_cr0);
     }
     let cr4 = uefi_read_cr4();
-    let new_cr4 = cr4 | ((1 as u64) << 9) | ((1 as u64) << 10) | ((1 as u64) << 18);
+    let new_cr4 = cr4 | CR4_OSFXSR | CR4_OSXMMEXCPT | CR4_OSXSAVE;
     if new_cr4 != cr4 {
         uefi_write_cr4(new_cr4);
     }
 
     let xcr0 = xgetbv0();
-    if (xcr0 & 0x07) != 0x07 {
-        xsetbv0(xcr0 | 0x07);
+    if (xcr0 & XCR0_SSE_SUPPORT) != XCR0_SSE_SUPPORT {
+        xsetbv0(xcr0 | XCR0_SSE_SUPPORT);
     }
     let verified = xgetbv0();
-    if (verified & 0x06) == 0x06 {
+    if (verified & XCR0_AVX_SUPPORT) == XCR0_AVX_SUPPORT {
         raw(Mem) { g_simd_avx2 = 1; }
         return 1;
     }
@@ -465,18 +518,18 @@ export "C" fn uefi_cpuid(
 // ============================================================================
 
 export "C" fn uefi_com1_init() using (Mem, Asm) {
-    uefi_outb(0x3F8 + 7, 0xA5);
-    if uefi_inb(0x3F8 + 7) != 0xA5 {
+    uefi_outb(COM1_BASE + 7, 0xA5);
+    if uefi_inb(COM1_BASE + 7) != 0xA5 {
         raw(Mem) { g_com1_present = 0; }
         return;
     }
-    uefi_outb(0x3F8 + 1, 0x00);
-    uefi_outb(0x3F8 + 3, 0x80);
-    uefi_outb(0x3F8 + 0, 0x01);
-    uefi_outb(0x3F8 + 1, 0x00);
-    uefi_outb(0x3F8 + 3, 0x03);
-    uefi_outb(0x3F8 + 2, 0xC7);
-    uefi_outb(0x3F8 + 4, 0x0B);
+    uefi_outb(COM1_BASE + 1, 0x00);
+    uefi_outb(COM1_BASE + 3, 0x80);
+    uefi_outb(COM1_BASE + 0, 0x01);
+    uefi_outb(COM1_BASE + 1, 0x00);
+    uefi_outb(COM1_BASE + 3, 0x03);
+    uefi_outb(COM1_BASE + 2, 0xC7);
+    uefi_outb(COM1_BASE + 4, 0x0B);
     raw(Mem) { g_com1_present = 1; }
 }
 
@@ -486,11 +539,11 @@ export "C" fn uefi_serial_putc(c: u8) using (Mem, Asm) {
         return;
     }
     for _ in 0..4096 {
-        if (uefi_inb(0x3F8 + 5) & 0x20) != 0 {
+        if (uefi_inb(COM1_BASE + 5) & UART_LSR_THRE) != 0 {
             break;
         }
     }
-    uefi_outb(0x3F8, c);
+    uefi_outb(COM1_BASE, c);
 }
 
 export "C" fn uefi_serial_puts_addr(addr: usize) using (Mem, Asm) {
@@ -516,34 +569,33 @@ fn uefi_serial_puts(s: str) using (Mem, Asm) {
 }
 
 export "C" fn uefi_serial_put_hex(v: u64) using (Mem, Asm) {
-    uefi_serial_putc(48); // '0'
+    uefi_serial_putc(ASCII_ZERO); // '0'
     uefi_serial_putc(120); // 'x'
     var started: i32 = 0;
-    var shift: i32 = 60;
-    while shift >= 0 {
+    for step in 0..16 {
+        let shift = 60 - (step as i32) * 4;
         let d = ((v >> (shift as u64)) & 0xF) as u8;
-        if d != 0 || started != 0 || shift == 0 {
+        if d != 0 || started != 0 || step == 15 {
             if d < 10 {
-                uefi_serial_putc(48 + d);
+                uefi_serial_putc(ASCII_ZERO + d);
             } else {
                 uefi_serial_putc(87 + d); // 'a' - 10
             }
             started = 1;
         }
-        shift -= 4;
     }
 }
 
 export "C" fn uefi_serial_put_dec(v_in: u64) using (Mem, Asm) {
     var v = v_in;
     if v == 0 {
-        uefi_serial_putc(48);
+        uefi_serial_putc(ASCII_ZERO);
         return;
     }
     var buf: [u8; 24] = [0; 24];
     var n: usize = 0;
     while v > 0 && n < 23 {
-        buf[n] = (48 + (v % 10)) as u8;
+        buf[n] = (ASCII_ZERO + (v % 10)) as u8;
         v /= 10;
         n += 1;
     }
@@ -711,129 +763,129 @@ export "C" fn uefi_pt_pool_init(base: usize, pages: usize) using (Mem) {
     }
 }
 
-fn pt_pool_alloc_page() -> usize using (Mem, Asm) where static requires(0x1000 == 4096) {
+fn pt_pool_alloc_page() -> usize using (Mem, Asm) where static requires(PAGE_BYTES == 4096) {
     let base: usize = raw(Mem) { g_pt_pool_base };
     let used: usize = raw(Mem) { g_pt_pool_used };
     let pages: usize = raw(Mem) { g_pt_pool_pages };
     if base == 0 || used >= pages {
         return 0;
     }
-    let p = base + used * 4096;
+    let p = base + used * PAGE_BYTES;
     raw(Mem) {
         g_pt_pool_used = used + 1;
     }
-    uefi_memzero(p, 4096);
+    uefi_memzero(p, PAGE_BYTES);
     return p;
 }
 
-export "C" fn uefi_enable_gop_pat_wc(fb_phys: u64, fb_bytes: u64) using (Mem, Asm) where static requires(1 << 21 == 0x200000) {
+export "C" fn uefi_enable_gop_pat_wc(fb_phys: u64, fb_bytes: u64) using (Mem, Asm) where static requires(PAGE_2M_BYTES == 0x200000) {
     if fb_phys == 0 || fb_bytes == 0 {
         return;
     }
     var d1: u32 = 0;
     let d1_addr: usize = raw(Mem) { @ptr_to_int(@ptr_mut(d1)) };
     uefi_cpuid(1, 0, 0, 0, 0, d1_addr);
-    if (d1 & (1 << 16)) == 0 {
+    if (d1 & CPUID1_EDX_PAT) == 0 {
         return;
     }
 
     // Program IA32_PAT (MSR 0x277): PA4 (bits 39:32) = 0x01 (Write-Combining).
-    var pat = uefi_rdmsr(0x277);
-    pat = (pat & (~((0xFF as u64) << 32))) | ((1 as u64) << 32);
+    var pat = uefi_rdmsr(PAT_MSR);
+    pat = (pat & ~PAT_PA4_MASK) | PAT_PA4_WC;
     raw(Mem) { g_pat_msr_val = pat; }
-    uefi_wrmsr(0x277, pat);
+    uefi_wrmsr(PAT_MSR, pat);
 
     let cr0 = uefi_read_cr0();
     let cr3 = uefi_read_cr3();
-    if (cr0 & ((1 as u64) << 16)) != 0 {
-        uefi_write_cr0(cr0 & (~((1 as u64) << 16)));
+    if (cr0 & CR0_WP) != 0 {
+        uefi_write_cr0(cr0 & ~CR0_WP);
     }
 
-    let pml4 = (cr3 & 0x000FFFFFFFFFF000) as usize;
-    let start = fb_phys & (~(0xFFF as u64));
-    let end = (fb_phys + fb_bytes + 0xFFF) & (~(0xFFF as u64));
+    let pml4 = (cr3 & PAGE_ADDR_MASK) as usize;
+    let start = fb_phys & ~PAGE_OFFSET_MASK;
+    let end = (fb_phys + fb_bytes + PAGE_OFFSET_MASK) & ~PAGE_OFFSET_MASK;
     var marked: u64 = 0;
 
     var addr = start;
     while addr < end {
-        let i4 = ((addr >> 39) & 0x1FF) as usize;
-        let i3 = ((addr >> 30) & 0x1FF) as usize;
-        let i2 = ((addr >> 21) & 0x1FF) as usize;
-        let i1 = ((addr >> 12) & 0x1FF) as usize;
+        let i4 = ((addr >> PML4_SHIFT) & PAGE_TABLE_INDEX_MASK) as usize;
+        let i3 = ((addr >> PDPT_SHIFT) & PAGE_TABLE_INDEX_MASK) as usize;
+        let i2 = ((addr >> PD_SHIFT) & PAGE_TABLE_INDEX_MASK) as usize;
+        let i1 = ((addr >> PT_SHIFT) & PAGE_TABLE_INDEX_MASK) as usize;
 
-        let e4 = uefi_mmio_r64(pml4 + i4 * 8);
-        if (e4 & 1) == 0 {
+        let e4 = uefi_mmio_r64(pml4 + i4 * PAGE_TABLE_ENTRY_BYTES);
+        if (e4 & PAGE_PRESENT) == 0 {
             break;
         }
-        let pdpt = (e4 & 0x000FFFFFFFFFF000) as usize;
-        var e3 = uefi_mmio_r64(pdpt + i3 * 8);
-        if (e3 & 1) == 0 {
+        let pdpt = (e4 & PAGE_ADDR_MASK) as usize;
+        var e3 = uefi_mmio_r64(pdpt + i3 * PAGE_TABLE_ENTRY_BYTES);
+        if (e3 & PAGE_PRESENT) == 0 {
             break;
         }
 
         // Split 1 GiB huge page into 512 x 2 MiB pages
-        if (e3 & (1 << 7)) != 0 {
+        if (e3 & PAGE_PS) != 0 {
             let new_pd = pt_pool_alloc_page();
             if new_pd == 0 {
                 break;
             }
-            let base1g = e3 & 0x000FFFFFC0000000;
-            let flags = e3 & 0x800000000000007F;
+            let base1g = e3 & PAGE_1G_BASE_MASK;
+            let flags = e3 & PAGE_FLAGS_MASK;
             var pat_bit: u64 = 0;
-            if (e3 & (1 << 12)) != 0 {
-                pat_bit = 1 << 12;
+            if (e3 & PAGE_PAT) != 0 {
+                pat_bit = PAGE_PAT;
             }
             for k in 0..512 {
-                uefi_mmio_w64(new_pd + (k as usize) * 8, (base1g + (k << 21)) | flags | (1 << 7) | pat_bit);
+                uefi_mmio_w64(new_pd + (k as usize) * PAGE_TABLE_ENTRY_BYTES, (base1g + ((k as u64) << PD_SHIFT)) | flags | PAGE_PS | pat_bit);
             }
-            e3 = (new_pd as u64) | 0x03;
-            uefi_mmio_w64(pdpt + i3 * 8, e3);
+            e3 = (new_pd as u64) | PAGE_PRESENT_RW;
+            uefi_mmio_w64(pdpt + i3 * PAGE_TABLE_ENTRY_BYTES, e3);
         }
 
-        let pd = (e3 & 0x000FFFFFFFFFF000) as usize;
-        var e2 = uefi_mmio_r64(pd + i2 * 8);
-        if (e2 & 1) == 0 {
+        let pd = (e3 & PAGE_ADDR_MASK) as usize;
+        var e2 = uefi_mmio_r64(pd + i2 * PAGE_TABLE_ENTRY_BYTES);
+        if (e2 & PAGE_PRESENT) == 0 {
             break;
         }
 
-        if (e2 & (1 << 7)) != 0 {
-            let page2m_end = (addr & (~(0x1FFFFF as u64))) + 0x200000;
-            if (addr & 0x1FFFFF) == 0 && page2m_end <= end {
+        if (e2 & PAGE_PS) != 0 {
+            let page2m_end = (addr & ~PAGE_2M_MASK) + PAGE_2M_BYTES;
+            if (addr & PAGE_2M_MASK) == 0 && page2m_end <= end {
                 // PA4 for 2MiB PDE: PAT(bit 12)=1, PCD(bit 4)=0, PWT(bit 3)=0
-                uefi_mmio_w64(pd + i2 * 8, (e2 & (~((1 as u64 << 4) | (1 as u64 << 3)))) | ((1 as u64) << 12));
+                uefi_mmio_w64(pd + i2 * PAGE_TABLE_ENTRY_BYTES, (e2 & ~(PAGE_PCD | PAGE_PWT)) | PAGE_PAT);
                 marked += 512;
                 addr = page2m_end;
                 continue;
             }
             let new_pt = pt_pool_alloc_page();
             if new_pt == 0 {
-                addr += 0x1000;
+                addr += PAGE_BYTES_U64;
                 continue;
             }
-            let base2m = e2 & 0x000FFFFFFFE00000;
-            let flags = e2 & 0x800000000000007F;
+            let base2m = e2 & PAGE_2M_BASE_MASK;
+            let flags = e2 & PAGE_FLAGS_MASK;
             var pte_pat: u64 = 0;
-            if (e2 & (1 << 12)) != 0 {
-                pte_pat = 1 << 7;
+            if (e2 & PAGE_PAT) != 0 {
+                pte_pat = PAGE_PAT_4K;
             }
             for k in 0..512 {
-                uefi_mmio_w64(new_pt + (k as usize) * 8, (base2m + (k << 12)) | flags | pte_pat);
+                uefi_mmio_w64(new_pt + (k as usize) * PAGE_TABLE_ENTRY_BYTES, (base2m + ((k as u64) << PT_SHIFT)) | flags | pte_pat);
             }
-            e2 = (new_pt as u64) | 0x03;
-            uefi_mmio_w64(pd + i2 * 8, e2);
+            e2 = (new_pt as u64) | PAGE_PRESENT_RW;
+            uefi_mmio_w64(pd + i2 * PAGE_TABLE_ENTRY_BYTES, e2);
         }
 
-        let pt = (e2 & 0x000FFFFFFFFFF000) as usize;
-        let e1 = uefi_mmio_r64(pt + i1 * 8);
-        if (e1 & 1) != 0 {
-            uefi_mmio_w64(pt + i1 * 8, (e1 & (~((1 as u64 << 4) | (1 as u64 << 3)))) | ((1 as u64) << 7));
+        let pt = (e2 & PAGE_ADDR_MASK) as usize;
+        let e1 = uefi_mmio_r64(pt + i1 * PAGE_TABLE_ENTRY_BYTES);
+        if (e1 & PAGE_PRESENT) != 0 {
+            uefi_mmio_w64(pt + i1 * PAGE_TABLE_ENTRY_BYTES, (e1 & ~(PAGE_PCD | PAGE_PWT)) | PAGE_PAT_4K);
             marked += 1;
         }
-        addr += 0x1000;
+        addr += PAGE_BYTES_U64;
     }
 
     uefi_write_cr3(cr3);
-    if (cr0 & ((1 as u64) << 16)) != 0 {
+    if (cr0 & CR0_WP) != 0 {
         uefi_write_cr0(cr0);
     }
 
@@ -861,7 +913,7 @@ export "C" fn uefi_pat_msr_val() -> u64 using (Mem) {
 
 export "C" fn uefi_call1(fn_addr: usize, a1: u64) -> u64 using (Asm) {
     if fn_addr == 0 {
-        return 0x8000000000000002;
+        return UEFI_STATUS_INVALID_PARAMETER;
     }
     var fn_r = fn_addr as u64;
     var r1 = a1;
@@ -884,7 +936,7 @@ export "C" fn uefi_call1(fn_addr: usize, a1: u64) -> u64 using (Asm) {
 
 export "C" fn uefi_call2(fn_addr: usize, a1: u64, a2: u64) -> u64 using (Asm) {
     if fn_addr == 0 {
-        return 0x8000000000000002;
+        return UEFI_STATUS_INVALID_PARAMETER;
     }
     var fn_r = fn_addr as u64;
     var r1 = a1;
@@ -908,7 +960,7 @@ export "C" fn uefi_call2(fn_addr: usize, a1: u64, a2: u64) -> u64 using (Asm) {
 
 export "C" fn uefi_call3(fn_addr: usize, a1: u64, a2: u64, a3: u64) -> u64 using (Asm) {
     if fn_addr == 0 {
-        return 0x8000000000000002;
+        return UEFI_STATUS_INVALID_PARAMETER;
     }
     var fn_r = fn_addr as u64;
     var r1 = a1;
@@ -934,7 +986,7 @@ export "C" fn uefi_call3(fn_addr: usize, a1: u64, a2: u64, a3: u64) -> u64 using
 
 export "C" fn uefi_call4(fn_addr: usize, a1: u64, a2: u64, a3: u64, a4: u64) -> u64 using (Asm) {
     if fn_addr == 0 {
-        return 0x8000000000000002;
+        return UEFI_STATUS_INVALID_PARAMETER;
     }
     var fn_r = fn_addr as u64;
     var r1 = a1;
@@ -969,7 +1021,7 @@ export "C" fn uefi_call5(
     a5: u64
 ) -> u64 using (Asm) {
     if fn_addr == 0 {
-        return 0x8000000000000002;
+        return UEFI_STATUS_INVALID_PARAMETER;
     }
     var fn_r = fn_addr as u64;
     var r1 = a1;

@@ -238,10 +238,20 @@ export "C" fn fermix_vfs_load_file_table_half(
     half_idx: i64,
     inout sec: VfsSectorBuf,
 ) -> i64
-    where static requires(MAX_FILES == 16), requires(FILE_NAME_MAX == 32), requires(MAX_FILE_BYTES == 512)
+    where static requires(MAX_FILES == 16), requires(FILE_NAME_MAX == 32), requires(MAX_FILE_BYTES == 512), requires(DATA_START_SECTOR == 8), requires(DATA_END_SECTOR == 24)
 {
     if half_idx < 0 || half_idx > 1 {
         return VFS_ERR_BAD_SECTOR;
+    }
+    for i in 0..8 {
+        let base = i * 64;
+        let in_use = read_le32(inout sec, base);
+        if in_use != 0 {
+            let data_sec = read_le32(inout sec, base + 8);
+            if data_sec < DATA_START_SECTOR || data_sec >= DATA_END_SECTOR {
+                return VFS_ERR_BAD_SECTOR;
+            }
+        }
     }
     let start_slot = half_idx * 8;
     for i in 0..8 {
@@ -476,12 +486,16 @@ export "C" fn fermix_vfs_list_dir(
 
 @no_recursion
 export "C" fn fermix_vfs_file_sector(inout vfs: VfsState, file_slot: i64) -> i64
-    where static requires(MAX_FILES == 16)
+    where static requires(MAX_FILES == 16), requires(DATA_START_SECTOR == 8), requires(DATA_END_SECTOR == 24)
 {
     if file_slot < 0 || file_slot >= MAX_FILES || vfs.file_in_use[file_slot] == 0 {
         return VFS_ERR_NOT_FOUND;
     }
-    return vfs.file_data_sector[file_slot] as i64;
+    let data_sec = vfs.file_data_sector[file_slot];
+    if data_sec < DATA_START_SECTOR || data_sec >= DATA_END_SECTOR {
+        return VFS_ERR_BAD_SECTOR;
+    }
+    return data_sec as i64;
 }
 
 @no_recursion
@@ -700,6 +714,69 @@ export "C" fn fermix_vfs_self_test() -> i64
        vfs2.file_count != saved_files || vfs2.next_data_sector != saved_next {
         return -30;
     }
+
+    // 5. Reject out-of-bounds in-use file_data_sector atomically in load_file_table_half.
+    let saved_mounted = vfs2.mounted;
+    let saved_f0_use = vfs2.file_in_use[0];
+    let saved_f0_dir = vfs2.file_dir_id[0];
+    let saved_f0_sec = vfs2.file_data_sector[0];
+    let saved_f0_sz = vfs2.file_size[0];
+    let saved_f0_nlen = vfs2.file_name_len[0];
+    let saved_f0_b0 = vfs2.file_names[0];
+
+    var bad_ft: VfsSectorBuf = @zeroed();
+    // Entry 0 is valid; entry 1 is in-use with an invalid data_sector (proves atomicity).
+    write_le32(inout bad_ft, 0, 1);
+    write_le32(inout bad_ft, 4, 2);
+    write_le32(inout bad_ft, 8, DATA_START_SECTOR);
+    write_le32(inout bad_ft, 12, 1);
+    write_le32(inout bad_ft, 16, 1);
+    bad_ft.bytes[20] = 122; // 'z'
+
+    // Reject sector 2 (superblock).
+    write_le32(inout bad_ft, 64, 1);
+    write_le32(inout bad_ft, 68, 2);
+    write_le32(inout bad_ft, 72, SB_SECTOR as u32);
+    if vfs2.inout.load_file_table_half(0, inout bad_ft) != VFS_ERR_BAD_SECTOR { return -31; }
+    if vfs2.mounted != saved_mounted || vfs2.file_in_use[0] != saved_f0_use ||
+       vfs2.file_dir_id[0] != saved_f0_dir || vfs2.file_data_sector[0] != saved_f0_sec ||
+       vfs2.file_size[0] != saved_f0_sz || vfs2.file_name_len[0] != saved_f0_nlen ||
+       vfs2.file_names[0] != saved_f0_b0 {
+        return -32;
+    }
+
+    // Reject sector 0.
+    write_le32(inout bad_ft, 72, 0);
+    if vfs2.inout.load_file_table_half(0, inout bad_ft) != VFS_ERR_BAD_SECTOR { return -33; }
+    if vfs2.file_data_sector[0] != saved_f0_sec || vfs2.file_names[0] != saved_f0_b0 {
+        return -34;
+    }
+
+    // Reject sector 24 (DATA_END_SECTOR, exclusive upper bound).
+    write_le32(inout bad_ft, 72, DATA_END_SECTOR);
+    if vfs2.inout.load_file_table_half(0, inout bad_ft) != VFS_ERR_BAD_SECTOR { return -35; }
+    if vfs2.file_data_sector[0] != saved_f0_sec || vfs2.file_names[0] != saved_f0_b0 {
+        return -36;
+    }
+
+    // Reject bad half_idx=1 without setting vfs.mounted = 1.
+    var vfs3: VfsState = @zeroed();
+    vfs3.inout.init();
+    if vfs3.inout.load_file_table_half(1, inout bad_ft) != VFS_ERR_BAD_SECTOR { return -37; }
+    if vfs3.mounted != 0 || vfs3.file_in_use[8] != 0 {
+        return -38;
+    }
+
+    // Accept valid boundary sectors (DATA_START_SECTOR and DATA_END_SECTOR - 1).
+    write_le32(inout bad_ft, 72, DATA_END_SECTOR - 1);
+    if vfs3.inout.load_file_table_half(1, inout bad_ft) != VFS_OK { return -39; }
+    if vfs3.mounted != 1 { return -40; }
+    if fermix_vfs_file_sector(inout vfs3, 8) != (DATA_START_SECTOR as i64) { return -41; }
+    if fermix_vfs_file_sector(inout vfs3, 9) != ((DATA_END_SECTOR - 1) as i64) { return -42; }
+
+    // Hardened fermix_vfs_file_sector rejects corrupted in-memory sector.
+    vfs3.file_data_sector[9] = SB_SECTOR as u32;
+    if fermix_vfs_file_sector(inout vfs3, 9) != VFS_ERR_BAD_SECTOR { return -43; }
     return 0;
 }
 

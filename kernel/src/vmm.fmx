@@ -15,6 +15,7 @@ const ENTRIES_PER_TABLE: i64 = 512;
 const MAX_TABLES: i64 = 8;           // 8 * 512 = 4096 entries (32 KiB)
 const TOTAL_ENTRIES: i64 = 4096;
 const PHYS_ADDR_LIMIT: i64 = 4503599627370496; // 1 << 52
+const VIRT_ADDR_LIMIT: i64 = 140737488355328;  // 1 << 47 (0x0000_8000_0000_0000, lower canonical 48-bit limit)
 
 const PERM_RX: i64 = 1;
 const PERM_RO_NX: i64 = 2;
@@ -264,7 +265,7 @@ export "C" fn fermix_vmm_map_4k(inout vmm: VmmPageTables, virt: i64, phys: i64, 
     if leaf_flags == 0 {
         return -4; // Unknown permission mode
     }
-    if (virt & 4095) != 0 || (phys & 4095) != 0 || virt < 0 || phys < 0 {
+    if (virt & 4095) != 0 || (phys & 4095) != 0 || virt < 0 || phys < 0 || virt >= VIRT_ADDR_LIMIT {
         return -1;
     }
     if phys >= PHYS_ADDR_LIMIT {
@@ -306,7 +307,7 @@ export "C" fn fermix_vmm_map_2m(inout vmm: VmmPageTables, virt: i64, phys: i64, 
     if leaf_flags == 0 {
         return -4;
     }
-    if (virt & (PAGE_2M - 1)) != 0 || (phys & (PAGE_2M - 1)) != 0 || virt < 0 || phys < 0 {
+    if (virt & (PAGE_2M - 1)) != 0 || (phys & (PAGE_2M - 1)) != 0 || virt < 0 || phys < 0 || virt >= VIRT_ADDR_LIMIT {
         return -1;
     }
     if phys >= PHYS_ADDR_LIMIT {
@@ -342,7 +343,7 @@ export "C" fn fermix_vmm_map_2m(inout vmm: VmmPageTables, virt: i64, phys: i64, 
 }
 
 export "C" fn fermix_vmm_unmap_4k(inout vmm: VmmPageTables, virt: i64) -> i64 {
-    if (virt & 4095) != 0 || virt < 0 {
+    if (virt & 4095) != 0 || virt < 0 || virt >= VIRT_ADDR_LIMIT {
         return -1;
     }
     let pml4_i = (virt >> 39) & 511;
@@ -378,7 +379,7 @@ export "C" fn fermix_vmm_unmap_4k(inout vmm: VmmPageTables, virt: i64) -> i64 {
 }
 
 export "C" fn fermix_vmm_translate(inout vmm: VmmPageTables, virt: i64) -> i64 {
-    if virt < 0 {
+    if virt < 0 || virt >= VIRT_ADDR_LIMIT {
         return -1;
     }
     let pml4_i = (virt >> 39) & 511;
@@ -417,7 +418,7 @@ export "C" fn fermix_vmm_translate(inout vmm: VmmPageTables, virt: i64) -> i64 {
 }
 
 export "C" fn fermix_vmm_get_pte(inout vmm: VmmPageTables, virt: i64) -> u64 {
-    if virt < 0 {
+    if virt < 0 || virt >= VIRT_ADDR_LIMIT {
         return 0;
     }
     let pml4_i = (virt >> 39) & 511;
@@ -571,6 +572,52 @@ export "C" fn fermix_vmm_self_test_2m() -> i64 {
     let rc = vmm.inout.verify_wx_2m(0x60000000, 0x30000000);
     if rc != 0 {
         return -100 + rc;
+    }
+    // Verify non-canonical virtual addresses fail closed and never alias onto 0x4000.
+    if vmm.inout.init(0x00100000) != 0 {
+        return -200;
+    }
+    let canon_va: i64 = 0x4000;
+    let canon_pa: i64 = 0x20000000;
+    let other_pa: i64 = 0x20200000;
+    let one: i64 = 1;
+    let alias_va: i64 = (one << 48) + 0x4000;
+    let limit_va: i64 = VIRT_ADDR_LIMIT;
+    if vmm.inout.map_4k(canon_va, canon_pa, PERM_RW_NX) != 0 {
+        return -201;
+    }
+    if vmm.inout.map_4k(alias_va, other_pa, PERM_RW_NX) != -1 {
+        return -202;
+    }
+    if vmm.inout.map_2m(alias_va, other_pa, PERM_RW_NX) != -1 {
+        return -203;
+    }
+    if vmm.inout.unmap_4k(alias_va) != -1 {
+        return -204;
+    }
+    if vmm.inout.translate(alias_va) != -1 {
+        return -205;
+    }
+    if vmm.inout.get_pte(alias_va) != 0 {
+        return -206;
+    }
+    if vmm.inout.map_4k(limit_va, other_pa, PERM_RW_NX) != -1 {
+        return -207;
+    }
+    if vmm.inout.map_2m(limit_va, other_pa, PERM_RW_NX) != -1 {
+        return -208;
+    }
+    if vmm.inout.unmap_4k(limit_va) != -1 {
+        return -209;
+    }
+    if vmm.inout.translate(limit_va) != -1 {
+        return -210;
+    }
+    if vmm.inout.get_pte(limit_va) != 0 {
+        return -211;
+    }
+    if vmm.inout.translate(canon_va) != canon_pa {
+        return -212;
     }
     return 0;
 }

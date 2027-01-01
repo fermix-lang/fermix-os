@@ -145,10 +145,23 @@ fn rgb_pack(sink c: Rgb, fmt: u32) -> u32
     return selected.reduce_add() as u32;
 }
 
+// Clamp blend alpha to [0, 255].
+@no_recursion
+fn clamp_alpha(alpha: i64) -> i64 {
+    if alpha < 0 {
+        return 0;
+    }
+    if alpha > 255 {
+        return 255;
+    }
+    return alpha;
+}
+
 // Blend two `Rgb` colors with integer alpha using pure math operator overloads.
 @no_recursion
 fn rgb_blend(bg: Rgb, fg: Rgb, alpha: i64) -> Rgb {
-    let a = Rgb.{ r: alpha, g: alpha, b: alpha };
+    let ca = clamp_alpha(alpha);
+    let a = Rgb.{ r: ca, g: ca, b: ca };
     let inv = Rgb.{ r: 255, g: 255, b: 255 } - a;
     let bias = Rgb.{ r: 127, g: 127, b: 127 };
     let scale = Rgb.{ r: 255, g: 255, b: 255 };
@@ -161,9 +174,10 @@ fn rgb_blend(bg: Rgb, fg: Rgb, alpha: i64) -> Rgb {
 // `Simd[i64, 4]` lane-parallel alpha blend (exercises add/sub/mul/reduce_add).
 @no_recursion
 fn simd_blend(bg: Rgb, fg: Rgb, alpha: i64) -> Rgb {
+    let ca = clamp_alpha(alpha);
     let bgv = Simd[i64, 4].{ bg.r, bg.g, bg.b, 0 };
     let fgv = Simd[i64, 4].{ fg.r, fg.g, fg.b, 0 };
-    let a = Simd[i64, 4].splat(alpha);
+    let a = Simd[i64, 4].splat(ca);
     let inv = Simd[i64, 4].splat(255) - a;
     let mixed = bgv * inv + fgv * a + Simd[i64, 4].splat(127);
     return Rgb.{
@@ -189,7 +203,8 @@ export "C" fn fermix_fb_blend_color(pixel_format: u32, bg: u32, fg: u32, alpha: 
 {
     let bg_c = rgb_from_packed(pixel_format, bg);
     let fg_c = rgb_from_packed(pixel_format, fg);
-    let blended = rgb_blend(bg_c, fg_c, alpha as i64);
+    let ca = clamp_alpha(alpha as i64);
+    let blended = rgb_blend(bg_c, fg_c, ca);
     return blended.sink.pack(pixel_format);
 }
 
@@ -708,6 +723,37 @@ export "C" fn fermix_fb_self_test() -> i64
     }
     if fermix_fb_blend_color(FB_FMT_BGRX, 0x000000, 0xFFFFFF, 128) != 0x00808080 {
         return -29;
+    }
+    // 9. Alpha clamping boundary assertions (#168)
+    if fermix_fb_blend_color(FB_FMT_BGRX, 0x000000, 0xFFFFFF, 0) != 0x000000 {
+        return -30;
+    }
+    if fermix_fb_blend_color(FB_FMT_BGRX, 0x000000, 0xFFFFFF, 255) != 0x00FFFFFF {
+        return -31;
+    }
+    if fermix_fb_blend_color(FB_FMT_BGRX, 0x000000, 0xFFFFFF, 256) != 0x00FFFFFF {
+        return -32;
+    }
+    if fermix_fb_blend_color(FB_FMT_BGRX, 0x000000, 0xFFFFFF, 300) != 0x00FFFFFF {
+        return -33;
+    }
+    if fermix_fb_blend_color(FB_FMT_BGRX, 0x000000, 0xFFFFFF, 0xFFFFFFFF) != 0x00FFFFFF {
+        return -34;
+    }
+    let rgb_neg1 = rgb_blend(bg_c, fg_c, -1);
+    let simd_neg1 = simd_blend(bg_c, fg_c, -1);
+    if !(rgb_neg1 == simd_neg1) || !(rgb_neg1 == Rgb.{ r: 0, g: 0, b: 0 }) {
+        return -35;
+    }
+    let rgb_256 = rgb_blend(bg_c, fg_c, 256);
+    let simd_256 = simd_blend(bg_c, fg_c, 256);
+    if !(rgb_256 == simd_256) || !(rgb_256 == Rgb.{ r: 255, g: 255, b: 255 }) {
+        return -36;
+    }
+    let rgb_300 = rgb_blend(bg_c, fg_c, 300);
+    let simd_300 = simd_blend(bg_c, fg_c, 300);
+    if !(rgb_300 == simd_300) || !(rgb_300 == Rgb.{ r: 255, g: 255, b: 255 }) {
+        return -37;
     }
     return 0;
 }

@@ -218,23 +218,42 @@ export "C" fn fermix_wm_dirty_add(
     if wm.screen_w <= 0 || wm.screen_h <= 0 || w <= 0 || h <= 0 {
         return 0;
     }
+    if x >= wm.screen_w || y >= wm.screen_h {
+        return 0;
+    }
     var nx0 = x;
     var ny0 = y;
-    var nx1 = x + w;
-    var ny1 = y + h;
+    var nx1: i64 = 0;
+    var ny1: i64 = 0;
 
-    if nx0 < 0 {
+    if x >= 0 {
+        if w >= wm.screen_w - x {
+            nx1 = wm.screen_w;
+        } else {
+            nx1 = x + w;
+        }
+    } else {
         nx0 = 0;
+        nx1 = x + w;
+        if nx1 > wm.screen_w {
+            nx1 = wm.screen_w;
+        }
     }
-    if ny0 < 0 {
+
+    if y >= 0 {
+        if h >= wm.screen_h - y {
+            ny1 = wm.screen_h;
+        } else {
+            ny1 = y + h;
+        }
+    } else {
         ny0 = 0;
+        ny1 = y + h;
+        if ny1 > wm.screen_h {
+            ny1 = wm.screen_h;
+        }
     }
-    if nx1 > wm.screen_w {
-        nx1 = wm.screen_w;
-    }
-    if ny1 > wm.screen_h {
-        ny1 = wm.screen_h;
-    }
+
     if nx1 <= nx0 || ny1 <= ny0 {
         return 0;
     }
@@ -360,7 +379,7 @@ export "C" fn fermix_wm_init(
 
 @no_recursion
 export "C" fn fermix_wm_set_bottom_panel(inout wm: WmCompositor, panel_h: i64) -> i64 {
-    if panel_h < 0 || wm.topbar_h + panel_h >= wm.screen_h {
+    if panel_h < 0 || wm.topbar_h < 0 || wm.screen_h <= wm.topbar_h || panel_h >= wm.screen_h - wm.topbar_h {
         return -1;
     }
     wm.bottom_panel_h = panel_h;

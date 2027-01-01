@@ -7,8 +7,12 @@ contract-scoped suite covering `panel.fmx`, `terminal.fmx`, `filer.fmx`, and
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -238,6 +242,147 @@ class DesktopCompositorContractsTests(unittest.TestCase):
         self.assertIn("fermix_desktop_iso_demo_upgrade_panel(", uefi_hal)
         self.assertIn("fermix_desktop_iso_self_test()", uefi_hal)
         self.assertIn("[fermix-uefi] D4 RING3_HOTUPG ok |", uefi_hal)
+
+    # --- wm_comp.fmx: overflow-free signed bounds & dirty-rect clipping ----
+
+    def test_wm_comp_signed_bounds_and_dirty_clip_contracts(self) -> None:
+        wm_src_path = ROOT / "kernel" / "src" / "wm_comp.fmx"
+        src = wm_src_path.read_text(encoding="utf-8")
+
+        # Source-level contract guards
+        self.assertIn(
+            "if panel_h < 0 || wm.topbar_h < 0 || wm.screen_h <= wm.topbar_h "
+            "|| panel_h >= wm.screen_h - wm.topbar_h",
+            src,
+        )
+        self.assertNotIn("wm.topbar_h + panel_h >= wm.screen_h", src)
+        self.assertIn("if x >= wm.screen_w || y >= wm.screen_h", src)
+        self.assertIn("if w >= wm.screen_w - x", src)
+        self.assertIn("if h >= wm.screen_h - y", src)
+
+        local_fermix1 = Path.home() / "tools" / "bin" / "fermix1"
+        fermix1 = (
+            os.environ.get("FERMIX1")
+            or shutil.which("fermix1")
+            or (str(local_fermix1) if local_fermix1.is_file() else None)
+        )
+        local_gcc = Path.home() / "tools" / "gcc16" / "bin" / "gcc"
+        cc = (
+            os.environ.get("CC")
+            or (str(local_gcc) if local_gcc.is_file() else None)
+            or shutil.which("gcc")
+            or shutil.which("cc")
+        )
+        if not fermix1 or not cc:
+            self.skipTest("fermix1 or C compiler not available")
+
+        # Lower legacy `wm.inout.<method>(...)` sugar only in the temp copy so
+        # newer fermix1 (which enforces E1007) can emit C23 directly.
+        def _lower_wm_method(m: re.Match[str]) -> str:
+            name = m.group(1)
+            args = m.group(2).strip()
+            target = "focus_highest_visible" if name == "highest_visible" else f"fermix_wm_{name}"
+            if not args:
+                return f"{target}(inout wm)"
+            return f"{target}(inout wm, {args})"
+
+        lowered = re.sub(r"wm\.inout\.([a-z_]+)\(([^)]*)\)", _lower_wm_method, src)
+
+        harness_c = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "wm_comp_check.c"
+
+int main(void) {
+    if (fermix_wm_comp_self_test() != 0) return 1;
+
+    static WmCompositor wm;
+    memset(&wm, 0, sizeof(wm));
+    if (fermix_wm_init(&wm, 1280, 800, 32, 1) != 0) return 2;
+    if (fermix_wm_set_bottom_panel(&wm, 40) != 0) return 3;
+    if (wm.bottom_panel_h != 40) return 4;
+
+    if (fermix_wm_set_bottom_panel(&wm, 9223372036854775797LL) != -1) return 5;
+    if (wm.bottom_panel_h != 40) return 6;
+
+    wm.topbar_h = -5;
+    if (fermix_wm_set_bottom_panel(&wm, 10) != -1) return 7;
+    if (wm.bottom_panel_h != 40) return 8;
+
+    wm.topbar_h = 800;
+    if (fermix_wm_set_bottom_panel(&wm, 10) != -1) return 9;
+    wm.topbar_h = 900;
+    if (fermix_wm_set_bottom_panel(&wm, 10) != -1) return 10;
+
+    memset(&wm, 0, sizeof(wm));
+    if (fermix_wm_init(&wm, 1280, 800, 32, 1) != 0) return 11;
+
+    if (fermix_wm_dirty_add(&wm, 9223372036854775792LL, 0, 32, 32) != 0) return 12;
+    if (fermix_wm_dirty_count(&wm) != 0) return 13;
+
+    if (fermix_wm_dirty_add(&wm, 100, 100,
+                            9223372036854775797LL, 9223372036854775797LL) != 1) {
+        return 14;
+    }
+    if (fermix_wm_dirty_count(&wm) != 1) return 15;
+    WmRect r = {0};
+    if (fermix_wm_dirty_get(&wm, 0, &r) != 1) return 16;
+    if (r.x0 != 100 || r.y0 != 100 || r.x1 != 1280 || r.y1 != 800) return 17;
+
+    fermix_wm_dirty_clear(&wm);
+    if (fermix_wm_dirty_add(&wm, -10, -10, 50, 50) != 1) return 18;
+    if (fermix_wm_dirty_count(&wm) != 1) return 19;
+    if (fermix_wm_dirty_get(&wm, 0, &r) != 1) return 20;
+    if (r.x0 != 0 || r.y0 != 0 || r.x1 != 40 || r.y1 != 40) return 21;
+
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fmx_tmp = td_path / "wm_comp_check.fmx"
+            fmx_tmp.write_text(lowered, encoding="utf-8")
+            prefix = td_path / "wm_comp_check"
+            emit = subprocess.run(
+                [fermix1, "emit", "--lib", str(fmx_tmp), str(prefix)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(emit.returncode, 0, f"emit wm_comp failed: {emit.stderr}")
+
+            harness_path = td_path / "harness.c"
+            harness_path.write_text(harness_c, encoding="utf-8")
+            exe = td_path / "harness"
+            comp = subprocess.run(
+                [
+                    cc,
+                    "-pipe",
+                    "-std=c2x",
+                    "-O1",
+                    "-Wall",
+                    "-Wextra",
+                    "-fsanitize=undefined",
+                    "-fno-sanitize-recover=all",
+                    "-I",
+                    str(td_path),
+                    str(harness_path),
+                    "-o",
+                    str(exe),
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(comp.returncode, 0, f"compile failed: {comp.stderr}")
+
+            run = subprocess.run([str(exe)], cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(
+                run.returncode,
+                0,
+                f"runtime failed (rc={run.returncode}): {run.stderr}",
+            )
 
 
 if __name__ == "__main__":

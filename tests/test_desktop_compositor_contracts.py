@@ -384,6 +384,149 @@ int main(void) {
                 f"runtime failed (rc={run.returncode}): {run.stderr}",
             )
 
+    def test_terminal_bind_cap_rejects_duplicate_name(self) -> None:
+        term_src_path = ROOT / "kernel" / "src" / "terminal.fmx"
+        src = term_src_path.read_text(encoding="utf-8")
+
+        # Source-level duplicate guard check
+        self.assertIn("return -3;", src)
+
+        local_fermix1 = Path.home() / "tools" / "bin" / "fermix1"
+        fermix1 = (
+            os.environ.get("FERMIX1")
+            or shutil.which("fermix1")
+            or (str(local_fermix1) if local_fermix1.is_file() else None)
+        )
+        local_gcc = Path.home() / "tools" / "gcc16" / "bin" / "gcc"
+        cc = (
+            os.environ.get("CC")
+            or (str(local_gcc) if local_gcc.is_file() else None)
+            or shutil.which("gcc")
+            or shutil.which("cc")
+        )
+        if not fermix1 or not cc:
+            self.skipTest("fermix1 or C compiler not available")
+
+        method_map = {
+            "grid": "recompute_grid",
+            "viewport_maximized": "fermix_term_viewport_maximized",
+            "viewport_floating": "fermix_term_viewport_floating",
+            "ring_slot": "alloc_ring_slot",
+            "input_cursor": "recompute_input_cursor",
+            "push_line": "fermix_term_push_line",
+            "input_token": "eq_input_token",
+            "short_tag": "push_short_tag",
+            "term_cap": "find_term_cap",
+            "input_byte": "fermix_term_input_byte",
+            "dispatch_cmd": "fermix_term_dispatch_cmd",
+            "cmd_4": "feed_cmd_4",
+            "init": "fermix_term_init",
+            "set_viewport": "fermix_term_set_viewport",
+            "bind_cap": "fermix_term_bind_cap",
+            "scroll_up": "fermix_term_scroll_up",
+            "scroll_down": "fermix_term_scroll_down",
+        }
+
+        def _lower_term_method(m: re.Match[str]) -> str:
+            recv = m.group(1)
+            name = m.group(2)
+            args = m.group(3).strip()
+            target = method_map[name]
+            if not args:
+                return f"{target}(inout {recv})"
+            return f"{target}(inout {recv}, {args})"
+
+        lowered = re.sub(
+            r"\b([a-zA-Z_][a-zA-Z0-9_.]*)\.inout\.([a-z0-9_]+)\(([^)]*)\)",
+            _lower_term_method,
+            src,
+        )
+
+        harness_c = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include "terminal_check.c"
+
+int main(void) {
+    if (fermix_terminal_self_test() != 0) return 1;
+
+    static TerminalState t;
+    memset(&t, 0, sizeof(t));
+    if (fermix_term_init(&t, 1280, 800, 32, 1) != 0) return 2;
+
+    TermTextBuf docs = {0};
+    docs.bytes[0] = 'd';
+    docs.bytes[1] = 'o';
+    docs.bytes[2] = 'c';
+    docs.bytes[3] = 's';
+    docs.len = 4;
+    if (fermix_term_bind_cap(&t, &docs, 1u) != 0) return 3;
+    if (fermix_term_bind_cap(&t, &docs, 0u) != -3) return 4;
+
+    TermTextBuf tmp = {0};
+    tmp.bytes[0] = 't';
+    tmp.bytes[1] = 'm';
+    tmp.bytes[2] = 'p';
+    tmp.len = 3;
+    if (fermix_term_bind_cap(&t, &tmp, 3u) != 1) return 5;
+
+    const char *cmd = "ls @docs";
+    for (size_t i = 0; cmd[i] != '\0'; i++) {
+        fermix_term_input_byte(&t, (uint8_t)cmd[i]);
+    }
+    if (fermix_term_dispatch_cmd(&t) != 3) return 6;
+    if (t.last_ls_cap_idx != 0) return 7;
+    if (t.cap_rights[0] != 1u) return 8;
+
+    return 0;
+}
+"""
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            fmx_tmp = td_path / "terminal_check.fmx"
+            fmx_tmp.write_text(lowered, encoding="utf-8")
+            prefix = td_path / "terminal_check"
+            emit = subprocess.run(
+                [fermix1, "emit", "--lib", str(fmx_tmp), str(prefix)],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(emit.returncode, 0, f"emit terminal failed: {emit.stderr}")
+
+            harness_path = td_path / "harness.c"
+            harness_path.write_text(harness_c, encoding="utf-8")
+            exe = td_path / "harness"
+            comp = subprocess.run(
+                [
+                    cc,
+                    "-pipe",
+                    "-std=c2x",
+                    "-O1",
+                    "-Wall",
+                    "-Wextra",
+                    "-fsanitize=undefined",
+                    "-fno-sanitize-recover=all",
+                    "-I",
+                    str(td_path),
+                    str(harness_path),
+                    "-o",
+                    str(exe),
+                ],
+                cwd=ROOT,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(comp.returncode, 0, f"compile failed: {comp.stderr}")
+
+            run = subprocess.run([str(exe)], cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(
+                run.returncode,
+                0,
+                f"runtime failed (rc={run.returncode}): {run.stderr}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

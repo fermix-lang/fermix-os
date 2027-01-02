@@ -286,9 +286,22 @@ export "C" fn fermix_term_bind_cap(
     }
     var slot: i64 = -1;
     for i in 0..TERM_MAX_CAPS {
-        if t.cap_used[i] == 0 {
+        if t.cap_used[i] != 0 {
+            if t.cap_name_len[i] == name.len {
+                let base = i * TERM_CAP_NAME_MAX;
+                var same: i64 = 1;
+                for k in 0..name.len {
+                    if t.cap_names[base + k] != name.bytes[k] {
+                        same = 0;
+                        break;
+                    }
+                }
+                if same == 1 {
+                    return -3;
+                }
+            }
+        } else if slot < 0 {
             slot = i;
-            break;
         }
     }
     if slot < 0 {
@@ -740,6 +753,9 @@ export "C" fn fermix_terminal_self_test() -> i64
     if term.inout.bind_cap(inout docs_name, TERM_CAP_READ) != 0 {
         return -16;
     }
+    if term.inout.bind_cap(inout docs_name, 0) != -3 {
+        return -38;
+    }
     var tmp_name: TermTextBuf = @zeroed();
     tmp_name.bytes[0] = 116; // t
     tmp_name.bytes[1] = 109; // m
@@ -796,6 +812,9 @@ export "C" fn fermix_terminal_self_test() -> i64
     term.inout.input_byte(115); // s
     if term.inout.dispatch_cmd() != TERM_CMD_LS {
         return -25;
+    }
+    if term.last_ls_cap_idx != 0 || term.cap_rights[0] != TERM_CAP_READ {
+        return -39;
     }
     // `sysinfo`
     term.inout.input_byte(115);

@@ -15,28 +15,25 @@
 .align 16
 .global uefi_ap_tramp_start
 .global uefi_ap_tramp_end
-.global uefi_ap_patch_gdtr_load
 .global uefi_ap_patch_pm32_jmp
 .global uefi_ap_patch_lm64_jmp
 .global uefi_ap_patch_gdtr_base
-.global uefi_ap_patch_mb_cr3
-.global uefi_ap_patch_mb_stack
-.global uefi_ap_patch_mb_entry
-.global uefi_ap_patch_mb_slot
 
 .code16
 uefi_ap_tramp_start:
     cli
     cld
-    /* Set DS = CS so 16-bit loads relative to tramp_phys work directly. */
+    /* Set DS = CS so 16-bit loads relative to tramp_phys work directly.
+     * Save linear trampoline base (CS << 4) in EBP for 32-bit mailbox CR3 lookup. */
     movw %cs, %ax
     movw %ax, %ds
     movw %ax, %es
     movw %ax, %ss
+    movzwl %ax, %ebp
+    shll $4, %ebp
 
     /* lgdtl (tramp_gdtr - uefi_ap_tramp_start) relative to DS (= tramp_phys >> 4) */
     .byte 0x66, 0x0F, 0x01, 0x16
-uefi_ap_patch_gdtr_load:
     .word (tramp_gdtr - uefi_ap_tramp_start)
 
     /* Enable Protected Mode (CR0.PE = 1) */
@@ -60,15 +57,13 @@ ap_pm32:
     movw %ax, %fs
     movw %ax, %gs
 
-    /* movl (tramp_phys + 0xF00), %eax -> CR3 */
-    .byte 0xA1
-uefi_ap_patch_mb_cr3:
-    .long 0x00000F00
+    /* Load CR3 from mailbox +0xF00 using linear base in EBP. */
+    movl 0xF00(%ebp), %eax
     movl %eax, %cr3
 
-    /* Enable PAE (CR4.PAE = bit 5) and SSE/OSFXSR (bit 9) */
+    /* Enable PAE (CR4.PAE = bit 5), OSFXSR (bit 9), and OSXMMEXCPT (bit 10) */
     movl %cr4, %eax
-    orl $((1 << 5) | (1 << 9)), %eax
+    orl $((1 << 5) | (1 << 9) | (1 << 10)), %eax
     movl %eax, %cr4
 
     /* Enable Long Mode (LME = bit 8) and NXE (bit 11) in IA32_EFER */
@@ -77,11 +72,11 @@ uefi_ap_patch_mb_cr3:
     orl $((1 << 8) | (1 << 11)), %eax
     wrmsr
 
-    /* Enable Paging (CR0.PG = bit 31), Write Protect (CR0.WP = bit 16),
-     * Monitor Coprocessor (CR0.MP = bit 1), and clear Emulation (CR0.EM = bit 2)
-     * so SSE instructions never #UD on strict firmware. */
+    /* Clear CR0.CD (bit 30), CR0.NW (bit 29), CR0.TS (bit 3), and CR0.EM (bit 2),
+     * then enable Paging (CR0.PG = bit 31), Write Protect (CR0.WP = bit 16),
+     * and Monitor Coprocessor (CR0.MP = bit 1) so SSE never #UD/#NM and AP runs cached. */
     movl %cr0, %eax
-    andl $~(1 << 2), %eax
+    andl $~((1 << 30) | (1 << 29) | (1 << 3) | (1 << 2)), %eax
     orl $((1 << 31) | (1 << 16) | (1 << 1)), %eax
     movl %eax, %cr0
 
@@ -101,26 +96,18 @@ ap_lm64:
     movw %ax, %fs
     movw %ax, %gs
 
-    /* Load RSP from mailbox +0xF08 (mov abs32 -> rbx, then mov (%rbx), %rsp) */
-    .byte 0xBB
-uefi_ap_patch_mb_stack:
-    .long 0x00000F08
-    movq (%rbx), %rsp
+    /* Compute mailbox base (tramp_phys + 0xF00) via RIP-relative LEA. */
+    leaq (uefi_ap_tramp_start + 0xF00)(%rip), %rbx
+    movq 0x08(%rbx), %rsp
     andq $-16, %rsp
     subq $32, %rsp /* Microsoft x64 shadow space */
     xorq %rbp, %rbp
 
     /* Load RCX = cpu_slot (MS x64 first arg) from mailbox +0xF18 */
-    .byte 0xBB
-uefi_ap_patch_mb_slot:
-    .long 0x00000F18
-    movq (%rbx), %rcx
+    movq 0x18(%rbx), %rcx
 
     /* Load RAX = entry_rip from mailbox +0xF10 and call */
-    .byte 0xBB
-uefi_ap_patch_mb_entry:
-    .long 0x00000F10
-    movq (%rbx), %rax
+    movq 0x10(%rbx), %rax
     call *%rax
 
 ap_halt_forever:

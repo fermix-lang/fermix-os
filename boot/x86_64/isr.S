@@ -100,10 +100,7 @@ isr_common_stub:
     pushq %rax
 
     movq %rsp, %rdi
-    movq %rsp, %rbx
-    andq $-16, %rsp
     call x86_64_exception_handler
-    movq %rbx, %rsp
 
     popq %rax
     popq %rbx
@@ -128,107 +125,50 @@ isr_common_stub:
     addq $16, %rsp
     iretq
 
-/* IDT vector 32: 8259 PIC Master IRQ0 (PIT Channel 0 periodic timer). */
-.global irq0_stub
-irq0_stub:
+/* Common IRQ stub: CPU pushes 40 bytes (SS..RIP) from 16-byte aligned RSP,
+ * and saving 9 caller-saved GPRs (72 bytes) yields 112 == 0 (mod 16). */
+.macro IRQ_STUB name, handler
+.global \name
+\name:
     cld
     testq $3, 8(%rsp)
     jz 1f
     swapgs
 1:
-    pushq %r15
-    pushq %r14
-    pushq %r13
-    pushq %r12
     pushq %r11
     pushq %r10
     pushq %r9
     pushq %r8
-    pushq %rbp
     pushq %rdi
     pushq %rsi
     pushq %rdx
     pushq %rcx
-    pushq %rbx
     pushq %rax
 
-    movq %rsp, %rbx
-    andq $-16, %rsp
-    call x86_64_irq0_handler
-    movq %rbx, %rsp
+    call \handler
 
     popq %rax
-    popq %rbx
     popq %rcx
     popq %rdx
     popq %rsi
     popq %rdi
-    popq %rbp
     popq %r8
     popq %r9
     popq %r10
     popq %r11
-    popq %r12
-    popq %r13
-    popq %r14
-    popq %r15
 
     testq $3, 8(%rsp)
     jz 2f
     swapgs
 2:
     iretq
+.endm
+
+/* IDT vector 32: 8259 PIC Master IRQ0 (PIT Channel 0 periodic timer). */
+IRQ_STUB irq0_stub, x86_64_irq0_handler
 
 /* IDT vector 48 (0x30): Local APIC Periodic Timer IRQ. */
-.global apic_timer_stub
-apic_timer_stub:
-    cld
-    testq $3, 8(%rsp)
-    jz 1f
-    swapgs
-1:
-    pushq %r15
-    pushq %r14
-    pushq %r13
-    pushq %r12
-    pushq %r11
-    pushq %r10
-    pushq %r9
-    pushq %r8
-    pushq %rbp
-    pushq %rdi
-    pushq %rsi
-    pushq %rdx
-    pushq %rcx
-    pushq %rbx
-    pushq %rax
-
-    movq %rsp, %rbx
-    andq $-16, %rsp
-    call x86_64_apic_timer_handler
-    movq %rbx, %rsp
-
-    popq %rax
-    popq %rbx
-    popq %rcx
-    popq %rdx
-    popq %rsi
-    popq %rdi
-    popq %rbp
-    popq %r8
-    popq %r9
-    popq %r10
-    popq %r11
-    popq %r12
-    popq %r13
-    popq %r14
-    popq %r15
-
-    testq $3, 8(%rsp)
-    jz 2f
-    swapgs
-2:
-    iretq
+IRQ_STUB apic_timer_stub, x86_64_apic_timer_handler
 
 /* IDT vector 255 (0xFF): Local APIC Spurious Interrupt (no EOI). */
 .global apic_spurious_stub
@@ -331,6 +271,7 @@ hal_test_pf_resume_rip:
  */
 .global hal_enter_ring3
 hal_enter_ring3:
+    pushfq
     pushq %rbp
     pushq %rbx
     pushq %r12
@@ -376,6 +317,7 @@ syscall_entry:
     popq %r12
     popq %rbx
     popq %rbp
+    popfq
     movq %gs:PERCPU_RING3_EXIT_CODE, %rax
     ret
 1:
@@ -415,6 +357,12 @@ syscall_entry:
     jnz 2f
 
     movq %gs:PERCPU_RING3_USER_RSP, %rsp
+    xorl %edx, %edx
+    xorl %esi, %esi
+    xorl %edi, %edi
+    xorl %r8d, %r8d
+    xorl %r9d, %r9d
+    xorl %r10d, %r10d
     swapgs
     sysretq
 2:
@@ -423,6 +371,12 @@ syscall_entry:
     pushq %r11                       /* User RFLAGS */
     pushq $0x23                      /* User CS (g_gdt[4] | RPL=3) */
     pushq %rcx                       /* User RIP */
+    xorl %edx, %edx
+    xorl %esi, %esi
+    xorl %edi, %edi
+    xorl %r8d, %r8d
+    xorl %r9d, %r9d
+    xorl %r10d, %r10d
     swapgs
     iretq
 

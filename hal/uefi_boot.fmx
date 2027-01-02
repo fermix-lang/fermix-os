@@ -816,10 +816,6 @@ extern "C" static uefi_ap_tramp_end: [u8; 0];
 extern "C" static uefi_ap_patch_pm32_jmp: [u8; 0];
 extern "C" static uefi_ap_patch_lm64_jmp: [u8; 0];
 extern "C" static uefi_ap_patch_gdtr_base: [u8; 0];
-extern "C" static uefi_ap_patch_mb_cr3: [u8; 0];
-extern "C" static uefi_ap_patch_mb_stack: [u8; 0];
-extern "C" static uefi_ap_patch_mb_entry: [u8; 0];
-extern "C" static uefi_ap_patch_mb_slot: [u8; 0];
 
 // FMXOSIM
 extern "C" fn fmxpkg_validate_header(pkg_ptr: usize, pkg_len: usize) -> FmxPkgHeader;
@@ -1510,15 +1506,10 @@ fn bring_up_aps(tramp_phys: u64) using (Mem, Asm, FFI) {
     let p0: usize = raw(Mem) { @ptr_to_int(@ptr_of(uefi_ap_patch_pm32_jmp[0])) };
     let p1: usize = raw(Mem) { @ptr_to_int(@ptr_of(uefi_ap_patch_lm64_jmp[0])) };
     let p2: usize = raw(Mem) { @ptr_to_int(@ptr_of(uefi_ap_patch_gdtr_base[0])) };
-    let p3: usize = raw(Mem) { @ptr_to_int(@ptr_of(uefi_ap_patch_mb_cr3[0])) };
-    let p4: usize = raw(Mem) { @ptr_to_int(@ptr_of(uefi_ap_patch_mb_stack[0])) };
-    let p5: usize = raw(Mem) { @ptr_to_int(@ptr_of(uefi_ap_patch_mb_entry[0])) };
-    let p6: usize = raw(Mem) { @ptr_to_int(@ptr_of(uefi_ap_patch_mb_slot[0])) };
-    let patches: [usize; 7] = [
-        p0 - t_start, p1 - t_start, p2 - t_start, p3 - t_start,
-        p4 - t_start, p5 - t_start, p6 - t_start,
+    let patches: [usize; 3] = [
+        p0 - t_start, p1 - t_start, p2 - t_start,
     ];
-    for pi in 0..7 {
+    for pi in 0..3 {
         let loc = dst + patches[pi];
         let cur = read_le32(loc);
         put_le32(loc, cur + base32);

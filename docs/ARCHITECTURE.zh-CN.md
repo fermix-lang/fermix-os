@@ -1,6 +1,6 @@
 # Fermix OS 系统架构
 
-> **Note / 说明** *(last synced at commit `b42c75d` / 最后同步基线：`b42c75d`)*: The implementation covered by this document is evolving rapidly; the source code in this repository is the source of truth.  
+> **Note / 说明** *(last synced at commit `7d0e38f` / 最后同步基线：`7d0e38f`)*: The implementation covered by this document is evolving rapidly; the source code in this repository is the source of truth.  
 > 文件涉及的相关代码正在快速演化中，一切以仓库内的实际代码为准。
 
 本文档是 `fermix-lang/fermix-os` 的架构参考，内容对照真实源码树
@@ -34,8 +34,9 @@
    `.rodata`、`.data` 与 `.bss`。
 3. `boot/x86_64/isr.S` 提供异常/IRQ 桩、PIT/APIC 处理入口、上下文切换跳板、
    Ring-3 入口（`hal_enter_ring3`）以及带每核 `swapgs` GS 隔离的
-   `syscall_entry`。
-4. `boot/x86_64/ap_trampoline.S` 将应用处理器从 16 位实模式跳板带入长模式。
+   `syscall_entry`（`#182` 已精简路径）。
+4. `boot/x86_64/ap_trampoline.S` 将应用处理器从 16 位实模式跳板带入长模式
+   （`#182` 起清除 `CR0.CD`/`CR0.NW`、强制 16 字节栈对齐并使用 `L=0` 数据段描述符）。
 5. `hal/x86_core.fmx` 负责 64 位 GDT/TSS/IDT、异常分发、端口 I/O、PCI 配置
    空间、CR/MSR/INVLPG、自旋锁与原子操作、每核 GS、COM1 串口、
    `fermix_trap_code`、8259 PIC 与 PIT。
@@ -117,7 +118,7 @@
 | [`kernel/src/uefi_desktop_font.fmx`](../kernel/src/uefi_desktop_font.fmx) | UEFI 桌面共享 `@fill_slice`/透明混合/裁剪/脏矩形基元与 4-bit AA 中英文（1x/2x HiDPI）字体引擎 |
 | [`kernel/src/uefi_desktop_apps.fmx`](../kernel/src/uefi_desktop_apps.fmx) | UEFI Mint-Y-Dark 窗口阴影/边框与终端、系统监视器、能力文件管理器应用客户端渲染器 |
 | [`kernel/src/panel.fmx`](../kernel/src/panel.fmx) | 30px 顶部面板服务：启动器、窗口标签、遥测、时钟与命中测试 |
-| [`kernel/src/terminal.fmx`](../kernel/src/terminal.fmx) | 窗口化 UTF-8 能力终端：回滚环、行编辑与能力作用域命令 |
+| [`kernel/src/terminal.fmx`](../kernel/src/terminal.fmx) | 窗口化 UTF-8 能力终端：回滚环、行编辑、重复能力名拒绝（`fermix_term_bind_cap` 返回 `-3`）与能力作用域命令 |
 | [`kernel/src/filer.fmx`](../kernel/src/filer.fmx) | Thunar 风格图形文件管理器：显式能力句柄、双层只读拦截与路径约束 |
 | [`kernel/src/hid.fmx`](../kernel/src/hid.fmx) | USB HID Boot-Protocol 键鼠解码、光标钳制与 UI 按钮命中测试 |
 | [`kernel/src/desktop_iso.fmx`](../kernel/src/desktop_iso.fmx) | Ring-3 每窗口 CR3 进程隔离（8 槽位）、故障隔离/重启与 `"FMX1"` 组件热升级回滚 |

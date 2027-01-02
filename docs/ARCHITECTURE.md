@@ -1,6 +1,6 @@
 # Fermix OS Architecture
 
-> **Note / 说明** *(last synced at commit `b42c75d` / 最后同步基线：`b42c75d`)*: The implementation covered by this document is evolving rapidly; the source code in this repository is the source of truth.  
+> **Note / 说明** *(last synced at commit `7d0e38f` / 最后同步基线：`7d0e38f`)*: The implementation covered by this document is evolving rapidly; the source code in this repository is the source of truth.  
 > 文件涉及的相关代码正在快速演化中，一切以仓库内的实际代码为准。
 
 This document is the architecture reference for `fermix-lang/fermix-os`. It is
@@ -38,9 +38,12 @@ tiered compatibility is specified in [COMPAT_BRIDGE_SPEC.md](COMPAT_BRIDGE_SPEC.
    `.rodata`, `.data`, and `.bss` at `0x00100000`.
 3. `boot/x86_64/isr.S` supplies exception/IRQ stubs, the PIT/APIC handlers,
    context-switch glue, Ring-3 entry (`hal_enter_ring3`), and the
-   `syscall_entry` path with per-CPU `swapgs` GS isolation.
+   `syscall_entry` path with per-CPU `swapgs` GS isolation (streamlined in
+   `#182`).
 4. `boot/x86_64/ap_trampoline.S` brings application processors out of the
-   16-bit real-mode trampoline into long mode.
+   16-bit real-mode trampoline into long mode (clearing `CR0.CD`/`CR0.NW`,
+   enforcing 16-byte stack alignment, and using `L=0` data descriptors per
+   `#182`).
 5. `hal/x86_core.fmx` owns the 64-bit GDT/TSS/IDT, exception dispatch, port
    I/O, PCI config space, CR/MSR/INVLPG, spinlocks/atomics, per-CPU GS state,
    COM1 serial, `fermix_trap_code`, 8259 PIC, and PIT.
@@ -125,7 +128,7 @@ tiered compatibility is specified in [COMPAT_BRIDGE_SPEC.md](COMPAT_BRIDGE_SPEC.
 | [`kernel/src/uefi_desktop_font.fmx`](../kernel/src/uefi_desktop_font.fmx) | UEFI desktop shared `@fill_slice`/alpha-blend/clip/dirty-rect primitives and 4-bit AA CJK/ASCII font engine (1x/2x HiDPI) |
 | [`kernel/src/uefi_desktop_apps.fmx`](../kernel/src/uefi_desktop_apps.fmx) | UEFI Mint-Y-Dark window shadow/chrome and terminal/system-monitor/capability-files app client renderers |
 | [`kernel/src/panel.fmx`](../kernel/src/panel.fmx) | 30 px top panel service with launchers, window tabs, telemetry, clock, and hit testing |
-| [`kernel/src/terminal.fmx`](../kernel/src/terminal.fmx) | Windowed UTF-8 capability terminal with scrollback ring, line editing, and capability-scoped commands |
+| [`kernel/src/terminal.fmx`](../kernel/src/terminal.fmx) | Windowed UTF-8 capability terminal with scrollback ring, line editing, duplicate capability name rejection (`-3` in `fermix_term_bind_cap`), and capability-scoped commands |
 | [`kernel/src/filer.fmx`](../kernel/src/filer.fmx) | Thunar-style graphical file manager over explicit capability handles with dual-layer read-only enforcement and path confinement |
 | [`kernel/src/hid.fmx`](../kernel/src/hid.fmx) | USB HID boot-protocol mouse/keyboard decoder, cursor clamping, and UI button hit testing |
 | [`kernel/src/desktop_iso.fmx`](../kernel/src/desktop_iso.fmx) | Ring-3 CR3 per-window process isolation (8 slots), fault containment/restart, and `"FMX1"` component hot-upgrade with rollback |

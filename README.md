@@ -2,7 +2,7 @@
 
 # Fermix OS (`fermix-lang/fermix-os`)
 
-> **Note / 说明** *(last synced at commit `b42c75d` / 最后同步基线：`b42c75d`)*: The implementation covered by this document is evolving rapidly; the source code in this repository is the source of truth.  
+> **Note / 说明** *(last synced at commit `7d0e38f` / 最后同步基线：`7d0e38f`)*: The implementation covered by this document is evolving rapidly; the source code in this repository is the source of truth.  
 > 文件涉及的相关代码正在快速演化中，一切以仓库内的实际代码为准。
 
 [![CI](https://github.com/fermix-lang/fermix-os/actions/workflows/ci.yml/badge.svg)](https://github.com/fermix-lang/fermix-os/actions/workflows/ci.yml)
@@ -61,7 +61,7 @@ Following the classic GNU architectural split, `fermix-lang` separates the compi
 | [`kernel/src/fmx_crc32.fmx`](kernel/src/fmx_crc32.fmx) | Wheels Dedup (`#99`) | Shared pure-Fermix IEEE 802.3 CRC-32 helpers (`@no_recursion`, `@checked_add`, `loop(max = N)`) spliced via `import` into `fmxpkg.fmx`, `desktop_iso.fmx`, and `host_bridge.fmx` |
 | [`kernel/src/fmxpkg.fmx`](kernel/src/fmxpkg.fmx) | Assets P1 (`#27`, `#99`) | Pure-Fermix arch-independent `FMXOSIM\0` read-only asset bundle zero-copy parser (domain-separated from `FMXPKG1\0`, 8-byte aligned payloads, pre-sorted `O(log N)` TOC binary search, IEEE CRC-32 + boot-measured SHA-256 binding, and bare-metal `fermix_fmxpkg_self_test`) |
 | [`kernel/src/panel.fmx`](kernel/src/panel.fmx) | Mini-Xfce D2 (`#20`) | Pure-Fermix 30px top-bar panel service (`FbPanelLayout`, 4 app launcher slots, up to 8 synced window tabs, 4P+4LPE core/RAM & USB/HID telemetry, clock ticks, and deterministic `panel_hit_test`) |
-| [`kernel/src/terminal.fmx`](kernel/src/terminal.fmx) | Mini-Xfce D2 (`#20`) | Pure-Fermix windowed UTF-8 capability terminal (`FbTermViewport` maximized & floating modes, 64-line scrollback ring, UTF-8 line editing/backspace/wrapping, and capability-scoped `help`/`caps`/`ls @docs`/`sysinfo`/`clear` with zero ambient `/`) |
+| [`kernel/src/terminal.fmx`](kernel/src/terminal.fmx) | Mini-Xfce D2 (`#20`) | Pure-Fermix windowed UTF-8 capability terminal (`FbTermViewport` maximized & floating modes, 64-line scrollback ring, UTF-8 line editing/backspace/wrapping, duplicate capability name rejection `-3` in `fermix_term_bind_cap`, and capability-scoped `help`/`caps`/`ls @docs`/`sysinfo`/`clear` with zero ambient `/`) |
 | [`kernel/src/host_bridge.fmx`](kernel/src/host_bridge.fmx) | Compat L3 (`#23`) | Pure-Fermix zero-copy `fmx-bridge` Host-Bridge IPC state machine (`BridgeFrame`, `spsc.fmx`-aligned TX/RX rings, `CapTable` generational revocation, explicit per-guest scopes `@guest-share`/`@clipboard`/`@display`, IEEE CRC-32, and multi-guest Linux L3a + Windows L3b isolation) |
 | [`kernel/src/filer.fmx`](kernel/src/filer.fmx) | Mini-Xfce D3 (`#20`) | Pure-Fermix Thunar-style capability graphical file manager (explicit sidebar handles `@docs`/`@docs:ro`/`@tmp`/`@assets` with zero ambient `/`, dual-layer UI + kernel read-only enforcement via `filer_can_write`, confined path checks, and `fermix_filer_self_test`) |
 | [`kernel/src/desktop_iso.fmx`](kernel/src/desktop_iso.fmx) | Mini-Xfce D4 (`#20`) | Pure-Fermix Ring-3 `CR3` per-window process isolation (`DISO_MAX_WINDOWS = 8`, distinct 4K-aligned non-kernel `CR3`, capability bitmask, shared-FB handle, fault containment & restart) and `"FMX1"` live component hot-upgrade engine (IEEE CRC-32, monotonic semver anti-downgrade, atomic generation swap with rollback, zero-downtime preserving active window `CR3`s) |

@@ -65,8 +65,10 @@ ap_pm32:
     orl $((1 << 8) | (1 << 11)), %eax
     wrmsr
 
-    /* Enable Paging (CR0.PG = bit 31) and Write Protect (CR0.WP = bit 16). */
+    /* Clear CR0.CD (bit 30) and CR0.NW (bit 29), then enable Paging (CR0.PG = bit 31)
+     * and Write Protect (CR0.WP = bit 16). */
     movl %cr0, %eax
+    andl $~((1 << 30) | (1 << 29)), %eax
     orl $((1 << 31) | (1 << 16)), %eax
     movl %eax, %cr0
 
@@ -85,6 +87,7 @@ ap_lm64:
 
     /* Switch to dedicated AP kernel stack and enter 64-bit C `ap_entry()`. */
     movq MAILBOX_STACK, %rsp
+    andq $-16, %rsp
     xorq %rbp, %rbp
     movq MAILBOX_ENTRY, %rax
     call *%rax
@@ -100,7 +103,7 @@ tramp_gdt:
     .quad 0x00CF9B000000FFFF /* 0x08: 32-bit flat code */
     .quad 0x00CF93000000FFFF /* 0x10: 32-bit flat data */
     .quad 0x00AF9B000000FFFF /* 0x18: 64-bit long-mode code */
-    .quad 0x00AF93000000FFFF /* 0x20: 64-bit long-mode data */
+    .quad 0x00CF93000000FFFF /* 0x20: 64-bit long-mode data (L=0) */
 tramp_gdt_end:
 
 tramp_gdtr:

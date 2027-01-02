@@ -43,7 +43,7 @@ ist1_stack_top:
 gdt64:
     .quad 0x0000000000000000 /* Null descriptor */
     .quad 0x00AF9A000000FFFF /* 0x08: 64-bit kernel code segment */
-    .quad 0x00AF92000000FFFF /* 0x10: 64-bit kernel data segment */
+    .quad 0x00CF92000000FFFF /* 0x10: 64-bit kernel data segment (L=0) */
 gdt64_end:
 
 gdt64_ptr:
@@ -62,11 +62,11 @@ _start32:
     movl %eax, %esi
     movl %ebx, %ebp
 
-    /* Zero PML4, PDPT, and PD tables (3 * 4096 bytes) */
+    /* Zero PML4 and PDPT tables (2 * 4096 bytes); .map_pd overwrites all 512 PD entries. */
     cld
     movl $pml4_table, %edi
     xorl %eax, %eax
-    movl $(4096 * 3 / 4), %ecx
+    movl $(4096 * 2 / 4), %ecx
     rep stosl
 
     /* PML4[0] -> PDPT (Present | RW) */

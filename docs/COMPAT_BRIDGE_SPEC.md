@@ -1,6 +1,6 @@
 # Fermix OS L0–L3 Compatibility & `fmx-bridge` Specification
 
-> **Note / 说明** *(last synced at commit `b42c75d` / 最后同步基线：`b42c75d`)*: The implementation covered by this document is evolving rapidly; the source code in this repository is the source of truth.  
+> **Note / 说明** *(last synced at commit `7d0e38f` / 最后同步基线：`7d0e38f`)*: The implementation covered by this document is evolving rapidly; the source code in this repository is the source of truth.  
 > 文件涉及的相关代码正在快速演化中，一切以仓库内的实际代码为准。
 
 Status: architecture contract derived from `fermix-os#23` and the audited source

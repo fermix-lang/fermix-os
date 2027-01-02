@@ -6,8 +6,13 @@ module fermix_os_pmm;
 
 const FRAME_SIZE: i64 = 4096;
 const FRAME_SHIFT: i64 = 12;
+const FRAME_SIZE_MASK: i64 = FRAME_SIZE - 1;
+const WORD_SHIFT: i64 = 6;
+const WORD_BITS: i64 = 64;
+const BIT_INDEX_MASK: i64 = WORD_BITS - 1;
 const BITMAP_WORDS: i64 = 1024;      // 1024 * 64 = 65,536 physical frames
 const MAX_FRAMES: i64 = 65536;       // 256 MiB max tracked physical RAM
+const MAX_ADDR: i64 = MAX_FRAMES * FRAME_SIZE;
 const LOW_MEM_LIMIT: i64 = 1048576;  // 1 MiB low-memory floor
 
 pub resilient struct PhysFrameAllocator {
@@ -24,24 +29,22 @@ fn all_ones_u64() -> u64 {
     return hi | (hi - one);
 }
 
-fn align_up_frame(addr: i64) -> i64 {
-    if addr <= 0 {
-        return 0;
-    }
+fn align_up_frame(addr: i64) -> i64
+    where requires(addr >= 0)
+{
     return (addr + FRAME_SIZE - 1) >> FRAME_SHIFT;
 }
 
-fn align_down_frame(addr: i64) -> i64 {
-    if addr <= 0 {
-        return 0;
-    }
+fn align_down_frame(addr: i64) -> i64
+    where requires(addr >= 0)
+{
     return addr >> FRAME_SHIFT;
 }
 
 fn word_for_frame(frame: i64) -> i64
     where requires(frame >= 0), requires(frame < MAX_FRAMES)
 {
-    return frame >> 6;
+    return frame >> WORD_SHIFT;
 }
 
 fn mask_for_bit(bit: u64) -> u64 where requires(bit < 64) {
@@ -52,18 +55,15 @@ fn mask_for_bit(bit: u64) -> u64 where requires(bit < 64) {
 fn mask_for_frame(frame: i64) -> u64
     where requires(frame >= 0), requires(frame < MAX_FRAMES)
 {
-    return mask_for_bit((frame & 63) as u64);
+    return mask_for_bit((frame & BIT_INDEX_MASK) as u64);
 }
 
-export "C" fn fermix_pmm_init(inout pmm: PhysFrameAllocator) where static requires(1024 * 64 == 65536) {
+export "C" fn fermix_pmm_init(inout pmm: PhysFrameAllocator)
+    where static requires(1024 * 64 == 65536), requires(BITMAP_WORDS * WORD_BITS == MAX_FRAMES)
+{
     let full = all_ones_u64();
-    var i: i64 = 0;
-    loop(max = 1024) {
-        if i >= BITMAP_WORDS {
-            break;
-        }
+    for i in 0..BITMAP_WORDS {
         pmm.words[i] = full;
-        i += 1;
     }
     pmm.total_usable = 0;
     pmm.free_count = 0;
@@ -71,7 +71,13 @@ export "C" fn fermix_pmm_init(inout pmm: PhysFrameAllocator) where static requir
     pmm.highest_frame = 0;
 }
 
-export "C" fn fermix_pmm_add_usable_region(inout pmm: PhysFrameAllocator, base: i64, len: i64) -> i64 where static requires(4096 == 0x1000) {
+export "C" fn fermix_pmm_add_usable_region(
+    inout pmm: PhysFrameAllocator,
+    base: i64,
+    len: i64
+) -> i64
+    where static requires(4096 == 0x1000), requires(FRAME_SIZE == 4096), requires(pmm.free_count >= 0), requires(pmm.free_count <= pmm.total_usable)
+{
     if len <= 0 || base < 0 {
         return 0;
     }
@@ -79,11 +85,8 @@ export "C" fn fermix_pmm_add_usable_region(inout pmm: PhysFrameAllocator, base: 
     if end_addr <= base {
         return 0;
     }
-    var start_f = align_up_frame(base);
+    let start_f = align_up_frame(base);
     var end_f = align_down_frame(end_addr);
-    if start_f < 0 {
-        start_f = 0;
-    }
     if end_f > MAX_FRAMES {
         end_f = MAX_FRAMES;
     }
@@ -114,7 +117,13 @@ export "C" fn fermix_pmm_add_usable_region(inout pmm: PhysFrameAllocator, base: 
     return added;
 }
 
-export "C" fn fermix_pmm_reserve_region(inout pmm: PhysFrameAllocator, base: i64, len: i64) -> i64 where static requires(4096 == 0x1000) {
+export "C" fn fermix_pmm_reserve_region(
+    inout pmm: PhysFrameAllocator,
+    base: i64,
+    len: i64
+) -> i64
+    where static requires(4096 == 0x1000), requires(FRAME_SIZE == 4096), requires(pmm.free_count >= 0), requires(pmm.free_count <= pmm.total_usable)
+{
     if len <= 0 {
         return 0;
     }
@@ -126,11 +135,8 @@ export "C" fn fermix_pmm_reserve_region(inout pmm: PhysFrameAllocator, base: i64
     if end_addr <= start_addr {
         return 0;
     }
-    var start_f = align_down_frame(start_addr);
+    let start_f = align_down_frame(start_addr);
     var end_f = align_up_frame(end_addr);
-    if start_f < 0 {
-        start_f = 0;
-    }
     if end_f > MAX_FRAMES {
         end_f = MAX_FRAMES;
     }
@@ -158,16 +164,14 @@ export "C" fn fermix_pmm_reserve_region(inout pmm: PhysFrameAllocator, base: i64
     return reserved;
 }
 
-export "C" fn fermix_pmm_alloc(inout pmm: PhysFrameAllocator) -> i64 where static requires(65536 == MAX_FRAMES) {
+export "C" fn fermix_pmm_alloc(inout pmm: PhysFrameAllocator) -> i64
+    where static requires(65536 == MAX_FRAMES), requires(BITMAP_WORDS * WORD_BITS == MAX_FRAMES), requires(pmm.free_count >= 0), requires(pmm.free_count <= pmm.total_usable)
+{
     if pmm.free_count <= 0 {
         return -1;
     }
     let full = all_ones_u64();
-    var w: i64 = 0;
-    loop(max = 1024) {
-        if w >= BITMAP_WORDS {
-            break;
-        }
+    for w in 0..BITMAP_WORDS {
         let word = pmm.words[w];
         if word != full {
             var b: u64 = 0;
@@ -179,22 +183,23 @@ export "C" fn fermix_pmm_alloc(inout pmm: PhysFrameAllocator) -> i64 where stati
                 if (word & mask) == 0 {
                     pmm.words[w] = word | mask;
                     pmm.free_count -= 1;
-                    let frame_idx = (w << 6) + (b as i64);
+                    let frame_idx = (w << WORD_SHIFT) + (b as i64);
                     return frame_idx << FRAME_SHIFT;
                 }
                 b += 1;
             }
         }
-        w += 1;
     }
     return -1;
 }
 
-export "C" fn fermix_pmm_free(inout pmm: PhysFrameAllocator, addr: i64) -> i64 where static requires(4096 == 0x1000) {
-    if addr < LOW_MEM_LIMIT {
+export "C" fn fermix_pmm_free(inout pmm: PhysFrameAllocator, addr: i64) -> i64
+    where static requires(4096 == 0x1000), requires(FRAME_SIZE_MASK == 4095), requires(pmm.free_count >= 0), requires(pmm.free_count <= pmm.total_usable)
+{
+    if addr < LOW_MEM_LIMIT || addr >= MAX_ADDR {
         return -1;
     }
-    if (addr & 4095) != 0 {
+    if (addr & FRAME_SIZE_MASK) != 0 {
         return -1;
     }
     let frame_idx = addr >> FRAME_SHIFT;
@@ -234,7 +239,7 @@ export "C" fn fermix_pmm_self_test(inout pmm: PhysFrameAllocator, kernel_end: i6
     if f0 < kernel_end || f1 < kernel_end || f2 < kernel_end || f3 < kernel_end {
         return -11;
     }
-    if (f0 & 4095) != 0 || (f1 & 4095) != 0 || (f2 & 4095) != 0 || (f3 & 4095) != 0 {
+    if (f0 & FRAME_SIZE_MASK) != 0 || (f1 & FRAME_SIZE_MASK) != 0 || (f2 & FRAME_SIZE_MASK) != 0 || (f3 & FRAME_SIZE_MASK) != 0 {
         return -12;
     }
     if f0 == f1 || f1 == f2 || f2 == f3 || f0 == f2 || f0 == f3 || f1 == f3 {
@@ -254,7 +259,7 @@ export "C" fn fermix_pmm_self_test(inout pmm: PhysFrameAllocator, kernel_end: i6
     if pmm.inout.free(f1 + 19) != -1 {
         return -17;
     }
-    if pmm.inout.free(4096) != -1 {
+    if pmm.inout.free(FRAME_SIZE) != -1 {
         return -18;
     }
     if pmm.inout.free(MAX_FRAMES * FRAME_SIZE) != -1 {
